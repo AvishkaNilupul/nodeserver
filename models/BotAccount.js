@@ -92,6 +92,24 @@ const botAccountSchema = new mongoose.Schema(
     // freshness is checked too.
     inProgressCount: { type: Number, default: 0 },
     inProgressGames: { type: [String], default: [] },
+    farmingProgress: {
+      type: [
+        {
+          _id: false,
+          name: { type: String, default: "" },
+          game: { type: String, default: "" },
+          campaign: { type: String, default: "" },
+          imageURL: { type: String, default: "" },
+          current: { type: Number, default: 0, min: 0 },
+          required: { type: Number, default: 0, min: 0 },
+          percent: { type: Number, default: 0, min: 0, max: 100 },
+          connected: { type: Boolean, default: false },
+          scannedAt: { type: Date, default: null },
+        },
+      ],
+      default: [],
+    },
+    farmingSnapshotAt: { type: Date, default: null, index: true },
     farmingCompleteAt: { type: Date, default: null, index: true },
 
     // How many times this account's credentials were copied from the archive
