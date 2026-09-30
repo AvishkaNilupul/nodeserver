@@ -4,7 +4,8 @@
 //
 //   F3 — the picker selections (dsSelected, ggSelected, the FunPay node box
 //        and the G2G product select) are module-level, so they outlived the
-//        modal. Publish listing A to GGSel having drilled to
+//        modal. (FunPay and its box were removed on 2026-09-20; Plati now
+//        stands in as the third market in the replay below.) Publish listing A to GGSel having drilled to
 //        "Games > Rocket League > Twitch Drops", open listing B, click
 //        "Change" and pick nothing, publish: B went live in Rocket League.
 //   F4 — the owner's drilled service/brand never reached the body, so the
@@ -47,6 +48,10 @@ const DS_PATH = slice(
   "      function loadDsCategories(rootId) {",
 );
 // The per-market blocks of the Publish click handler.
+const DS_BODY = slice(
+  '        if (targets.indexOf("digiseller") !== -1) {',
+  '        if (targets.indexOf("g2g") !== -1) {',
+);
 const G2G_BODY = slice(
   '        if (targets.indexOf("g2g") !== -1) {',
   '        if (targets.indexOf("ggsel") !== -1) {',
@@ -54,10 +59,6 @@ const G2G_BODY = slice(
 const GG_BODY = slice(
   '        if (targets.indexOf("ggsel") !== -1) {',
   '        if (targets.indexOf("zeusx") !== -1) {',
-);
-const FP_BODY = slice(
-  '        if (targets.indexOf("funpay") !== -1) {',
-  '        var btn = $("mpPubGo");',
 );
 
 // A stub DOM: every id is an element with a .value and a .textContent.
@@ -75,9 +76,9 @@ function makeHarness() {
     DS_PATH +
     `
     function buildBody(targets, body) {
+      ${DS_BODY}
       ${G2G_BODY}
       ${GG_BODY}
-      ${FP_BODY}
       return body;
     }
     return {
@@ -111,29 +112,30 @@ test("F3: a leftover GGSel pick cannot reach the next listing's body", () => {
   // Listing A: the owner drilled GGSel to Rocket League > Twitch Drops.
   h.pickGg({ id: "77701", label: "Twitch Drops" });
   h.$("mpGgCategory").value = "77701";
-  h.$("mpFpNode").value = "2430";
+  h.pickDs({ id: "34187", label: "Twitch Drops" });
+  h.$("mpDsCategory").value = "34187";
   h.$("mpG2gProduct").value = "rocket-league-product";
-  // Listing B opens: auto resolved fine for all four markets.
+  // Listing B opens: auto resolved fine for all three markets.
   h.reset();
   h.setAuto(
     {
       ggsel: { ok: true, label: "Overwatch 2" },
-      funpay: { ok: true, label: "Overwatch 2" },
       g2g: { ok: true, label: "Overwatch 2" },
       digiseller: { ok: true, label: "Overwatch 2" },
     },
     // …and the owner clicked "Change" on all of them to LOOK, picking nothing.
-    { ggsel: true, funpay: true, g2g: true, digiseller: true },
+    { ggsel: true, g2g: true, digiseller: true },
   );
   assert.equal(h.ggSelected(), null);
+  assert.equal(h.dsSelected(), null);
   assert.equal(h.$("mpGgCategory").value, "");
-  assert.equal(h.$("mpFpNode").value, "");
+  assert.equal(h.$("mpDsCategory").value, "");
   assert.equal(h.$("mpG2gProduct").value, "");
 
-  const body = h.build(["ggsel", "funpay", "g2g"], {});
+  const body = h.build(["ggsel", "digiseller", "g2g"], {});
   assert.ok(body, "publish is not blocked — auto still stands in");
   assert.equal(body.ggsel.categoryId, undefined);
-  assert.equal(body.funpay.nodeId, undefined);
+  assert.equal(body.digiseller.categories, undefined);
   assert.equal(body.g2g.productId, undefined);
 });
 
