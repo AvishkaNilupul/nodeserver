@@ -39,16 +39,15 @@ function row(
 }
 
 test("public vocabulary matches the frozen contract", () => {
+  // FunPay, EpicNPC and Z2U left the vocabulary with their markets on
+  // 2026-09-20.
   assert.deepEqual(MARKETPLACE_LABELS, {
     gameflip: "Gameflip",
     eldorado: "Eldorado.gg",
     ggsel: "GGSel",
     digiseller: "Plati",
     zeusx: "ZeusX",
-    funpay: "FunPay",
-    epicnpc: "EpicNPC",
     g2g: "G2G",
-    z2u: "Z2U",
   });
   for (const key of [
     "login",
