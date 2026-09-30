@@ -988,12 +988,15 @@ test("detachAccountFromListing leaves a no-claim listing to utils/noclaimListing
       );
     }
     assert.deepStrictEqual(hits, [], "no platform call, no row write");
-    // Control: an archive FunPay row goes straight to the platform.
+    // Control: an archive ZeusX automatic row goes straight to the platform —
+    // the offer holding the account's credentials is delisted. (This was a
+    // FunPay row until FunPay was removed on 2026-09-20.)
     ctrl = await mod.detachAccountFromListing(
       {
-        _id: "row-fp-1",
-        marketplace: "funpay",
-        externalId: "fp-1",
+        _id: "row-zx-1",
+        marketplace: "zeusx",
+        externalId: "zx-1",
+        autoDeliver: true,
         accountId: "acc1",
         accountLogin: "alpha",
       },
@@ -1002,6 +1005,6 @@ test("detachAccountFromListing leaves a no-claim listing to utils/noclaimListing
   } finally {
     restore();
   }
-  assert.deepStrictEqual(hits, ["marketplaces.funpayUpdateSecrets"]);
-  assert.match(ctrl.warnings[0], /could not pull the FunPay delivery line/);
+  assert.deepStrictEqual(hits, ["marketplaces.zeusxDelist"]);
+  assert.match(ctrl.warnings[0], /^zeusx zx-1: tripwire: marketplaces\.zeusxDelist$/);
 });

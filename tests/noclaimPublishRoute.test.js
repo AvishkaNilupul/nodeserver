@@ -640,6 +640,8 @@ test("publish: a layer that throws fails only its own market; the loop goes on",
 
 test("publish: an archive set takes exactly the old paths and never consults the no-claim layer", async () => {
   behaviour.paStock = 5;
+  // FunPay is not here: it was removed 2026-09-20 with Z2U and EpicNPC, and
+  // the route now answers "Unknown marketplace" for it.
   const body = {
     setId: ARCHIVE_SET._id,
     marketplaces: [
@@ -649,7 +651,6 @@ test("publish: an archive set takes exactly the old paths and never consults the
       "eldorado",
       "playerauctions",
       "g2g",
-      "funpay",
       "zeusx",
     ],
     title: "Rocket League bundle",
@@ -663,7 +664,6 @@ test("publish: an archive set takes exactly the old paths and never consults the
     eldorado: { quantity: 3 },
     playerauctions: { quantity: 2, game: "Rocket League" },
     g2g: { serviceId: "svc", brandId: "brand", productId: "prod" },
-    funpay: { nodeId: "1234" },
     zeusx: { quantity: 1 },
   };
 
@@ -704,7 +704,6 @@ test("publish: an archive set takes exactly the old paths and never consults the
       "eldoradoPublish",
       "playerauctionsPublish",
       "g2gPublish",
-      "funpayPublish",
       "zeusxPublish",
     ],
   );
@@ -713,8 +712,6 @@ test("publish: an archive set takes exactly the old paths and never consults the
   assert.equal(byFn.eldoradoPublish.quantity, 3);
   assert.equal(byFn.playerauctionsPublish.totalUnit, 2);
   assert.equal(byFn.g2gPublish.brandId, "brand");
-  assert.equal(byFn.funpayPublish.nodeId, "1234");
-  assert.equal(byFn.funpayPublish.autoDelivery, false);
 
   // The archive's own stock count still gates PlayerAuctions.
   assert.deepEqual(calls.paStock, [{ autoClaimSet: true, set: ARCHIVE_SET._id }]);
@@ -722,7 +719,7 @@ test("publish: an archive set takes exactly the old paths and never consults the
   // Rows written by the route itself, none of them a no-claim row.
   assert.deepEqual(
     calls.create.map((d) => d.marketplace),
-    ["ggsel", "digiseller", "eldorado", "playerauctions", "g2g", "funpay", "zeusx"],
+    ["ggsel", "digiseller", "eldorado", "playerauctions", "g2g", "zeusx"],
   );
   for (const doc of calls.create) {
     assert.equal(doc.set, ARCHIVE_SET._id);

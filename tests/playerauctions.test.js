@@ -387,7 +387,13 @@ test("a dead session alerts once, and recovery alerts once", async () => {
     await watch.check();
     assert.strictEqual(sent.length, 1, "should alert once per outage, not per tick");
     assert.match(sent[0], /DEAD/);
-    assert.match(sent[0], /ONE session per account/);
+    // No known expiry has passed, so this is an early death: the alert names
+    // the usual cause (the site open in a browser tab rotates the server's
+    // session) and the fix. The old "ONE session per account" line was
+    // replaced when the alert learnt to tell this apart from the normal 24h
+    // expiry.
+    assert.match(sent[0], /open in a browser tab, which rotates the session/);
+    assert.match(sent[0], /CLOSE that tab so the server stays the only session/);
 
     mp.playerauctionsTest = async () => ({ ok: true, detail: "Connected" });
     await watch.check();

@@ -6,6 +6,9 @@
 // GGSel/Digiseller claimers, which never excluded accounts already on another
 // listing; the auto-lister's picker excluded accountLogin only, so every
 // account fed later as a stock UNIT was invisible to it.
+// Test-only key: the fixtures encrypt passwords, and a checkout without a .env
+// has no CRED_SECRET (secretBox refuses to encrypt without one).
+process.env.CRED_SECRET = "listing-collisions-test-secret-0123456789";
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const mongoose = require("mongoose");

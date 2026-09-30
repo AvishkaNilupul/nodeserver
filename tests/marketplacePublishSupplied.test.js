@@ -46,14 +46,13 @@ let mem;
 let server;
 let baseUrl;
 let cookie;
-const calls = { ggsel: [], digiseller: [], dsContent: [], funpay: [], zeusx: [] };
+const calls = { ggsel: [], digiseller: [], dsContent: [], zeusx: [] };
 
 const real = {
   ggselPublish: mp.ggselPublish,
   digisellerPublish: mp.digisellerPublish,
   digisellerAddContent: mp.digisellerAddContent,
   digisellerDelist: mp.digisellerDelist,
-  funpayPublish: mp.funpayPublish,
   zeusxPublish: mp.zeusxPublish,
   ggClaim: ggFulfiller.claimAccountsForSet,
 };
@@ -83,10 +82,6 @@ test.before(async () => {
     return { contentIds: lines.map((_l, i) => "c" + i) };
   };
   mp.digisellerDelist = async () => ({});
-  mp.funpayPublish = async (args) => {
-    calls.funpay.push(args);
-    return { externalId: "fp-1", externalNode: "1234", url: "", note: "" };
-  };
   mp.zeusxPublish = async (args) => {
     const i = calls.zeusx.length;
     calls.zeusx.push(args);
@@ -133,7 +128,6 @@ test.after(async () => {
     digisellerPublish: real.digisellerPublish,
     digisellerAddContent: real.digisellerAddContent,
     digisellerDelist: real.digisellerDelist,
-    funpayPublish: real.funpayPublish,
     zeusxPublish: real.zeusxPublish,
   });
   ggFulfiller.claimAccountsForSet = real.ggClaim;
@@ -272,23 +266,27 @@ test("G1: the refusal is scoped to its own marketplace — the rest of the loop 
   const offer = await makeOffer({ deliveryTemplate: EMPTY_TEMPLATE });
   await stock(offer);
   calls.ggsel.length = 0;
-  calls.funpay.length = 0;
+  calls.zeusx.length = 0;
+  zeusxPlan = [];
 
   const results = await publish({
     offerId: String(offer._id),
-    marketplaces: ["ggsel", "funpay"],
+    marketplaces: ["ggsel", "zeusx"],
     ggsel: GG_AUTO,
-    // FunPay is fed funpayDeliveryLine(), never the offer's template, so it is
-    // unaffected by the empty template and must go live as it always did.
-    funpay: { nodeId: "1234", delivery: "auto", amount: 1 },
+    // ZeusX is handed the raw login and password (autoDeliverAccounts), never
+    // the offer's template, so it is unaffected by the empty template and must
+    // go live as it always did. (This used FunPay until FunPay was removed on
+    // 2026-09-20.)
+    zeusx: { quantity: 1 },
   });
 
   assert.equal(results.ggsel.success, false);
-  assert.equal(results.funpay.success, true);
+  assert.equal(results.zeusx.success, true, results.zeusx.message);
   assert.equal(calls.ggsel.length, 0);
-  assert.equal(calls.funpay.length, 1);
-  assert.equal(calls.funpay[0].secrets.length, 1);
-  // GGSel's two are back on the shelf; FunPay's one is in FunPay's vault.
+  assert.equal(calls.zeusx.length, 1);
+  assert.equal(calls.zeusx[0].autoDeliverAccounts.length, 1);
+  assert.ok(calls.zeusx[0].autoDeliverAccounts[0].password, "real credentials, not a render");
+  // GGSel's two are back on the shelf; ZeusX's one is on its ZeusX offer.
   assert.deepEqual(await statuses(offer), { available: 5, fed: 1 });
 });
 
@@ -519,94 +517,4 @@ test("ZeusX: a set-backed publish is still the one Coordinated offer it always w
   const row = await MarketplaceListing.findOne({ set: set._id, marketplace: "zeusx" }).lean();
   assert.ok(row);
   assert.equal(row.accountOffer, null);
-});
-
-// ---------------------------------------------------------------------------
-// EpicNPC — the browser bridge takes an account listing too.
-// ---------------------------------------------------------------------------
-
-async function prepareEpic(body) {
-  const res = await fetch(baseUrl + "/marketplaces/epicnpc/prepare", {
-    method: "POST",
-    headers: { "Content-Type": "application/json", Cookie: cookie },
-    body: JSON.stringify(body),
-  });
-  return { status: res.status, json: await res.json() };
-}
-
-function epicPayload(url) {
-  const enc = String(url).split("#epfill=")[1] || "";
-  const b64 = enc.replace(/-/g, "+").replace(/_/g, "/");
-  return JSON.parse(Buffer.from(b64, "base64").toString("utf8"));
-}
-
-test("EpicNPC: an account listing copied from a set posts with that set's drops", async () => {
-  const set = await DropSet.create({
-    name: "RL bundle",
-    items: [
-      { itemKey: "octane decal|rocket league", name: "Octane Decal", game: "Rocket League" },
-      { itemKey: "wheels|rocket league", name: "Wheels", game: "Rocket League", qty: 2 },
-    ],
-    price: 12,
-  });
-  const offer = await makeOffer({
-    sourceSet: set._id,
-    description: "Line one\nLine two",
-  });
-
-  const { status, json } = await prepareEpic({
-    offerId: String(offer._id),
-    game: "Rocket League",
-    price: 15,
-    record: true,
-  });
-  assert.equal(status, 200, JSON.stringify(json));
-  assert.equal(json.success, true);
-  assert.match(json.url, /epicnpc\.com\/forums\/x\.913\//);
-
-  const payload = epicPayload(json.url);
-  assert.equal(payload.title, "Rocket League Twitch Drops Account | 2+ Unclaimed Rewards");
-  assert.match(payload.descHtml, /Line one<br>Line two/, "line breaks survive");
-  assert.match(payload.descHtml, /2× Wheels/, "the source set's drops are listed");
-
-  const row = await MarketplaceListing.findById(json.listingId).lean();
-  assert.equal(row.marketplace, "epicnpc");
-  assert.equal(String(row.accountOffer), String(offer._id));
-  assert.equal(row.set, null);
-  assert.equal(row.origin, "manual");
-  assert.deepEqual(row.units, [], "nothing is claimed for a hand-delivered post");
-  assert.match(row.note, /hand the account over yourself/);
-});
-
-test("EpicNPC: a hand-made account listing keeps its own title and its floor", async () => {
-  const offer = await makeOffer({
-    title: "Rocket League account, 40 drops",
-    minPriceUsd: 9,
-  });
-  const { status, json } = await prepareEpic({
-    offerId: String(offer._id),
-    game: "Rocket League",
-    price: 5,
-    record: true,
-  });
-  assert.equal(status, 200, JSON.stringify(json));
-  const payload = epicPayload(json.url);
-  assert.equal(payload.title, "Rocket League account, 40 drops", "no \"0+ Unclaimed Rewards\"");
-  assert.doesNotMatch(payload.descHtml, /Full Reward List/);
-  assert.equal(payload.priceUsd, 9, "the offer's own floor applies here too");
-  const row = await MarketplaceListing.findById(json.listingId).lean();
-  assert.equal(row.price, 9);
-});
-
-test("EpicNPC: an unknown account listing is a 404, and nothing is recorded", async () => {
-  const before = await MarketplaceListing.countDocuments({ marketplace: "epicnpc" });
-  const { status } = await prepareEpic({
-    offerId: new mongoose.Types.ObjectId().toString(),
-    game: "Rocket League",
-    record: true,
-  });
-  assert.equal(status, 404);
-  const bad = await prepareEpic({ offerId: "nope", game: "Rocket League", record: true });
-  assert.equal(bad.status, 404);
-  assert.equal(await MarketplaceListing.countDocuments({ marketplace: "epicnpc" }), before);
 });
