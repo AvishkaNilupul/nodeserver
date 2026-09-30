@@ -3,7 +3,7 @@
 // cache.
 //
 // utils/listingCategory.js answers "where does this listing go on this
-// marketplace" for ten markets at once, and the temptation in a module like
+// marketplace" for every market at once, and the temptation in a module like
 // that is to make every market answer the same way. It must not. There are
 // THREE different kinds of "no answer" and collapsing them is how a Twitch
 // drops bundle ends up on another game's shelf:
@@ -27,10 +27,10 @@
 // time the modal opens.
 //
 // Everything here injects deps. utils/marketplaces.js — which owns every live
-// API key — is never loaded, and no test touches the network. The two deps
-// that ARE the real module (utils/g2gGames, utils/epicnpcCatalog) are pure
-// lookup tables: stubbing them would only test the stub, and NOT_LISTABLE is
-// the whole point.
+// API key — is never loaded, and no test touches the network. The one dep
+// that IS the real module (utils/g2gGames) is a pure lookup table: stubbing it
+// would only test the stub, and NOT_LISTABLE is the whole point. (FunPay, Z2U
+// and EpicNPC, removed on 2026-09-20, took their rows here with them.)
 const test = require("node:test");
 const assert = require("node:assert");
 
@@ -43,7 +43,6 @@ const {
   clearCache,
 } = require("../utils/listingCategory");
 const g2gGames = require("../utils/g2gGames");
-const epicnpc = require("../utils/epicnpcCatalog");
 
 // Injected deps are VALUES, not factories — makeCtx returns them verbatim
 // (utils/listingCategory.js:72) and only REAL_DEPS entries are called.
@@ -95,7 +94,6 @@ test("the exported surface is the one the publish route was promised", () => {
   assert.deepStrictEqual(MARKETS_NEEDING_CATEGORY, [
     "ggsel",
     "digiseller",
-    "funpay",
     "g2g",
   ]);
 });
@@ -132,21 +130,6 @@ const HITS = [
         { owner: 1, categoryId: "34187", attributes: PLATI_ATTRS },
       ],
     },
-    source: "settings",
-  },
-  {
-    market: "funpay",
-    game: "Rainbow Six Siege",
-    // The settings key is the full Twitch spelling and the listing's game is
-    // the short one: the normaliser is what bridges them.
-    deps: {
-      settings: settingsWith({
-        funpayNodes: { "Tom Clancy's Rainbow Six Siege": " 1135 " },
-      }),
-    },
-    // `node` is the contract's name, `nodeId` is what the publish route reads
-    // (routes/marketplaceRoutes.js:622, :1116). Both must be present.
-    value: { node: "1135", nodeId: "1135" },
     source: "settings",
   },
   {
@@ -205,29 +188,6 @@ const HITS = [
     value: { gameId: "1046", itemId: 77, itemPath: "55|77", rootItem: 55 },
     source: "catalog",
   },
-  {
-    market: "epicnpc",
-    game: "Rust",
-    deps: { epicnpc },
-    value: { node: 303 },
-    source: "static",
-  },
-  {
-    market: "z2u",
-    game: "Rust",
-    deps: {
-      marketplaces: {
-        z2uGroups: async () => [
-          { service: "13", game: "8801", label: "Rust Items", offers: 5 },
-        ],
-        z2uGameOptions: async () => ({ gameName: "Rust", service: "13" }),
-      },
-    },
-    // The numeric ids ride along because service + gameName alone cannot
-    // address the group again.
-    value: { gameName: "Rust", service: "13", game: "8801" },
-    source: "catalog",
-  },
 ];
 
 for (const row of HITS) {
@@ -268,12 +228,6 @@ const MISSES = [
     reason: "No Plati category configured in Auto-farm settings",
   },
   {
-    market: "funpay",
-    game: "Rust",
-    deps: { settings: settingsWith({ funpayNodes: { "Albion Online": "1" } }) },
-    reason: "No FunPay node mapped for Rust",
-  },
-  {
     market: "g2g",
     game: "Overwatch",
     deps: { g2gGames },
@@ -298,18 +252,6 @@ const MISSES = [
       },
     },
     reason: /has no game matching Rust/,
-  },
-  {
-    market: "epicnpc",
-    game: "Totally Not A Game 9000",
-    deps: { epicnpc },
-    reason: /has no forum/,
-  },
-  {
-    market: "z2u",
-    game: "Rust",
-    deps: { marketplaces: { z2uGroups: async () => [] } },
-    reason: /no seller group/,
   },
 ];
 
@@ -606,19 +548,24 @@ test("noCache re-asks, so a manual retry is never served a stale refusal", async
 });
 
 test("settings-backed markets are never cached: a fix shows at once", async () => {
-  // The owner reads "No FunPay node mapped for Rust", adds the node, reopens
-  // the modal. A cached miss would show the same refusal for five more
-  // minutes for no saving at all — the read is a local file.
+  // The owner reads "No Plati category configured", sets it, reopens the
+  // modal. A cached miss would show the same refusal for five more minutes for
+  // no saving at all — the read is a local file. (This was FunPay's node map
+  // until FunPay was removed on 2026-09-20; Plati is the settings-backed
+  // market left.)
   clearCache();
-  const autoFarm = { funpayNodes: {} };
+  const autoFarm = {};
   const deps = { settings: { getAutoFarm: () => autoFarm } };
-  const before = await resolveCategory("funpay", "Rust", { deps });
+  const before = await resolveCategory("digiseller", "Rust", { deps });
   assert.strictEqual(before.ok, false);
 
-  autoFarm.funpayNodes = { Rust: "1135" };
-  const after = await resolveCategory("funpay", "Rust", { deps });
-  assert.strictEqual(after.ok, true, "the new node must be visible at once");
-  assert.deepStrictEqual(after.value, { node: "1135", nodeId: "1135" });
+  autoFarm.platiCategoryId = "34187";
+  autoFarm.platiAttributes = PLATI_ATTRS;
+  const after = await resolveCategory("digiseller", "Rust", { deps });
+  assert.strictEqual(after.ok, true, "the new category must be visible at once");
+  assert.deepStrictEqual(after.value, {
+    categories: [{ owner: 1, categoryId: "34187", attributes: PLATI_ATTRS }],
+  });
 });
 
 test("the cache keeps marketplaces apart", async () => {
@@ -754,26 +701,6 @@ test(
     assert.deepStrictEqual(r.value, {});
   },
 );
-
-/* ------------------------------ name matching ----------------------------- */
-
-test("FunPay matches on the normalised name, and only exactly", async () => {
-  // Exact by design: a wrong node lists the account in a different game's
-  // section where nobody looking for this game will ever see it.
-  const deps = {
-    settings: settingsWith({
-      funpayNodes: { "Tom Clancy's Rainbow Six Siege": "1135" },
-    }),
-  };
-  const hit = await resolveCategory("funpay", "rainbow six siege", { deps });
-  assert.strictEqual(hit.ok, true);
-  assert.strictEqual(hit.value.nodeId, "1135");
-
-  // "Rainbow Six" is a prefix of the mapped game and must NOT match: Siege,
-  // Extraction and Mobile are three different FunPay sections.
-  const near = await resolveCategory("funpay", "Rainbow Six", { deps });
-  assert.strictEqual(near.ok, false, "a prefix must not be treated as a match");
-});
 
 // ---------------------------------------------------------------------------
 // A timed-out lookup must not be reported — or remembered — as "no such
