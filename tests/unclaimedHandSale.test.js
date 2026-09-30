@@ -9,6 +9,9 @@
 //
 // Mongo/host-free: models and the fleet host are stubbed via Module._load; the
 // REAL engine helper (handSellAccounts) and the REAL routes run on top.
+// Test-only key: the fixtures encrypt passwords, and a checkout without a .env
+// has no CRED_SECRET (secretBox refuses to encrypt without one).
+process.env.CRED_SECRET = "unclaimed-hand-sale-test-secret-0123456789";
 const test = require("node:test");
 const assert = require("node:assert");
 const Module = require("module");

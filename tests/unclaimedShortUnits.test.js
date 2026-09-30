@@ -14,6 +14,9 @@
 // inventory, the marketplace client and the log sinks are stubbed via
 // Module._load; the REAL engine (runOnce -> expirySalePass -> handleShortUnit ->
 // takeShortUnitOff, publishGameflipSuccessor, reconcileRowsPass) runs on top.
+// Test-only key: the fixtures encrypt passwords, and a checkout without a .env
+// has no CRED_SECRET (secretBox refuses to encrypt without one).
+process.env.CRED_SECRET = "unclaimed-short-units-test-secret-0123456789";
 const test = require("node:test");
 const assert = require("node:assert");
 const Module = require("module");
