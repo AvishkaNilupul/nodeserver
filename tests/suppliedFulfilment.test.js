@@ -1,3 +1,8 @@
+// Z2U was removed on 2026-09-20 (with FunPay and EpicNPC); its fulfiller and
+// its tests here went with it. Finding 1 below is kept as the history of why
+// the live fulfillers are asserted never to reach the archive claim for an
+// offer-backed row.
+//
 // The two ways an account listing (docs/ACCOUNT-LISTINGS-CONTRACT.md B5) loses
 // real money once it is live, and the four fulfillers that decide which.
 //
@@ -229,198 +234,6 @@ function archiveTouches(arch) {
 }
 
 const SUPPLIED = [{ ledgerId: "LED1", login: "supplied_one", password: "pw1" }];
-
-/* ------------------------------ Z2U ------------------------------------- */
-
-function z2uEnv({
-  rows = [],
-  orders = [],
-  stock,
-  set = null,
-  throwOnDeliver,
-  settings = fakeSettings(),
-}) {
-  const arch = archiveSpies();
-  const Listing = fakeListingModel(rows);
-  const DropSet = fakeById(set);
-  const mp = {
-    // deliverTick gates on this before it reads anything.
-    keyStatus: () => ({ z2u: { configured: true } }),
-    z2uOrders: spy(async () => orders),
-    z2uDeliveryForm: spy(async () => ({ form: true })),
-    z2uDeliver: spy(async () => {
-      if (throwOnDeliver) throw new Error("z2u 500");
-    }),
-  };
-  const stubs = {
-    "../models/MarketplaceListing": Listing,
-    "../models/DropSet": DropSet,
-    "../models/UnclaimedAccount": {},
-    "../routes/shopRoutes": {
-      availableAccountsForSet: arch.availableAccountsForSet,
-    },
-    "../utils/listedLogins": {
-      loginsOnActiveListings: async () => new Set(),
-      notListed: (a) => a,
-    },
-    "../utils/settings": settings,
-    "../utils/marketplaces": mp,
-    "../utils/eldoradoFulfiller": {
-      claimAccountsForSet: arch.claimAccountsForSet,
-      claimUnclaimedForGame: spy(async () => []),
-      releaseAccounts: arch.releaseAccounts,
-      eldoradoDeliveryCode: (login) => "ARCHIVE COPY for " + login,
-    },
-    "../utils/suppliedStock": stock,
-    "../utils/telegram": { sendTelegram: async () => {} },
-  };
-  return { stubs, arch, mp, Listing, DropSet };
-}
-
-test("LOAD-BEARING: an offer-backed Z2U row never reaches the archive claim", async () => {
-  // The dangerous shape: a row that carries BOTH an accountOffer and a stale
-  // `set`. Before the supplied branch went in above `row.set`, this shipped an
-  // account out of the Drop Archive and told the ledger nothing.
-  const listing = row({
-    _id: "L1",
-    marketplace: "z2u",
-    title: "Twitch Drops account",
-    externalId: "z-9",
-    accountOffer: "OFFER1",
-    set: "SET1",
-  });
-  const stock = fakeSupplied({
-    claim: SUPPLIED,
-    offer: { title: "Fresh drops", autoDeliver: true },
-    text: "Login: {login}",
-  });
-  const env = z2uEnv({
-    rows: [listing],
-    orders: [{ orderId: "o-1", title: "Twitch Drops account" }],
-    stock,
-    set: { _id: "SET1", name: "Overwatch 2" },
-  });
-
-  const out = await withStubbed("../utils/z2uFulfiller", env.stubs, (z2u) =>
-    z2u.deliverPendingOrders({ dryRun: false }),
-  );
-
-  assert.strictEqual(
-    env.arch.claimAccountsForSet.calls.length,
-    0,
-    "an offer-backed row must NEVER claim off the Drop Archive",
-  );
-  assert.strictEqual(env.DropSet.calls.length, 0, "the set must not be read");
-  assert.deepStrictEqual(out.skipped, []);
-  assert.strictEqual(out.delivered.length, 1);
-
-  // It claimed from the supplied ledger instead, one account for this order.
-  assert.strictEqual(stock.calls.claimForListing.length, 1);
-  const claim = stock.calls.claimForListing[0];
-  assert.strictEqual(claim.want, 1);
-  assert.strictEqual(claim.opts.orderId, "o-1");
-  assert.strictEqual(claim.opts.market, "z2u");
-
-  // The buyer got the owner's own account, rendered by the offer's template.
-  assert.deepStrictEqual(env.mp.z2uDeliver.calls[0], [
-    "o-1",
-    "Login: supplied_one",
-  ]);
-
-  // The receipt: contentId is the ledger row, accountId stays empty so
-  // marketplaceGuardian does not raise a duplicate finding every pass.
-  assert.strictEqual(listing.units.length, 1);
-  assert.strictEqual(listing.units[0].contentId, "LED1");
-  assert.strictEqual(listing.units[0].accountId, "");
-  assert.strictEqual(listing.units[0].login, "supplied_one");
-  assert.deepStrictEqual(stock.calls.markDelivered[0].ids, ["LED1"]);
-});
-
-test("Z2U: a set-backed row with no offer still claims off the archive", async () => {
-  // The other half of the guarantee. The new branch is additive: with no
-  // accountOffer the row takes byte-for-byte the path it took before.
-  const listing = row({
-    _id: "L2",
-    marketplace: "z2u",
-    title: "Overwatch 2 drops",
-    externalId: "z-8",
-    set: "SET1",
-  });
-  const stock = fakeSupplied({ claim: SUPPLIED });
-  const env = z2uEnv({
-    rows: [listing],
-    orders: [{ orderId: "o-2", title: "Overwatch 2 drops" }],
-    stock,
-    set: { _id: "SET1", name: "Overwatch 2" },
-  });
-
-  await withStubbed("../utils/z2uFulfiller", env.stubs, (z2u) =>
-    z2u.deliverPendingOrders({ dryRun: false }),
-  );
-
-  assert.strictEqual(env.arch.claimAccountsForSet.calls.length, 1);
-  assert.strictEqual(stock.calls.claimForListing.length, 0);
-  assert.deepStrictEqual(env.mp.z2uDeliver.calls[0], [
-    "o-2",
-    "ARCHIVE COPY for archive_account",
-  ]);
-  assert.strictEqual(listing.units[0].accountId, "ARCH1");
-});
-
-test("Z2U: realStockFor reports the supplied count, and null when it cannot read", async () => {
-  const listing = row({ accountOffer: "OFFER1", externalId: "z-9" });
-
-  const good = fakeSupplied({ stock: 5 });
-  const n = await withStubbed(
-    "../utils/z2uFulfiller",
-    z2uEnv({ stock: good }).stubs,
-    (z2u) => z2u.realStockFor(listing, new Set()),
-  );
-  assert.strictEqual(n, 5, "0 here would take a live offer off sale");
-  assert.strictEqual(good.calls.stockFor.length, 1);
-
-  const broken = fakeSupplied({ stockThrows: true });
-  const unknown = await withStubbed(
-    "../utils/z2uFulfiller",
-    z2uEnv({ stock: broken }).stubs,
-    (z2u) => z2u.realStockFor(listing, new Set()),
-  );
-  assert.strictEqual(unknown, null, "a failed read is not an empty shelf");
-});
-
-test("Z2U: a failed hand-over gives the supplied ledger row back", async () => {
-  const listing = row({
-    _id: "L3",
-    marketplace: "z2u",
-    title: "Twitch Drops account",
-    externalId: "z-9",
-    accountOffer: "OFFER1",
-  });
-  const stock = fakeSupplied({
-    claim: SUPPLIED,
-    offer: { title: "Fresh drops", autoDeliver: true },
-  });
-  const env = z2uEnv({
-    rows: [listing],
-    orders: [{ orderId: "o-3", title: "Twitch Drops account" }],
-    stock,
-    throwOnDeliver: true,
-  });
-
-  const out = await withStubbed("../utils/z2uFulfiller", env.stubs, (z2u) =>
-    z2u.deliverPendingOrders({ dryRun: false }),
-  );
-
-  assert.match(out.skipped[0][1], /deliver failed/);
-  assert.deepStrictEqual(stock.calls.releaseClaim[0].ids, ["LED1"]);
-  assert.strictEqual(stock.calls.releaseClaim[0].opts.orderId, "o-3");
-  assert.strictEqual(
-    env.arch.releaseAccounts.calls.length,
-    0,
-    "a ledger row released by accountId would be released nowhere",
-  );
-  assert.strictEqual(listing.units.length, 0, "nothing was handed over");
-});
 
 /* ---------------------------- Eldorado ---------------------------------- */
 
@@ -1112,7 +925,7 @@ test("PlayerAuctions: the tick names the switch once per order, not once a tick"
   assert.match(sent[0], /on the shelf/);
 });
 
-/* ------- The same silence on Eldorado, Z2U and G2G (finding S3) ---------- */
+/* ----------- The same silence on Eldorado and G2G (finding S3) ------------ */
 
 // F7 made a switched-off account listing's refusal VISIBLE on PlayerAuctions
 // and only there. The other three fulfillers share the shape and had the same
@@ -1209,66 +1022,6 @@ test("Eldorado: a kill-switch refusal alerts, and the routine skips still do not
       assert.ok(!e.alertsOperator("eldoradoAutoDeliver off"));
       assert.ok(!e.alertsOperator(""));
     },
-  );
-});
-
-test("Z2U: a switched-off account listing pages the operator once, not every tick", async () => {
-  const listing = row({
-    marketplace: "z2u",
-    externalId: "z-9",
-    title: "Twitch drops",
-    accountOffer: "OFFER1",
-  });
-  const stock = fakeSupplied({
-    claim: SUPPLIED,
-    offer: { title: "Fresh drops" },
-    enabled: false,
-  });
-  const env = z2uEnv({
-    rows: [listing],
-    orders: [{ orderId: "z-77", title: "Twitch drops" }],
-    stock,
-    settings: fakeSettings({
-      af: { z2uAutoDeliver: true, z2uDeliverDryRun: false },
-    }),
-  });
-
-  const sent = [];
-  const logged = [];
-  const realLog = console.log;
-  console.log = (...a) => logged.push(a.join(" "));
-  try {
-    await withStubbed(
-      "../utils/z2uFulfiller",
-      {
-        ...env.stubs,
-        "../utils/telegram": { sendTelegram: async (t) => sent.push(t) },
-      },
-      async (z) => {
-        await z.deliverTick();
-        return z.deliverTick();
-      },
-    );
-  } finally {
-    console.log = realLog;
-  }
-
-  assert.strictEqual(
-    stock.calls.claimForListing.length,
-    0,
-    "a refused hand-over must not spend stock",
-  );
-  assert.strictEqual(sent.length, 1, "one alert per order, not one a tick");
-  assert.match(sent[0], /PAID/);
-  assert.match(sent[0], /z-77/);
-  assert.match(sent[0], /auto-delivery is off/);
-  assert.match(sent[0], /on the shelf/);
-  // The per-tick console line is this file's own long-standing habit and is
-  // deliberately left alone — it is cheap, and it is the only trace an
-  // ORDINARY skip leaves. The page is the thing that had to be once per order.
-  assert.strictEqual(
-    logged.filter((l) => /auto-delivery is off/.test(l)).length,
-    2,
   );
 });
 

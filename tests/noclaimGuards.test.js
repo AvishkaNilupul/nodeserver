@@ -449,7 +449,6 @@ function loadGuardian(rows) {
       DS_CLAIM_TAG: "digiseller",
       claimAccountsForSet: trip("digiseller.claimAccountsForSet", world.hits),
     },
-    "utils/funpayFulfiller": { FP_CLAIM_TAG: "funpay" },
     "utils/suppliedStock": tripwire("suppliedStock", world.hits),
     "utils/telegram": { sendTelegram: async () => {} },
     "utils/guardianAutoHeal": { healOpenFindings: async () => null },

@@ -281,12 +281,6 @@ const dsStub = {
   claimAccountsForSet: noArchiveClaim,
   releaseAccounts: releaser("digiseller"),
 };
-const fpStub = {
-  claimAccountsForSet: noArchiveClaim,
-  releaseAccounts: releaser("funpay"),
-  funpayDeliveryLine: (login, pw) => login + ":" + pw,
-  funpayPaymentGuide: () => "",
-};
 // Required lazily by the PlayerAuctions branch, mid-request.
 const paStub = {
   async stockFor(listing) {
@@ -330,7 +324,6 @@ const ROUTER_STUBS = new Map([
   [at("utils/gameflipFulfiller"), gfStub],
   [at("utils/ggselFulfiller"), ggStub],
   [at("utils/digisellerFulfiller"), dsStub],
-  [at("utils/funpayFulfiller"), fpStub],
   [at("utils/playerauctionsFulfiller"), paStub],
   [at("utils/listingCategory"), categoryStub],
   [
