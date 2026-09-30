@@ -162,10 +162,14 @@ test("limit is clamped, and junk falls back to the default", () => {
 
 test("z2u is not a marketplace this console knows", () => {
   assert.ok(!MARKETS.includes("z2u"), "z2u is excluded by explicit instruction");
+  // FunPay and EpicNPC were removed with Z2U on 2026-09-20.
+  for (const m of ["funpay", "epicnpc"]) {
+    assert.ok(!MARKETS.includes(m), m + " was removed and has no card");
+  }
 });
 
 test("every other live marketplace is present", () => {
-  for (const m of ["gameflip", "digiseller", "ggsel", "zeusx", "eldorado", "playerauctions", "g2g", "funpay"]) {
+  for (const m of ["gameflip", "digiseller", "ggsel", "zeusx", "eldorado", "playerauctions", "g2g"]) {
     assert.ok(MARKETS.includes(m), m + " should have a card");
   }
 });

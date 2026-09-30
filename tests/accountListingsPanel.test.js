@@ -288,7 +288,8 @@ test("G4: a pick made before the suggest reply lands still wins", () => {
   );
 });
 
-test("G4: every one of the four pickers marks its own market", () => {
+// Three pickers since FunPay (and its node box) was removed on 2026-09-20.
+test("G4: every one of the three pickers marks its own market", () => {
   const h = makePickerHarness();
   h.api.rows(
     [{ id: "881", label: "Leaf", hasChildren: false }],
@@ -297,12 +298,11 @@ test("G4: every one of the four pickers marks its own market", () => {
   h.api.setAuto({
     ggsel: { ok: true, label: "auto" },
     digiseller: { ok: true, label: "auto" },
-    funpay: { ok: true, label: "auto" },
     g2g: { ok: true, label: "auto" },
   });
   assert.deepEqual(
-    ["ggsel", "digiseller", "funpay", "g2g"].map(h.api.pickWins),
-    [false, false, false, false],
+    ["ggsel", "digiseller", "g2g"].map(h.api.pickWins),
+    [false, false, false],
     "nothing is owner-chosen before anything is picked",
   );
 
@@ -312,16 +312,13 @@ test("G4: every one of the four pickers marks its own market", () => {
   const ds = h.$("mpDsCategory");
   ds.value = "77";
   ds.handlers.change.call(ds);
-  const fp = h.$("mpFpNode");
-  fp.value = "2430";
-  fp.handlers.input.call(fp);
   const pr = h.$("mpG2gProduct");
   pr.value = "prod-ow2";
   pr.handlers.change.call(pr);
 
   assert.deepEqual(
-    ["ggsel", "digiseller", "funpay", "g2g"].map(h.api.pickWins),
-    [true, true, true, true],
+    ["ggsel", "digiseller", "g2g"].map(h.api.pickWins),
+    [true, true, true],
   );
 });
 
@@ -338,15 +335,6 @@ test("G4: entering a BRANCH is not a pick", () => {
     false,
     "drilling INTO a branch must not override the auto category",
   );
-});
-
-test("G4: an emptied FunPay box is not a pick", () => {
-  const h = makePickerHarness();
-  h.api.setAuto({ funpay: { ok: true, label: "auto" } });
-  const fp = h.$("mpFpNode");
-  fp.value = "  ";
-  fp.handlers.input.call(fp);
-  assert.equal(h.api.pickWins("funpay"), false);
 });
 
 // ---------------------------------------------------------------------------

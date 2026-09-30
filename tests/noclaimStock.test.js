@@ -601,11 +601,14 @@ test("rowFields: the exact no-claim row shape per market", () => {
 });
 
 test("unsupportedMessage names the market and the supported ones", () => {
+  // ZeusX is the live market the no-claim layer cannot deliver. FunPay and Z2U
+  // lost their labels when they were removed (2026-09-20), so they now read
+  // like any unknown id.
   assert.strictEqual(
-    ncs.unsupportedMessage("funpay"),
-    "FunPay is not supported for no-claim listings yet — use Gameflip, GGSel, Plati, Eldorado, PlayerAuctions or G2G",
+    ncs.unsupportedMessage("zeusx"),
+    "ZeusX is not supported for no-claim listings yet — use Gameflip, GGSel, Plati, Eldorado, PlayerAuctions or G2G",
   );
-  assert.match(ncs.unsupportedMessage("z2u"), /^Z2U is not supported/);
+  assert.match(ncs.unsupportedMessage("funpay"), /^funpay is not supported/);
   assert.match(ncs.unsupportedMessage("somewhere"), /^somewhere is not supported/);
 });
 
@@ -617,7 +620,8 @@ test("constants: markets split vault / claim-at-sale, statuses split free / comm
   ]);
   assert.deepStrictEqual(ncs.FREE_STATUSES, ["skipped", "released", "expired"]);
   assert.deepStrictEqual(ncs.COMMITTED_STATUSES, ["listed", "sold", "removed", "manual"]);
-  assert.strictEqual(ncs.ADVERTISE_MAX, 25);
+  // Raised 25 -> 80 on 2026-09-14 ("Eldorado needs more goods"), with MAX_CLAIM.
+  assert.strictEqual(ncs.ADVERTISE_MAX, 80);
   assert.strictEqual(ncs.MARKET_LABELS.digiseller, "Plati");
   for (const m of ["funpay", "zeusx", "epicnpc", "z2u"]) {
     assert.ok(!ncs.SUPPORTED_MARKETS.includes(m), m + " must be refused");
@@ -755,10 +759,12 @@ test("stockForListing: claim-at-sale rows split the capped free count by id rank
 
 test("stockForListing: capped at ADVERTISE_MAX; 0 only when the stock really is 0", async () => {
   Sets.docs.push({ ...SET });
-  world(Array.from({ length: 30 }, (_, i) => ({ login: "acct" + i, items: [ALPHA(2), BETA(1)] })));
+  // More free accounts than the cap, so the cap is what is read back.
+  const over = ncs.ADVERTISE_MAX + 5;
+  world(Array.from({ length: over }, (_, i) => ({ login: "acct" + i, items: [ALPHA(2), BETA(1)] })));
   const row = { _id: LISTING_ID, noclaimStock: true, set: SET_ID, marketplace: "eldorado" };
   Listing.docs.push({ ...row, status: "active" });
-  assert.strictEqual(await ncs.stockForListing(row), 25);
+  assert.strictEqual(await ncs.stockForListing(row), ncs.ADVERTISE_MAX);
 
   world([]);
   assert.strictEqual(await ncs.stockForListing(row), 0);

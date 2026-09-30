@@ -126,8 +126,11 @@ test("nothing in the market enum is a stranger to the tag list", () => {
 
 test("the list stays a superset of every copy it replaced", () => {
   // The three former copies, verbatim, so a future trim cannot silently
-  // reintroduce the drift this module exists to end.
-  for (const tag of ["gameflip", "ggsel", "digiseller", "funpay", "zeusx", "plati", "epicnpc"]) {
+  // reintroduce the drift this module exists to end. "funpay" and "epicnpc"
+  // left deliberately with their markets on 2026-09-20; prod then held no
+  // drop reserved under either tag (checked 2026-09-30), so no reservation
+  // was reclassified as a real sale.
+  for (const tag of ["gameflip", "ggsel", "digiseller", "zeusx", "plati"]) {
     assert.ok(MARKET_CLAIM_TAGS.includes(tag), `${tag} dropped from the shared list`);
   }
 });

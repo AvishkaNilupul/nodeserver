@@ -105,7 +105,7 @@ test("S4: four markets on one shelf advertise the shelf, not four shelves", asyn
     await listingOn(offer, "eldorado"),
     await listingOn(offer, "playerauctions"),
     await listingOn(offer, "g2g"),
-    await listingOn(offer, "z2u"),
+    await listingOn(offer, "gameflip"),
   ];
 
   const shares = [];
@@ -128,7 +128,7 @@ test("S4: the remainder is handed out, so a short shelf is not floored to 0", as
   const rows = [
     await listingOn(offer, "eldorado"),
     await listingOn(offer, "g2g"),
-    await listingOn(offer, "z2u"),
+    await listingOn(offer, "playerauctions"),
     await listingOn(offer, "ggsel"),
   ];
 
@@ -149,7 +149,7 @@ test("S4: only ACTIVE listings take a share, and a lone listing takes it all", a
   await paste(offer, 5);
   const live = await listingOn(offer, "eldorado");
   await listingOn(offer, "g2g", { status: "delisted" });
-  await listingOn(offer, "z2u", { status: "sold" });
+  await listingOn(offer, "playerauctions", { status: "sold" });
 
   assert.equal(
     await supplied.stockFor(live, { deps }),
@@ -159,17 +159,16 @@ test("S4: only ACTIVE listings take a share, and a lone listing takes it all", a
 });
 
 // A ZeusX account-listing offer holds the one account it was published with and
-// never claims again (automatic delivery, no relist), and an EpicNPC post is a
-// hand-delivered thread with nothing claimed at all. Taking a share each, ten
+// never claims again (automatic delivery, no relist). Taking a share each, ten
 // single-account ZeusX offers would cut an Eldorado offer to a sliver of the
-// accounts actually left on the shelf.
-test("S4: ZeusX and EpicNPC rows never draw on the shelf, so take no share", async () => {
+// accounts actually left on the shelf. (EpicNPC posts, which claimed nothing,
+// were covered here too until EpicNPC was removed on 2026-09-20.)
+test("S4: ZeusX rows never draw on the shelf, so take no share", async () => {
   const offer = await offerOf();
   await paste(offer, 6);
   const eld = await listingOn(offer, "eldorado");
   const g2g = await listingOn(offer, "g2g");
   for (let i = 0; i < 4; i += 1) await listingOn(offer, "zeusx");
-  await listingOn(offer, "epicnpc");
 
   const shares = [
     await supplied.stockFor(eld, { deps }),
@@ -186,7 +185,7 @@ test("S4: another offer's listings never divide this shelf", async () => {
   await paste(theirs, 4);
   const row = await listingOn(mine, "eldorado");
   await listingOn(theirs, "g2g");
-  await listingOn(theirs, "z2u");
+  await listingOn(theirs, "playerauctions");
 
   assert.equal(await supplied.stockFor(row, { deps }), 4);
 });

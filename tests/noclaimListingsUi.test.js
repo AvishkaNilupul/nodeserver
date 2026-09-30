@@ -538,8 +538,12 @@ test("modal: unsupported markets are disabled for a no-claim set only", () => {
     "attr",
     "mpIsNoclaim",
     HELPERS +
-      "var MP_LABELS = { gameflip: 'Gameflip', digiseller: 'Plati', g2g: 'G2G', ggsel: 'GGSel', funpay: 'FunPay', epicnpc: 'EpicNPC', zeusx: 'ZeusX', eldorado: 'Eldorado', playerauctions: 'PlayerAuctions', z2u: 'Z2U' };" +
-      "var mpStatus = { gameflip: {configured: true}, digiseller: {configured: true}, g2g: {configured: true}, ggsel: {configured: true}, funpay: {configured: true}, zeusx: {configured: true}, eldorado: {configured: true}, playerauctions: {configured: true}, z2u: {configured: false} };" +
+      // The page's live markets since FunPay, EpicNPC and Z2U were removed
+      // (2026-09-20). ZeusX is configured but is the one market the no-claim
+      // layer cannot deliver; G2G has no keys, so the keys rule is exercised
+      // on a market the no-claim layer does support.
+      "var MP_LABELS = { gameflip: 'Gameflip', digiseller: 'Plati', g2g: 'G2G', ggsel: 'GGSel', zeusx: 'ZeusX', eldorado: 'Eldorado', playerauctions: 'PlayerAuctions' };" +
+      "var mpStatus = { gameflip: {configured: true}, digiseller: {configured: true}, g2g: {configured: false}, ggsel: {configured: true}, zeusx: {configured: true}, eldorado: {configured: true}, playerauctions: {configured: true} };" +
       TARGETS +
       "\nreturn renderPubTargets;",
   )($, esc, esc, () => nc);
@@ -555,10 +559,13 @@ test("modal: unsupported markets are disabled for a no-claim set only", () => {
       }));
 
   render();
+  assert.equal(labels().length, 7, "every live market is offered");
   for (const l of labels()) {
-    const off = ["funpay", "epicnpc", "zeusx", "z2u"].includes(l.mp);
-    assert.equal(l.disabled, off, l.mp + " disabled iff unsupported");
+    const off = l.mp === "zeusx";
+    const noKeys = l.mp === "g2g";
+    assert.equal(l.disabled, off || noKeys, l.mp + " disabled iff unsupported or keyless");
     if (off) assert.ok(l.text.endsWith(" (not for no-claim)"), l.text);
+    if (noKeys) assert.ok(l.text.endsWith(" (no keys)"), l.text);
   }
 
   nc = false;
@@ -566,7 +573,7 @@ test("modal: unsupported markets are disabled for a no-claim set only", () => {
   for (const l of labels()) {
     assert.ok(!l.text.includes("not for no-claim"), l.text);
     // Back to the keys rule alone.
-    assert.equal(l.disabled, l.mp === "z2u", l.mp);
+    assert.equal(l.disabled, l.mp === "g2g", l.mp);
   }
 });
 
