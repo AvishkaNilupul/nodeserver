@@ -354,6 +354,23 @@ test("reuse: warm bots still restart; the fresh top-up asks only for the gap", a
   assert.match(full.reason, /→ no fresh top-up\.$/);
 });
 
+test("reuse with every warm account on another live campaign and no gap: a recorded covered skip", async () => {
+  const game = "Pilot Spoken For Game";
+  await reset(game);
+  await research(game, 90);
+  const warm = await holders(game, 4, "sp");
+  // An ACTIVE sibling campaign holds the warm accounts, so none are free for a new campaign.
+  await AutoFarmTask.create({ game, campaignId: "sibling", decision: "reuse_existing", status: "active", assignedAccounts: warm, executedAt: new Date() });
+  await AutoFarmTask.create({ game, campaignId: "source", decision: "farm", status: "completed", assignedAccounts: warm, bots: [{ host: "tmp", file: "config_8.json", container: "bot8" }] });
+  AF = pilotOn([game]);
+  await brainSays(game, { c: "farm", t: 3, b: "own", w: 0.5 });
+  const v = await decide(game, { campaignId: "c-new", owned: warm, hostCache: new Map([["tmp|config_8.json", true]]) });
+  assert.equal(v.decision, "skip_already_covered", "retryable and recorded, not an empty reuse verdict");
+  assert.equal(v.wouldFarm, false);
+  assert.match(v.reason, /keep 3 in stock; 4 in stock .* Its warm accounts are all on another live campaign\./);
+  assert.ok(autoFarmer.RETRYABLE.has(v.decision));
+});
+
 /* =================================== the legacy engine =================================== */
 
 function legacyCtx(campaignId, info, owned, extra = {}) {
@@ -457,6 +474,8 @@ test("backfill: a pilot game gets only its gap, shared by its tasks; a covered o
   const skipGame = "Backfill Pilot Skip";
   const oldGame = "Backfill Old Rule";
   for (const g of [gapGame, fullGame, skipGame, oldGame]) await reset(g);
+  // backfill sweeps EVERY active task: earlier tests' active rows must not ride along
+  await AutoFarmTask.updateMany({ status: "active" }, { $set: { status: "completed" } });
   await AvailableAccount.deleteMany({});
   await pool(60, "p");
   const gapHolders = await holders(gapGame, 6, "gh");

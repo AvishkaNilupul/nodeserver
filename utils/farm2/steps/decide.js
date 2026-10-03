@@ -691,6 +691,18 @@ async function decideCampaign({ campaign, lane, cycle, af, shadow, hostCache, ct
     const gapNow = pv ? pilotGap() : null;
     const topUpWanted = pv ? gapNow : Math.max(0, (Number(alloc.target) || 0) - reuse.accounts.length);
     const topUpAllowed = hrs >= af2.minHoursLeft || forced;
+    if (pv && reuse.accounts.length === 0 && topUpWanted === 0) {
+      // Nothing to reuse (every warm account is already on another live
+      // campaign) and no gap to fill: the brain's covered skip, retryable and
+      // recorded — not a reuse verdict with nothing in it, which the lane would
+      // neither execute nor write, leaving the campaign invisible on the
+      // Auto-farm tab while it is re-decided every cycle.
+      return skip(
+        "skip_already_covered",
+        brainPilot.planReason(pv, pilotStock, 0) + " Its warm accounts are all on another live campaign.",
+        { targetAccounts: pv.t },
+      );
+    }
     if (pv && topUpAllowed && topUpWanted > 0) brainPilot.noteGranted(hostCache, pilot.key, topUpWanted);
     return {
       ...common,

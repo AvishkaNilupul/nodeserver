@@ -86,4 +86,19 @@ probe budget), World of Tanks (same shape as Albion).
 ## 8. Rollback
 `setAutoFarm({brainPilot: {enabled: false, …}})` or the page's switch: no restart, nothing to undo — rows written
 during the pilot are ordinary rows (their `targetAccounts` is the brain's number, which is lower; the old backfill
-reads it as a floor-clamped target). Full code rollback: restore the backup's files and restart.
+reads it as a floor-clamped target). A campaign the brain skipped (`skip_low_demand`, terminal) stays skipped until it
+ends, as any terminal skip does; the Auto-farm tab's Rescan re-decides it under the old rule. Full code rollback:
+restore the backup's files and restart.
+
+## 9. Staged on production (2026-10-03, real data, every write blocked, the pilot on in memory only)
+- Verdicts 15 min old, all five brain-led: Albion farm 15 · Marvel Rivals farm 13 · NBA 2K27 farm 12 · Plants on Fire
+  and Predecessor skip (a returning probe held by the full probe budget → `skip_probe_budget`, retryable).
+- Stock (unsold holders + farming now): Albion 270 + 0, Marvel Rivals 198 + 0, NBA 2K27 43 + 27, Plants on Fire 42,
+  Predecessor 88 — every gap is 0. (The price tracker's "on hand" reads the engine's last recorded coverage, a stale
+  snapshot; the pilot counts live with the coverage gate's own definition.)
+- Every live campaign of the five is already settled (active rows), so nothing is re-decided on switch-on. What a new
+  campaign would get: Albion reuse 8, top-up 52 → 0 (and 60 → 0 for a second campaign whose warm accounts are taken);
+  Marvel Rivals reuse 57, top-up 3 → 0; NBA 2K27 unchanged (0); Plants on Fire and Predecessor reuse 34 / 32 → queued.
+- Backfill: Albion's per-task targets would add up to 8 (recycled accounts only) → 0; the others 0 either way. The +3
+  ratchet is held for all five. Health check ok (5 of 5 brain-led). GET route ok; a misspelt game is refused.
+- 0 data writes, 0 bot-host writes (49 read commands); only Mongoose's collection-exists probes were blocked.
