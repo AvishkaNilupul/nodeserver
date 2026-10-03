@@ -614,6 +614,171 @@ router.post("/auto-farm/settings", requireSuperadmin, async (req, res) => {
   }
 });
 
+// ---------------------------------------------------------------------------
+// The farm brain's LIVE PILOT (docs/BRAIN-PILOT.md, utils/brainPilot.js): for
+// the listed games the brain's verdict decides how many accounts the claim
+// farm holds. GET is the page's read-out; POST is the switch and the list.
+// ---------------------------------------------------------------------------
+const DAY_MS = 24 * 3600 * 1000;
+const PILOT_BEFORE_DAYS = 30;
+
+// What the farm did for one game in [from, to): accounts claimed from the pool
+// for it, and the top-ups among them.
+async function pilotActivity(game, from, to) {
+  const PoolUsageEvent = require("../models/PoolUsageEvent");
+  const range = { $gte: from, $lt: to };
+  const [claimed, topups] = await Promise.all([
+    PoolUsageEvent.countDocuments({ game, event: "claimed", at: range }).maxTimeMS(10000),
+    AutoFarmEvent.aggregate([
+      { $match: { game, type: "topped_up", at: range } },
+      { $group: { _id: null, n: { $sum: 1 }, accounts: { $sum: "$count" } } },
+    ]).option({ maxTimeMS: 10000 }),
+  ]);
+  return {
+    claimed,
+    topups: topups[0] ? topups[0].n : 0,
+    toppedUpAccounts: topups[0] ? topups[0].accounts : 0,
+  };
+}
+
+router.get("/auto-farm/brain-pilot", requireSuperadmin, async (req, res) => {
+  try {
+    const brainPilot = require("../utils/brainPilot");
+    const DemandBrainRow = require("../models/DemandBrainRow");
+    const af = settings.getAutoFarm();
+    const owned = await autoFarmer.ownedAccounts();
+    const st = await brainPilot.status({ af, owned });
+    const cfg = brainPilot.config(af);
+    const now = Date.now();
+    for (const row of st.rows) {
+      const start = cfg.started[row.key] ? new Date(cfg.started[row.key]) : null;
+      row.started = start;
+      const last = await AutoFarmTask.findOne({ game: row.game })
+        .sort({ decidedAt: -1 })
+        .select("campaignName decision status reason decidedAt targetAccounts assignedAccounts decisionInputs.brain")
+        .lean();
+      row.lastDecision = last
+        ? {
+            campaign: last.campaignName || "",
+            decision: last.decision,
+            status: last.status,
+            at: last.decidedAt,
+            reason: String(last.reason || "").slice(0, 300),
+            accounts: (last.assignedAccounts || []).length,
+            byBrain: !!(last.decisionInputs && last.decisionInputs.brain && last.decisionInputs.brain.pilot && !last.decisionInputs.brain.fallback),
+          }
+        : null;
+      // Before / since: what the farm added for the game since it joined the
+      // pilot, against the 30 days before (shown per week), and the brain's
+      // forecast then and now — did sales hold up?
+      if (start) {
+        const days = Math.max(1 / 24, (now - start.getTime()) / DAY_MS);
+        const since = await pilotActivity(row.game, start, new Date(now));
+        const before = await pilotActivity(row.game, new Date(start.getTime() - PILOT_BEFORE_DAYS * DAY_MS), start);
+        const atStart = await DemandBrainRow.findOne({ k: row.key, f: "claim", at: { $gte: new Date(start.getTime() - 2 * 3600 * 1000) } })
+          .sort({ at: 1 })
+          .select("at br.w")
+          .lean();
+        row.activity = {
+          days: Math.round(days * 10) / 10,
+          since,
+          before: { ...before, days: PILOT_BEFORE_DAYS },
+          claimedPerWeekSince: Math.round(((since.claimed * 7) / days) * 10) / 10,
+          claimedPerWeekBefore: Math.round(((before.claimed * 7) / PILOT_BEFORE_DAYS) * 10) / 10,
+          forecastAtStart: atStart && atStart.br ? atStart.br.w : null,
+        };
+      }
+    }
+    res.json({ success: true, ...st, started: cfg.started });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
+router.post("/auto-farm/brain-pilot", requireSuperadmin, async (req, res) => {
+  try {
+    const brainPilot = require("../utils/brainPilot");
+    const { normGame } = require("../utils/priceTracker/setIdentity");
+    const DemandBrainRow = require("../models/DemandBrainRow");
+    const b = req.body || {};
+    const af = settings.getAutoFarm();
+    const cur = brainPilot.config(af);
+    const next = {
+      enabled: cur.enabled,
+      games: cur.games,
+      maxAgeMin: cur.maxAgeMin,
+      since: cur.since ? cur.since.toISOString() : null,
+      started: { ...cur.started },
+    };
+    if ("games" in b) {
+      const raw = Array.isArray(b.games) ? b.games : String(b.games || "").split(/[\n,]+/);
+      const games = [];
+      const seen = new Set();
+      for (const g of raw) {
+        const label = String(g || "").trim();
+        const key = normGame(label);
+        if (!key || seen.has(key)) continue;
+        seen.add(key);
+        games.push(label);
+      }
+      if (games.length > brainPilot.MAX_GAMES) {
+        return res.status(400).json({ success: false, message: "At most " + brainPilot.MAX_GAMES + " pilot games." });
+      }
+      const noClaim = games.filter((g) => settings.isNoClaimGame(g));
+      if (noClaim.length) {
+        return res.status(400).json({
+          success: false,
+          message: "No-claim games are farmed by the no-claim system, not the claim farm: " + noClaim.join(", "),
+        });
+      }
+      // Only games the brain has decided lately — a misspelt name would
+      // otherwise sit on the list, quietly never matching anything.
+      const recent = new Date(Date.now() - DAY_MS);
+      const unknown = [];
+      for (const g of games) {
+        const has = await DemandBrainRow.exists({ k: normGame(g), f: "claim", at: { $gte: recent } });
+        if (!has) unknown.push(g);
+      }
+      if (unknown.length) {
+        return res.status(400).json({
+          success: false,
+          message: "The farm brain has no verdict in the last 24 h for: " + unknown.join(", ") + " (check the spelling against the brain's Games tab).",
+        });
+      }
+      next.games = games;
+    }
+    if ("maxAgeMin" in b) {
+      const m = Math.floor(Number(b.maxAgeMin));
+      if (!Number.isFinite(m) || m < 30 || m > 1440) {
+        return res.status(400).json({ success: false, message: "maxAgeMin must be 30–1440 minutes." });
+      }
+      next.maxAgeMin = m;
+    }
+    if ("enabled" in b) next.enabled = b.enabled === true;
+    // When each game joined the pilot (the page's before / since): kept for a
+    // game that stays, stamped now for one that joins while the pilot is on,
+    // dropped for one that leaves — and restamped for every game when the
+    // pilot is switched (back) on, so an off period never counts as pilot time.
+    const nowIso = new Date().toISOString();
+    const switchedOn = next.enabled && !cur.enabled;
+    const started = {};
+    for (const g of next.games) {
+      const key = normGame(g);
+      const at = switchedOn ? nowIso : next.started[key] || (next.enabled ? nowIso : null);
+      if (at) started[key] = at;
+    }
+    next.started = started;
+    if (switchedOn) next.since = nowIso;
+    const saved = await settings.setAutoFarm(
+      { brainPilot: next },
+      { actor: require("../utils/systemLog").actorFromReq(req) },
+    );
+    res.json({ success: true, brainPilot: saved.brainPilot });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
 // APPROVE a dry-run plan: execute it for real, right now.
 router.post(
   "/auto-farm/tasks/:id/approve",

@@ -192,6 +192,12 @@ const autoFarmTaskSchema = new mongoose.Schema(
             ),
             default: null,
           },
+          // The farm brain pilot's record (docs/BRAIN-PILOT.md §4.6,
+          // utils/decisionInputs.withBrainInputs): which rule decided a pilot
+          // game's row, the brain's target and the stock it was measured
+          // against. Mixed, optional under the same version; declared here or
+          // strict mode drops it on $set.
+          brain: { type: mongoose.Schema.Types.Mixed, default: undefined },
         },
         { _id: false },
       ),

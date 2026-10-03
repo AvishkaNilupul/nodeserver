@@ -188,6 +188,26 @@ function hasReuseInputs(di) {
   return typeof di.reuse.free === "number" && Number.isFinite(di.reuse.free);
 }
 
+// ---------------------------------------------------------------------------
+// The FARM BRAIN PILOT record — an optional extension under the same version
+// (docs/BRAIN-PILOT.md §4.6, utils/brainPilot.record).
+//
+// A pilot game's decision is made from the brain's verdict, not from the
+// sellability inputs above, so the replay must not score it against the old
+// economics. `brain` says which rule decided the row: { pilot: true, c, t, b,
+// held, w, at, holders, inFlight, stock, gap } when the brain did, and
+// { pilot: true, fallback } when a pilot game fell back to the old rule (that
+// row IS the old rule's and is scored as one). Absent on every other row.
+function withBrainInputs(di, brain) {
+  if (!di || typeof di !== "object" || !brain) return di;
+  return { ...di, brain };
+}
+
+// Was this row decided by the brain (not by the old rule)?
+function isBrainLed(di) {
+  return !!(di && typeof di === "object" && di.brain && di.brain.pilot === true && !di.brain.fallback);
+}
+
 module.exports = {
   DECISION_INPUTS_VERSION,
   AF_FIELDS,
@@ -196,4 +216,6 @@ module.exports = {
   buildReuseInputs,
   withReuseInputs,
   hasReuseInputs,
+  withBrainInputs,
+  isBrainLed,
 };

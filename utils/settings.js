@@ -132,6 +132,12 @@ const AUTO_FARM_DEFAULTS = {
   noclaimSizeMaxPerRun: 60,
   noclaimMaxBots: 40, // most no-claim containers (any state) the allocator may own (0 = off)
   noclaimBurstGuard: false, // dark: one-day hand/bulk sale bursts stop reading as weekly demand
+  // The farm brain's LIVE PILOT (docs/BRAIN-PILOT.md, utils/brainPilot.js): for
+  // the listed games the brain's verdict decides how many accounts the claim
+  // farm holds — only the gap between its target and the stock already there
+  // is farmed. Off = every game uses the old rule (ships dark). Read on every
+  // decision and backfill pass; no restart.
+  brainPilot: { enabled: false, games: [], maxAgeMin: 150, since: null, started: {} },
   // Per-game overrides on the no-claim target, keyed like noClaimGames:
   //   { "overwatch": { coverageDays: 21, safetyStock: 10, min: 40, max: 300 } }
   // Any field may be omitted and falls back to the global value above.

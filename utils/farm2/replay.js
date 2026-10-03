@@ -531,6 +531,26 @@ async function replayDecision(task, { af, now = Date.now() } = {}) {
     legacyDemandScore: task.demandScore == null ? null : Number(task.demandScore),
   };
 
+  // A farm brain pilot decision (docs/BRAIN-PILOT.md) was made from the
+  // brain's verdict, not from these economics, so it is reported, never
+  // scored: an "agree" or "disagree" against demandAllocation would measure
+  // the pilot, not the replay. A pilot game's FALLBACK row is the old rule's
+  // and is scored as usual.
+  if (inputsMod.isBrainLed(task.decisionInputs)) {
+    const br = task.decisionInputs.brain;
+    return {
+      ...base,
+      verdict: "brain_led",
+      detail:
+        "decided by the farm brain pilot (" +
+        br.c +
+        " " +
+        br.t +
+        (br.stock != null ? ", stock " + br.stock : "") +
+        ") — not scored against the old economics",
+    };
+  }
+
   const inputs = await reconstructInputs(task, { af, now });
   if (inputs.fidelity === FIDELITY.UNREPLAYABLE) {
     return {
@@ -781,6 +801,8 @@ function summarise(rows, { maxAgeDays, af } = {}) {
     partialFidelity: rows.filter((r) => r.fidelity === FIDELITY.PARTIAL).length,
     inconclusive: inconclusive.length,
     unreplayable: unreplayable.length,
+    // Farm brain pilot decisions: reported, not scored (replayDecision).
+    brainLed: by("brain_led").length,
     errors: errored.length,
     gapCounts,
     perGame,

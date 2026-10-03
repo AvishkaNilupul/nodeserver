@@ -1754,11 +1754,22 @@ async function refillMarkets(task, { perMarketStock = 3 } = {}) {
 
   // Supply ran dry mid-refill? Raise the target so the farmer's backfill
   // pass claims more pool accounts for this game ("farm more" leg).
+  //
+  // Never for a farm brain pilot game while the brain decides it
+  // (docs/BRAIN-PILOT.md §4.5): its backfill tops up only the gap between the
+  // brain's target and the stock, and a sale opens that gap by itself. An
+  // unreadable pilot state lets the old ratchet run, as the old rule would.
   if (cursor >= spare.length && actions.length === 0 && heldBack === 0) {
+    let brainHolds = false;
+    try {
+      brainHolds = await require("./brainPilot").holdsTarget(task.game);
+    } catch {
+      brainHolds = false;
+    }
     const target =
       Number(task.targetAccounts) || Number(task.plannedAccounts) || 0;
     const have = (task.assignedAccounts || []).length;
-    if (have >= target) {
+    if (!brainHolds && have >= target) {
       task.targetAccounts = have + per;
       actions.push("target raised to " + task.targetAccounts);
     }

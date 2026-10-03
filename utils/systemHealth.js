@@ -85,6 +85,10 @@ const REAL_DEPS = {
   unclaimedAllocator: () => loadedModule("./unclaimedAllocator"),
   demandBrain: () => loadedModule("./demandBrain"),
   hostCapacity: () => loadedModule("./hostCapacity"),
+  // The farm brain's live pilot (docs/BRAIN-PILOT.md). Its state is settings
+  // plus the brain's logged rows, so a fresh copy reads the same as the
+  // server's — no loadedModule() needed.
+  brainPilot: () => require("./brainPilot"),
   // How long this process has been up. Those in-memory stamps start empty at
   // every restart, so the restart is where a loop's clock starts.
   uptimeMs: () => () => process.uptime() * 1000,
@@ -3269,6 +3273,67 @@ const CHECKS = [
           "letting every new container through unweighed, until a read succeeds " +
           "again. Under the gate the farms start no new container on that host; " +
           "bots already running keep their seats.",
+        items: capItems(items),
+      };
+    },
+  },
+
+  {
+    id: "farm.brainPilot",
+    title: "Farm brain pilot deciding its games",
+    group: "loops",
+    severity: "warn",
+    // docs/BRAIN-PILOT.md §7: while the live pilot is on, every pilot game
+    // should be decided by a fresh brain verdict. A game whose verdict is
+    // stale, missing or abstained falls back to the old rule for that use —
+    // safe, but then the pilot is not running there, which is worth a warning.
+    // Reads settings and the brain's newest row per game (an indexed read);
+    // never the stock, which the page shows.
+    async run(ctx) {
+      const bp = ctx.dep("brainPilot");
+      const af = ctx.dep("settings").getAutoFarm();
+      const cfg = bp.config(af);
+      if (!cfg.enabled) {
+        return {
+          status: "ok",
+          measured: "off",
+          threshold: "warn while the pilot is on and a pilot game falls back to the old rule",
+          summary:
+            "The live pilot is off — every game uses the old rule." +
+            (cfg.games.length ? " Listed for when it is on: " + cfg.games.join(", ") + "." : ""),
+          items: [],
+        };
+      }
+      const items = [];
+      for (const game of cfg.games) {
+        let p;
+        try {
+          p = await bp.verdictFor(game, { af, quiet: true });
+        } catch (e) {
+          p = { active: false, fallback: String((e && e.message) || e).slice(0, 120), verdict: null };
+        }
+        const v = p.verdict;
+        items.push({
+          label: game,
+          status: p.active ? "ok" : "warn",
+          verdict: v ? v.c + (v.c === "skip" ? "" : " " + v.t) : null,
+          age: v ? v.ageMin + " min" : null,
+          note: p.active ? null : p.fallback,
+        });
+      }
+      const falling = items.filter((i) => i.status !== "ok");
+      return {
+        status: worstStatus(items),
+        measured: items.length - falling.length + " of " + items.length + " brain-led",
+        threshold: "every pilot game decided by a brain verdict at most " + cfg.maxAgeMin + " min old",
+        summary: falling.length
+          ? falling.length + " pilot game(s) on the old rule: " + falling.map((i) => i.label + " (" + i.note + ")").join("; ")
+          : "All " + items.length + " pilot game(s) decided by the brain: " + items.map((i) => i.label + " → " + i.verdict).join(", "),
+        detail:
+          "The live pilot (docs/BRAIN-PILOT.md) lets the farm brain decide how many accounts the listed " +
+          "games hold. Each use reads the brain's newest logged verdict for the game; one older than " +
+          cfg.maxAgeMin + " min, missing, or abstained falls back to the old rule for that decision — " +
+          "nothing breaks, but the pilot is not deciding that game until the brain logs again (it runs hourly).",
         items: capItems(items),
       };
     },

@@ -245,9 +245,17 @@
       if (!r.ok || !j || j.success === false) throw new Error((j && j.message) || "HTTP " + r.status);
       return j;
     }
+    // The page's one write: the farm brain pilot's switch and game list (Farm brain → Live pilot).
+    async function apiPost(path, body) {
+      var r = await fetch(path, { method: "POST", credentials: "same-origin", headers: { Accept: "application/json", "Content-Type": "application/json" }, body: JSON.stringify(body || {}) });
+      if (r.status === 401 || r.status === 403) throw new Error("Not signed in as a superadmin with 2FA.");
+      var j = await r.json().catch(function () { return null; });
+      if (!r.ok || !j || j.success === false) throw new Error((j && j.message) || "HTTP " + r.status);
+      return j;
+    }
 
     var page = document.getElementById("page");
-    var TABS = [["games", "Games"], ["market", "Market radar"], ["brain", "Farm brain (test)"], ["overview", "Overview"], ["curve", "Price curve"], ["sets", "Same items"], ["advice", "Advice"], ["sales", "Sales ledger"], ["suggest", "Suggest"]];
+    var TABS = [["games", "Games"], ["market", "Market radar"], ["brain", "Farm brain"], ["overview", "Overview"], ["curve", "Price curve"], ["sets", "Same items"], ["advice", "Advice"], ["sales", "Sales ledger"], ["suggest", "Suggest"]];
     var MARKETS = ["gameflip", "ggsel", "eldorado", "g2g", "playerauctions", "zeusx", "digiseller"];
     var state = { tab: (location.hash || "#games").slice(1), overview: null };
     if (!TABS.some(function (t) { return t[0] === state.tab; })) state.tab = "games";
@@ -261,7 +269,7 @@
       page.innerHTML =
         '<div class="head"><div><h1>Price tracker</h1>' +
         '<div class="sub">What each market really pays for the same items, whether lower prices really sell more, and what each listing should cost. ' +
-        'Read-only — nothing here lists, delists or reprices, and it never calls a marketplace.</div></div>' +
+        'Read-only — nothing here lists, delists or reprices, and it never calls a marketplace. The one switch is the farm brain\'s live pilot (Farm brain → Live pilot).</div></div>' +
         '<div class="head-actions"><button id="refreshBtn">Refresh</button></div></div>' +
         '<div class="tabs">' + TABS.map(function (t) {
           return '<button class="tab' + (t[0] === state.tab ? " on" : "") + '" data-tab="' + t[0] + '">' + t[1] + "</button>";
@@ -821,7 +829,7 @@
     // One demand model for both farms, in TEST MODE: what it would tell each farm per game, beside
     // what each farm's own logic says at the same moment, and how well each one forecasts. It
     // changes nothing: no farm decision, setting, listing or account.
-    var BR_VIEWS = [["overview", "Overview"], ["games", "Games"], ["accuracy", "Accuracy"]];
+    var BR_VIEWS = [["overview", "Overview"], ["pilot", "Live pilot"], ["games", "Games"], ["accuracy", "Accuracy"]];
     var DIFF_LABEL = { agree: "same answer", "agree-skip": "both skip", "brain-more": "brain: more", "brain-less": "brain: fewer", "brain-farm": "brain: farm (today: skip)", "brain-skip": "brain: skip (today: farm)", "brain-unknown": "brain: no evidence", "old-error": "today's logic: error", mirror: "brain could not compute (shows today's)" };
     var DIFF_CLS = { agree: "s-ok", "agree-skip": "s-ok", "brain-more": "s-more", "brain-less": "s-less", "brain-farm": "s-more", "brain-skip": "s-warn", "brain-unknown": "s-unknown", "old-error": "s-fail", mirror: "s-unknown" };
     var EST_LABEL = { engine: "today's auto-farm count (45 d)", avg45: "45-day average", avg30: "30-day average", max30_14: "larger of 30 / 14 days", v2: "no-claim feeder rule", v2g: "no-claim feeder rule, hand/pack sales at raw rate", sba: "irregular-sales forecast (SBA)", tsb: "irregular-sales forecast, fades dying games (TSB)", listed: "only days we had stock" };
@@ -915,6 +923,51 @@
           (cfg.engine && cfg.engine.floor ? "; both sides keep the auto-farm's shelf floor of " + esc(cfg.engine.floor) + " accounts" : "") + ". All adjustable live under <span class=\"mono\">autoFarm.demandBrain</span>.</div>" +
           ((j.notes || []).length ? '<h4 class="sec">Notes from this run</h4>' + j.notes.map(function (n) { return '<div class="flagbox info">' + esc(n) + "</div>"; }).join("") : "");
         wireRows();
+        return;
+      }
+      if (f.view === "pilot") {
+        // The live pilot (docs/BRAIN-PILOT.md): for these games the brain decides how many accounts
+        // the auto-farm holds; only the gap between its target and the stock already there is farmed.
+        var p = await api("/auto-farm/brain-pilot");
+        if (stale(g)) return;
+        var DEC = { farm: "farm", probe: "probe", reuse_existing: "reuse warm bots", skip_low_demand: "skip (no demand)", skip_already_covered: "skip (stock covers it)", skip_probe_budget: "queued (probe budget)", skip_ends_soon: "skip (ends soon)", skip_no_accounts: "skip (pool short)", skip_no_capacity: "skip (no capacity)", skip_host_offline: "skip (host offline)", skip_reuse_only: "skip (reuse-only, none free)" };
+        var pilotRow = function (r) {
+          var v = r.verdict, st = r.stock, a = r.activity, ld = r.lastDecision;
+          var mode = !p.enabled ? '<span class="pill s-unknown">pilot off — old rule</span>'
+            : r.active ? '<span class="pill s-ok">brain decides</span>'
+            : '<span class="pill s-warn">falling back to the old rule</span>';
+          return '<div class="row"><div class="r1"><span class="t">' + esc(r.game) + " " + mode + '</span><span class="amt">brain <b>' + verdictTxt(v) + "</b>" +
+            (st ? ' · stock <b>' + esc(st.stock) + "</b> (" + esc(st.holders) + " unsold + " + esc(st.inFlight) + " farming)" : "") +
+            (r.gap != null ? " · adds <b>" + esc(r.gap) + "</b>" : "") + "</span></div>" +
+            '<div class="r2">' +
+            (v ? "<span>verdict " + esc(ago(v.at)) + (v.w != null ? " · sells " + esc(v.w) + "/wk" : "") + "</span>" : "") +
+            (r.fallback ? '<span class="bad">' + esc(r.fallback) + "</span>" : "") +
+            (r.stockError ? '<span class="bad">stock: ' + esc(r.stockError) + "</span>" : "") +
+            (ld ? "<span>last decision: " + esc(DEC[ld.decision] || ld.decision) + " " + esc(ago(ld.at)) + (ld.byBrain ? " (by the brain)" : " (old rule)") + "</span>" : "") +
+            (a ? "<span>accounts added: " + esc(a.claimedPerWeekSince) + "/wk since " + esc(day(r.started)) + " vs " + esc(a.claimedPerWeekBefore) + "/wk in the 30 days before</span>" : "") +
+            (a && a.forecastAtStart != null && v ? "<span>forecast " + esc(a.forecastAtStart) + " → " + esc(v.w) + "/wk</span>" : "") +
+            "</div>" + (ld && ld.reason ? '<div class="why">' + esc(ld.reason) + "</div>" : "") + "</div>";
+        };
+        box().innerHTML =
+          '<div class="basisbar">' + (p.enabled ? '<span class="pill s-ok">LIVE PILOT ON</span>' : '<span class="pill s-unknown">live pilot off</span>') +
+          " For these games the farm brain decides how many accounts the auto-farm holds: it counts what is already there (unsold accounts holding the game's drops + accounts farming it now) and farms only the gap to its target. Accounts already farming finish their campaigns; nothing is pulled out. A verdict older than " + esc(p.maxAgeMin) + " min, or one the brain abstains on, falls back to the old rule for that decision." +
+          (p.since ? " On since " + esc(String(p.since).slice(0, 16).replace("T", " ")) + " UTC." : "") + "</div>" +
+          (p.rows.length ? '<div class="rows">' + p.rows.map(pilotRow).join("") + "</div>" : '<div class="empty">No pilot games listed.</div>') +
+          '<h4 class="sec">Switch and games</h4><div class="basisbar">One game per line, as the brain names it (its Games tab). No-claim games cannot be pilot games. Takes effect on the next decision and the next top-up pass; no restart.</div>' +
+          '<div class="ctl" style="align-items:flex-start;flex-wrap:wrap"><textarea id="pg" rows="6" style="min-width:260px;flex:1">' + esc((p.games || []).join("\n")) + "</textarea>" +
+          '<div style="display:flex;flex-direction:column;gap:8px"><button id="pgSave">Save game list</button><button id="pgToggle">' + (p.enabled ? "Turn the pilot OFF (old rule for every game)" : "Turn the pilot ON") + "</button></div></div>" +
+          '<div id="pgMsg" class="note"></div>';
+        var msg = function (t, bad) { var el = page.querySelector("#pgMsg"); if (el) { el.textContent = t; el.className = bad ? "note bad" : "note"; } };
+        page.querySelector("#pgSave").onclick = async function () {
+          try { await apiPost("/auto-farm/brain-pilot", { games: page.querySelector("#pg").value.split("\n") }); msg("Saved."); renderBrain(); }
+          catch (e) { msg(e.message, true); }
+        };
+        page.querySelector("#pgToggle").onclick = async function () {
+          var on = !p.enabled;
+          if (!confirm(on ? "Turn the live pilot ON? The brain will decide how many accounts these games farm." : "Turn the live pilot OFF? Every game goes back to the old rule on its next decision.")) return;
+          try { await apiPost("/auto-farm/brain-pilot", { enabled: on }); msg(on ? "Pilot on." : "Pilot off."); renderBrain(); }
+          catch (e) { msg(e.message, true); }
+        };
         return;
       }
       if (f.view === "games") {

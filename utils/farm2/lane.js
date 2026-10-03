@@ -193,6 +193,15 @@ async function lastDecidedAtFor(lane, campaigns) {
 function skipAnnouncement(verdict, previousDecision) {
   const d = verdict.decision;
   if (previousDecision === d) return null;
+  // A farm-brain pilot decision (docs/BRAIN-PILOT.md) carries its own numbers
+  // in the reason — the brain's target and the stock it counted — so the
+  // announcement is that reason, on the same two transitions.
+  if (
+    (d === "skip_low_demand" || d === "skip_already_covered") &&
+    /^Farm brain \(pilot\)/.test(String(verdict.reason || ""))
+  ) {
+    return "🤖 Auto-farm SKIP (lane) — " + verdict.game + "\n" + verdict.reason;
+  }
   if (d === "skip_low_demand") {
     const cooldown = /untested market/i.test(verdict.reason || "");
     return (

@@ -28,7 +28,12 @@ const {
   buildDecisionInputs,
   buildReuseInputs,
   withReuseInputs,
+  withBrainInputs,
 } = require("../../decisionInputs");
+// The farm brain's live pilot (docs/BRAIN-PILOT.md): for the owner's pilot
+// games the brain's verdict replaces demandAllocation's, and only the gap
+// between its target and the stock already there is farmed.
+const brainPilot = require("../../brainPilot");
 // The account-count half of the shadow comparison, scored only when both
 // engines counted the same thing (utils/farm2/accountGap.js).
 const { compareAccounts } = require("../accountGap");
@@ -510,6 +515,15 @@ async function decideCampaign({ campaign, lane, cycle, af, shadow, hostCache, ct
   // comparison would report as a real divergence.
   const alloc = b.demandAllocation(research, af2, salesRaw, { probeAllowed, game });
 
+  // The farm brain pilot. For a pilot game with a usable verdict, `pv` is the
+  // brain's call and decides below; `alloc` stays computed and recorded (the
+  // old rule's view, and the fallback whenever the verdict is not usable).
+  // A shadow lane decides nothing real, so it never takes the pilot.
+  let pilot = shadow
+    ? { listed: false, active: false, key: "", fallback: null, verdict: null }
+    : await brainPilot.verdictFor(game, { af: af2 });
+  let pv = pilot.active ? pilot.verdict : null;
+
   // Non-probe campaigns must at least fill every enabled market's shelf. Read
   // here, once, because it is both a coverage-gate input and part of the
   // recorded snapshot.
@@ -539,7 +553,9 @@ async function decideCampaign({ campaign, lane, cycle, af, shadow, hostCache, ct
     internalSales: sales.count,
     effectiveDemand: alloc.effective ?? null,
     hoursLeft: Number.isFinite(hrs) ? Math.round(hrs * 10) / 10 : null,
-    decisionInputs: recordedInputs,
+    // A pilot game's row says which rule decided it (the brain, or the old
+    // rule as its fallback); the stock is added once it has been read.
+    decisionInputs: withBrainInputs(recordedInputs, brainPilot.record(pilot)),
   };
   const skip = (decision, reason, extra = {}) => ({
     ...common,
@@ -551,7 +567,8 @@ async function decideCampaign({ campaign, lane, cycle, af, shadow, hostCache, ct
     ...extra,
   });
 
-  if (alloc.skip) {
+  // The old rule's sellability skip — also what a pilot game falls back to.
+  const oldSkip = () => {
     const budgetHold = alloc.probeBlocked && probeBudgetBlocked;
     return skip(
       budgetHold ? "skip_probe_budget" : "skip_low_demand",
@@ -561,7 +578,26 @@ async function decideCampaign({ campaign, lane, cycle, af, shadow, hostCache, ct
           : "Untested market, but within the post-failure cooldown — no accounts spent."
         : `Effective demand ${alloc.demand} (market research + ${sales.count} own recent sales) — items for this game don't sell.`,
     );
+  };
+
+  if (pv && pv.c === "skip") {
+    // The brain's skip. A probe it held for the budget is queued (retryable),
+    // as the engine queues its own; anything else is terminal, as today.
+    return skip(pv.held === "budget" ? "skip_probe_budget" : "skip_low_demand", brainPilot.skipReason(pv));
   }
+  if (pv && pv.c === "probe" && probeBudgetBlocked) {
+    // The brain counted the probe budget at its last run; the engine's own
+    // count, read now, says it is full. Both must allow a probe.
+    return skip(
+      "skip_probe_budget",
+      "Farm brain (pilot): a probe of " +
+        pv.t +
+        ", but " +
+        (Number(af2.probeMaxGames) || 0) +
+        " probes are already running (budget full) — queued.",
+    );
+  }
+  if (!pv && alloc.skip) return oldSkip();
 
   // --- 2. Host gate --------------------------------------------------------
   // Before reuse-first, as in the legacy engine: an unreachable host cannot
@@ -578,6 +614,45 @@ async function decideCampaign({ campaign, lane, cycle, af, shadow, hostCache, ct
         " unreachable — will retry next tick.",
     );
   }
+
+  // The pilot game's stock — what the old system already built for it, which
+  // the brain's target is measured against (docs/BRAIN-PILOT.md §3) — read
+  // once here, for both the reuse top-up and the fresh plan. A read failure
+  // makes this decision fall back to the old rule, including its own skip.
+  let pilotStock = null;
+  if (pv) {
+    try {
+      const stashNow =
+        ctx && ctx.farmMap ? ctx.farmMap : await resolveStash({ hostOnline: true, cycle, hostCache });
+      const ownedNow =
+        ctx && Object.prototype.hasOwnProperty.call(ctx, "owned") ? ctx.owned : await resolveOwned({ hostCache });
+      const suspended = await memo(hostCache, "__brainPilot:suspended", () =>
+        require("../../suspendedAccounts")
+          .suspendedLoginSet()
+          .catch(() => null),
+      );
+      pilotStock = await brainPilot.stockFor(game, {
+        owned: ownedNow,
+        stash: stashNow && stashNow.logins ? stashNow.logins : null,
+        suspended,
+      });
+    } catch (e) {
+      pilot = {
+        ...pilot,
+        active: false,
+        fallback: "stock could not be read (" + String((e && e.message) || e).slice(0, 80) + ")",
+      };
+      pv = null;
+      common.decisionInputs = withBrainInputs(recordedInputs, brainPilot.record(pilot));
+      if (alloc.skip) return oldSkip();
+    }
+  }
+  // What the brain still wants added for the game: its target minus the stock,
+  // minus what this cycle already handed another of the game's campaigns.
+  const pilotGap = () =>
+    Math.max(0, brainPilot.gapOf(pv.t, pilotStock.stock) - brainPilot.grantedSoFar(hostCache, pilot.key));
+  // Every row from here on carries the stock and gap it was decided against.
+  if (pv) common.decisionInputs = withBrainInputs(recordedInputs, brainPilot.record(pilot, pilotStock, pilotGap()));
 
   // Forced games (af.forceGames — multi-day events whose per-day campaigns are
   // each shorter than the floor) bypass the time gate, and only it. Needed by
@@ -610,8 +685,13 @@ async function decideCampaign({ campaign, lane, cycle, af, shadow, hostCache, ct
     // arbiter allows and the execute step spends it. `plannedAccounts` stays
     // the reused count — that is what legacy's reuse row records — and the
     // top-up shows up as assignedAccounts growth, exactly as legacy's does.
-    const topUpWanted = Math.max(0, (Number(alloc.target) || 0) - reuse.accounts.length);
+    // A pilot game tops up only the brain's gap — its target minus the stock
+    // already there (the reused accounts are part of that stock) — never
+    // `old target − reused`.
+    const gapNow = pv ? pilotGap() : null;
+    const topUpWanted = pv ? gapNow : Math.max(0, (Number(alloc.target) || 0) - reuse.accounts.length);
     const topUpAllowed = hrs >= af2.minHoursLeft || forced;
+    if (pv && topUpAllowed && topUpWanted > 0) brainPilot.noteGranted(hostCache, pilot.key, topUpWanted);
     return {
       ...common,
       decision: "reuse_existing",
@@ -621,7 +701,7 @@ async function decideCampaign({ campaign, lane, cycle, af, shadow, hostCache, ct
       wouldFarm: reuse.accounts.length > 0 || (topUpAllowed && topUpWanted > 0),
       plannedAccounts: reuse.accounts.length,
       targetAccounts: reuse.accounts.length,
-      allocTarget: Number(alloc.target) || 0,
+      allocTarget: pv ? pv.t : Number(alloc.target) || 0,
       topUpWanted,
       topUpAllowed,
       reuseTaskId: reuse.taskId,
@@ -630,11 +710,11 @@ async function decideCampaign({ campaign, lane, cycle, af, shadow, hostCache, ct
       reuseCompetitors: reuse.competitors,
       // The sellability snapshot plus the reuse inputs — what this decision
       // counted on, recorded so the comparison can hold the world still.
-      decisionInputs: withReuseInputs(recordedInputs, reuse.inputs),
+      decisionInputs: withReuseInputs(common.decisionInputs, reuse.inputs),
       // Reuse itself spends nothing from the cycle budget; only the top-up
       // draws on it, and that is granted separately by the runner.
       budgetLimited: false,
-      reason: reuse.reason,
+      reason: reuse.reason + (pv ? brainPilot.reuseNote(pv, pilotStock, gapNow) : ""),
     };
   }
 
@@ -675,11 +755,21 @@ async function decideCampaign({ campaign, lane, cycle, af, shadow, hostCache, ct
   };
 
   // `floor` was read once, above, alongside the snapshot.
-  const wanted = Math.min(
-    Math.max(Number(alloc.target) || 0, floor),
-    alloc.cap || Number(af2.maxPerGame) || 0,
-  );
-  const uncovered = Math.max(0, wanted - cov.covered);
+  //
+  // A pilot game wants the brain's target (it already holds the shelf floor
+  // for a farm) and is short only by its gap: the target minus the stock the
+  // old system built, holders AND accounts farming it now. The coverage
+  // numbers above are still recorded beside it.
+  const wanted = pv
+    ? pv.t
+    : Math.min(Math.max(Number(alloc.target) || 0, floor), alloc.cap || Number(af2.maxPerGame) || 0);
+  const uncovered = pv ? pilotGap() : Math.max(0, wanted - cov.covered);
+  if (pv && uncovered < 1) {
+    return skip("skip_already_covered", brainPilot.planReason(pv, pilotStock, 0), {
+      targetAccounts: wanted,
+      coverage,
+    });
+  }
   if (uncovered < 1) {
     return skip(
       "skip_already_covered",
@@ -768,6 +858,28 @@ async function decideCampaign({ campaign, lane, cycle, af, shadow, hostCache, ct
   // legacy row records, which is what backfill tops the task up toward and
   // what the replay harness rebuilds to check against.
   const planned = Math.min(target, cap.seatCapacity);
+  if (pv) {
+    // The brain's plan: its class, its target, and only the gap to fill.
+    brainPilot.noteGranted(hostCache, pilot.key, planned);
+    const isProbe = pv.c === "probe";
+    return {
+      ...common,
+      decision: isProbe ? "probe" : "farm",
+      wouldFarm: planned > 0,
+      plannedAccounts: planned,
+      targetAccounts: wanted,
+      probe: isProbe,
+      coldStart: isProbe && pv.b === "cold",
+      reuseOnly,
+      coverage,
+      budgetLimited: planned < uncovered,
+      reason:
+        brainPilot.planReason(pv, pilotStock, planned) +
+        (planned < uncovered
+          ? ` Trimmed to ${planned} of ${uncovered} by this cycle's account budget and free seats.`
+          : ""),
+    };
+  }
   return {
     ...common,
     decision: alloc.probe ? "probe" : "farm",
