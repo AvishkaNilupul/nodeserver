@@ -19,6 +19,8 @@ const MarketResearch = require("../models/MarketResearch");
 const DemandBrainRow = require("../models/DemandBrainRow");
 const DropLog = require("../models/DropLog");
 const DropSet = require("../models/DropSet");
+const BotAccount = require("../models/BotAccount");
+const DemandBrainRun = require("../models/DemandBrainRun");
 const FarmJob = require("../models/FarmJob");
 const hosts = require("../utils/botHosts");
 const botFactory = require("../utils/botFactory");
@@ -118,16 +120,18 @@ async function research(game, demandScore, sellers = 8) {
   // Fresh, so a live decision's freshResearchForGame does not try a market re-scan.
   await MarketResearch.create({ game, demandScore, sellers, scannedAt: new Date() });
 }
-async function brainSays(game, br, at = minsAgo(20)) {
-  await DemandBrainRow.create({ run: new mongoose.Types.ObjectId(), at, k: normGame(game), g: game, f: "claim", live: true, br });
+async function brainSays(game, br, at = minsAgo(20), { live = true, run = new mongoose.Types.ObjectId() } = {}) {
+  await DemandBrainRow.create({ run, at, k: normGame(game), g: game, f: "claim", live, br });
 }
-// `n` unsold holders of the game's drops, named prefix0..prefixN-1.
+// `n` unsold holders of the game's drops, named prefix0..prefixN-1: a deliverable account record
+// (a password, a live token) and one free drop of the game each.
 async function holders(game, n, prefix = "h") {
   const out = [];
   for (let i = 0; i < n; i++) {
     const login = prefix + i;
     out.push(login);
-    await DropLog.create({ account: new mongoose.Types.ObjectId(), benefitId: game + ":" + login, login, game, connected: false, soldAt: null });
+    const acc = await BotAccount.create({ login, clientSecret: "tok-" + game + "-" + login, credPassword: "x", lastScanStatus: "ok" });
+    await DropLog.create({ account: acc._id, benefitId: game + ":" + login, login, game, connected: false, soldAt: null });
   }
   return out;
 }
@@ -143,9 +147,9 @@ function cycleFor(game, accounts = 40) {
   c.allocate([{ key: settings.normGameName(game), want: accounts, weight: 1 }]);
   return c;
 }
-async function decide(game, { campaignId = "c1", endAt = hoursFromNow(72), owned = [], hostCache = new Map(), cycle } = {}) {
+async function decide(game, { campaignId = "c1", endAt = hoursFromNow(72), startAt, owned = [], hostCache = new Map(), cycle } = {}) {
   return decideStep.decideCampaign({
-    campaign: { game, campaignId, name: "Weekly " + campaignId, endAt },
+    campaign: { game, campaignId, name: "Weekly " + campaignId, endAt, ...(startAt ? { startAt } : {}) },
     lane: { game, gameKey: settings.normGameName(game), mode: "live" },
     cycle: cycle || cycleFor(game),
     af: AF,
@@ -306,7 +310,7 @@ test("a stock read that fails falls back to the old rule — including its own s
   await research(game, 3, 20);
   AF = pilotOn([game]);
   await brainSays(game, { c: "farm", t: 12, b: "own", w: 1 });
-  brainPilot._setHooks({ DropLog: () => ({ distinct: () => { throw new Error("drop log down"); } }) });
+  brainPilot._setHooks({ DropLog: () => ({ aggregate: () => { throw new Error("drop log down"); } }) });
   try {
     const v = await decide(game);
     assert.equal(v.decision, "skip_low_demand", "the old rule's verdict on a low-demand game");
@@ -386,6 +390,91 @@ test("reuse with every warm account on another live campaign and no gap: a recor
   assert.ok(autoFarmer.RETRYABLE.has(v.decision));
 });
 
+
+test("a brand-new campaign waits for a verdict made with it live — never a skip decided before it existed", async () => {
+  const game = "Pilot Pre-Live Game";
+  await reset(game);
+  await research(game, 90);
+  await AutoFarmTask.create({ game, campaignId: "old", decision: "farm", status: "completed", assignedAccounts: ["pw1"], bots: [{ host: "tmp", file: "config_3.json", container: "bot3" }] });
+  AF = pilotOn([game]);
+  // The brain's newest row was made between campaigns: no campaign live, so it reads "skip".
+  await brainSays(game, { c: "skip", t: 0, b: "none", w: 0.16 }, minsAgo(40), { live: false });
+  const young = await decide(game, { startAt: minsAgo(10), hostCache: new Map([["tmp|config_3.json", true]]) });
+  assert.equal(young.decision, "skip_brain_pending", "not the terminal skip_low_demand the pre-live verdict would have written");
+  assert.ok(autoFarmer.RETRYABLE.has(young.decision), "re-decided every cycle until the brain has run");
+  assert.equal(young.wouldFarm, false);
+  assert.match(young.reason, /^Farm brain \(pilot\): waiting for the brain's verdict with this campaign live — the brain's newest verdict \(skip, 40 min old\)/);
+  assert.match(young.decisionInputs.brain.waiting, /no campaign of the game live/);
+  // The brain runs: with the campaign live the same game is a returning probe, held by the full budget.
+  await brainSays(game, { c: "skip", t: 0, b: "none", held: "budget", w: 0.16 }, minsAgo(1), { live: true });
+  const after = await decide(game, { startAt: minsAgo(10), hostCache: new Map([["tmp|config_3.json", true]]) });
+  assert.equal(after.decision, "skip_probe_budget");
+  // A campaign the brain has had its whole window to answer and still has not: the old rule decides.
+  await DemandBrainRow.deleteMany({ k: normGame(game) });
+  await brainSays(game, { c: "skip", t: 0, b: "none", w: 0.16 }, minsAgo(40), { live: false });
+  const old = await decide(game, { startAt: minsAgo(400), hostCache: new Map([["tmp|config_3.json", true]]) });
+  assert.equal(old.decision, "reuse_existing", "the old rule's decision for a proven seller with a warm bot");
+  assert.match(old.decisionInputs.brain.fallback, /no campaign of the game live/);
+});
+
+test("a farm verdict needs no live campaign, and a missing verdict makes a young campaign wait", async () => {
+  const game = "Pilot Farm Not Live";
+  await reset(game);
+  await research(game, 90);
+  const owned = await holders(game, 5, "fn");
+  AF = pilotOn([game]);
+  await brainSays(game, { c: "farm", t: 15, b: "own", w: 2 }, minsAgo(30), { live: false });
+  const v = await decide(game, { startAt: minsAgo(5), owned });
+  assert.equal(v.decision, "farm");
+  assert.equal(v.plannedAccounts, 10);
+  const g2 = "Pilot No Verdict Yet";
+  await reset(g2);
+  await research(g2, 90);
+  AF = pilotOn([g2]);
+  const w = await decide(g2, { startAt: minsAgo(5) });
+  assert.equal(w.decision, "skip_brain_pending");
+  assert.match(w.reason, /the brain has no verdict for this game yet/);
+});
+
+test("a verdict from a run with incomplete sales evidence falls back to the old rule", async () => {
+  const game = "Pilot Degraded Run Game";
+  await reset(game);
+  await research(game, 90);
+  const run = await DemandBrainRun.create({ at: new Date(), v: 2, counts: { degradedClaim: ["no sale ledger, own sales read as zero"] } });
+  AF = baseAf();
+  const old = await decide(game);
+  AF = pilotOn([game]);
+  await brainSays(game, { c: "skip", t: 0, b: "none", w: 0 }, minsAgo(5), { run: run._id });
+  const v = await decide(game);
+  assert.equal(v.decision, old.decision, "the brain's skip came from a run that read no sales: not acted on");
+  assert.equal(v.plannedAccounts, old.plannedAccounts);
+  assert.match(v.decisionInputs.brain.fallback, /incomplete sales evidence/);
+});
+
+test("accounts on the shelf are stock too: a listing's reservation is not a sale", async () => {
+  const game = "Pilot Listed Stock Game";
+  await reset(game);
+  await research(game, 90);
+  const owned = await holders(game, 4, "ls"); // 4 free
+  // 5 more whose drop is reserved by a live Gameflip listing, 3 that really went to buyers
+  for (let i = 0; i < 5; i++) {
+    const login = "shelf" + i;
+    owned.push(login);
+    const acc = await BotAccount.create({ login, clientSecret: "tok-shelf-" + game + i, credPassword: "x", lastScanStatus: "ok" });
+    await DropLog.create({ account: acc._id, benefitId: game + ":" + login, login, game, soldAt: new Date(), soldToUsername: "gameflip" });
+  }
+  for (let i = 0; i < 3; i++) {
+    const login = "gone" + i;
+    owned.push(login);
+    const acc = await BotAccount.create({ login, clientSecret: "tok-gone-" + game + i, credPassword: "x", lastScanStatus: "ok" });
+    await DropLog.create({ account: acc._id, benefitId: game + ":" + login, login, game, soldAt: new Date(), soldToUsername: "buyer" + i });
+  }
+  AF = pilotOn([game]);
+  await brainSays(game, { c: "farm", t: 15, b: "own", w: 2 });
+  const v = await decide(game, { owned });
+  assert.equal(v.decisionInputs.brain.holders, 9, "4 free + 5 on the shelf; the 3 sold are gone");
+  assert.equal(v.plannedAccounts, 6, "15 − 9");
+});
 
 test("reuse: warm accounts with no drop of the game yet are stock before any fresh top-up", async () => {
   const game = "Pilot Warm Game";
@@ -512,6 +601,21 @@ test("legacy: covered and skipped pilot games, in the brain's words", async () =
   assert.equal(r2.decision, "skip_low_demand");
   const row2 = await AutoFarmTask.findOne({ game: g2, campaignId: "ls1" }).lean();
   assert.match(row2.reason, /^Farm brain \(pilot\): forecast 0\.1 a week/);
+});
+
+test("legacy: a brand-new campaign waits for the brain the same way", async () => {
+  const game = "Legacy Pilot Pre-Live";
+  await reset(game);
+  AF = { ...pilotOn([game]), dryRun: true };
+  await brainSays(game, { c: "skip", t: 0, b: "none", w: 0.1 }, minsAgo(40), { live: false });
+  const c = { game, campaignId: "lpl", name: "W", endAt: hoursFromNow(72), startAt: minsAgo(10) };
+  const r = await autoFarmer.processCampaign(c, legacyCtx("lpl", proven, []));
+  assert.equal(r.decision, "skip_brain_pending");
+  const row = await AutoFarmTask.findOne({ game, campaignId: "lpl" }).lean();
+  assert.equal(row.status, "skipped");
+  assert.match(row.reason, /waiting for the brain's verdict with this campaign live/);
+  assert.match(row.decisionInputs.brain.waiting, /no campaign of the game live/);
+  assert.equal(inputsMod.isBrainLed(row.decisionInputs), true, "replay does not score a waiting row against the old rule");
 });
 
 test("legacy LIVE reuse with nothing free and no gap: a recorded covered skip, never an empty ACTIVE row", async () => {

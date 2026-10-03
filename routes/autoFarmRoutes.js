@@ -641,58 +641,90 @@ async function pilotActivity(game, from, to) {
   };
 }
 
+// The read-out. The switch state and the game list ALWAYS come back (they are settings, read
+// synchronously): a failing stock or history read marks its own row, never the whole answer —
+// the page's OFF button must not depend on a database query working.
 router.get("/auto-farm/brain-pilot", requireSuperadmin, async (req, res) => {
+  const brainPilot = require("../utils/brainPilot");
+  let af;
+  let cfg;
   try {
-    const brainPilot = require("../utils/brainPilot");
+    af = settings.getAutoFarm();
+    cfg = brainPilot.config(af);
+  } catch (err) {
+    return res.status(500).json({ success: false, message: err.message });
+  }
+  const out = {
+    success: true,
+    enabled: cfg.enabled,
+    games: cfg.games,
+    maxAgeMin: cfg.maxAgeMin,
+    since: cfg.enabled && cfg.since ? cfg.since : null,
+    started: cfg.started,
+    rows: [],
+    error: null,
+  };
+  try {
     const DemandBrainRow = require("../models/DemandBrainRow");
-    const af = settings.getAutoFarm();
+    // The same inputs the engines count stock with (the manual-bot stash is a
+    // host sweep this page never runs: unknown, as in the backfill pass).
     const owned = await autoFarmer.ownedAccounts();
-    const st = await brainPilot.status({ af, owned });
-    const cfg = brainPilot.config(af);
+    const suspended = await suspendedAccounts.suspendedLoginSet().catch(() => null);
+    const st = await brainPilot.status({ af, owned, suspended });
     const now = Date.now();
     for (const row of st.rows) {
-      const start = cfg.started[row.key] ? new Date(cfg.started[row.key]) : null;
-      row.started = start;
-      const last = await AutoFarmTask.findOne({ game: row.game })
-        .sort({ decidedAt: -1 })
-        .select("campaignName decision status reason decidedAt targetAccounts assignedAccounts decisionInputs.brain")
-        .lean();
-      row.lastDecision = last
-        ? {
-            campaign: last.campaignName || "",
-            decision: last.decision,
-            status: last.status,
-            at: last.decidedAt,
-            reason: String(last.reason || "").slice(0, 300),
-            accounts: (last.assignedAccounts || []).length,
-            byBrain: !!(last.decisionInputs && last.decisionInputs.brain && last.decisionInputs.brain.pilot && !last.decisionInputs.brain.fallback),
-          }
-        : null;
-      // Before / since: what the farm added for the game since it joined the
-      // pilot, against the 30 days before (shown per week), and the brain's
-      // forecast then and now — did sales hold up?
-      if (start) {
-        const days = Math.max(1 / 24, (now - start.getTime()) / DAY_MS);
-        const since = await pilotActivity(row.game, start, new Date(now));
-        const before = await pilotActivity(row.game, new Date(start.getTime() - PILOT_BEFORE_DAYS * DAY_MS), start);
-        const atStart = await DemandBrainRow.findOne({ k: row.key, f: "claim", at: { $gte: new Date(start.getTime() - 2 * 3600 * 1000) } })
-          .sort({ at: 1 })
-          .select("at br.w")
+      try {
+        const start = cfg.started[row.key] ? new Date(cfg.started[row.key]) : null;
+        row.started = cfg.enabled ? start : null;
+        const last = await AutoFarmTask.findOne({ game: row.game })
+          .sort({ decidedAt: -1 })
+          .select("campaignName decision status reason decidedAt assignedAccounts decisionInputs.brain")
           .lean();
-        row.activity = {
-          days: Math.round(days * 10) / 10,
-          since,
-          before: { ...before, days: PILOT_BEFORE_DAYS },
-          claimedPerWeekSince: Math.round(((since.claimed * 7) / days) * 10) / 10,
-          claimedPerWeekBefore: Math.round(((before.claimed * 7) / PILOT_BEFORE_DAYS) * 10) / 10,
-          forecastAtStart: atStart && atStart.br ? atStart.br.w : null,
-        };
+        const lb = last && last.decisionInputs ? last.decisionInputs.brain : null;
+        row.lastDecision = last
+          ? {
+              campaign: last.campaignName || "",
+              decision: last.decision,
+              status: last.status,
+              at: last.decidedAt,
+              reason: String(last.reason || "").slice(0, 300),
+              accounts: (last.assignedAccounts || []).length,
+              byBrain: !!(lb && lb.pilot && !lb.fallback),
+              // What the ENGINE counted when it decided (the row above is a fresh count for the page).
+              brain: lb
+                ? { c: lb.c, t: lb.t, stock: lb.stock, gap: lb.gap, fallback: lb.fallback || null, waiting: lb.waiting || null }
+                : null,
+            }
+          : null;
+        // Before / since: what the farm added for the game since it joined the
+        // pilot, against the 30 days before (shown per week), and the brain's
+        // forecast then and now — did sales hold up?
+        if (cfg.enabled && start) {
+          const days = Math.max(1 / 24, (now - start.getTime()) / DAY_MS);
+          const since = await pilotActivity(row.game, start, new Date(now));
+          const before = await pilotActivity(row.game, new Date(start.getTime() - PILOT_BEFORE_DAYS * DAY_MS), start);
+          const atStart = await DemandBrainRow.findOne({ k: row.key, f: "claim", at: { $gte: new Date(start.getTime() - 2 * 3600 * 1000) } })
+            .sort({ at: 1 })
+            .select("at br.w")
+            .lean();
+          row.activity = {
+            days: Math.round(days * 10) / 10,
+            since,
+            before: { ...before, days: PILOT_BEFORE_DAYS },
+            claimedPerWeekSince: Math.round(((since.claimed * 7) / days) * 10) / 10,
+            claimedPerWeekBefore: Math.round(((before.claimed * 7) / PILOT_BEFORE_DAYS) * 10) / 10,
+            forecastAtStart: atStart && atStart.br ? atStart.br.w : null,
+          };
+        }
+      } catch (e) {
+        row.error = String((e && e.message) || e).slice(0, 160);
       }
+      out.rows.push(row);
     }
-    res.json({ success: true, ...st, started: cfg.started });
   } catch (err) {
-    res.status(500).json({ success: false, message: err.message });
+    out.error = String((err && err.message) || err).slice(0, 200);
   }
+  res.json(out);
 });
 
 router.post("/auto-farm/brain-pilot", requireSuperadmin, async (req, res) => {
@@ -701,43 +733,41 @@ router.post("/auto-farm/brain-pilot", requireSuperadmin, async (req, res) => {
     const { normGame } = require("../utils/priceTracker/setIdentity");
     const DemandBrainRow = require("../models/DemandBrainRow");
     const b = req.body || {};
-    const af = settings.getAutoFarm();
-    const cur = brainPilot.config(af);
-    const next = {
-      enabled: cur.enabled,
-      games: cur.games,
-      maxAgeMin: cur.maxAgeMin,
-      since: cur.since ? cur.since.toISOString() : null,
-      started: { ...cur.started },
-    };
+    // 1. Validate, and resolve each game to the brain's own label (a database read, so before the
+    //    save). The label is what the engines and this page read stock by, so "albion online" typed
+    //    by hand is stored as the "Albion Online" the brain, the campaigns and the drop log use.
+    let games = null;
     if ("games" in b) {
-      const raw = Array.isArray(b.games) ? b.games : String(b.games || "").split(/[\n,]+/);
-      const games = [];
+      // One game per line. Never split on commas: a name may hold one ("Warhammer 40,000").
+      const raw = Array.isArray(b.games) ? b.games : String(b.games || "").split(/\r?\n/);
+      const curKeys = brainPilot.config(settings.getAutoFarm());
+      const kept = new Map(curKeys.games.map((g) => [normGame(g), g]));
+      games = [];
       const seen = new Set();
+      const unknown = [];
+      const recent = new Date(Date.now() - DAY_MS);
       for (const g of raw) {
-        const label = String(g || "").trim();
-        const key = normGame(label);
+        const typed = String(g || "").trim();
+        const key = normGame(typed);
         if (!key || seen.has(key)) continue;
         seen.add(key);
-        games.push(label);
+        const row = await DemandBrainRow.findOne({ k: key, f: "claim", at: { $gte: recent } }, { g: 1 })
+          .sort({ at: -1 })
+          .lean();
+        if (row && row.g) games.push(String(row.g));
+        // A game already on the list stays editable around: only a NEW name must be one the brain knows.
+        else if (kept.has(key)) games.push(kept.get(key));
+        else unknown.push(typed);
       }
-      if (games.length > brainPilot.MAX_GAMES) {
+      if (games.length + unknown.length > brainPilot.MAX_GAMES) {
         return res.status(400).json({ success: false, message: "At most " + brainPilot.MAX_GAMES + " pilot games." });
       }
-      const noClaim = games.filter((g) => settings.isNoClaimGame(g));
+      const noClaim = games.concat(unknown).filter((g) => settings.isNoClaimGame(g));
       if (noClaim.length) {
         return res.status(400).json({
           success: false,
           message: "No-claim games are farmed by the no-claim system, not the claim farm: " + noClaim.join(", "),
         });
-      }
-      // Only games the brain has decided lately — a misspelt name would
-      // otherwise sit on the list, quietly never matching anything.
-      const recent = new Date(Date.now() - DAY_MS);
-      const unknown = [];
-      for (const g of games) {
-        const has = await DemandBrainRow.exists({ k: normGame(g), f: "claim", at: { $gte: recent } });
-        if (!has) unknown.push(g);
       }
       if (unknown.length) {
         return res.status(400).json({
@@ -745,35 +775,44 @@ router.post("/auto-farm/brain-pilot", requireSuperadmin, async (req, res) => {
           message: "The farm brain has no verdict in the last 24 h for: " + unknown.join(", ") + " (check the spelling against the brain's Games tab).",
         });
       }
-      next.games = games;
     }
+    let maxAgeMin = null;
     if ("maxAgeMin" in b) {
-      const m = Math.floor(Number(b.maxAgeMin));
-      if (!Number.isFinite(m) || m < 30 || m > 1440) {
+      maxAgeMin = Math.floor(Number(b.maxAgeMin));
+      if (!Number.isFinite(maxAgeMin) || maxAgeMin < 30 || maxAgeMin > 1440) {
         return res.status(400).json({ success: false, message: "maxAgeMin must be 30–1440 minutes." });
       }
-      next.maxAgeMin = m;
     }
-    if ("enabled" in b) next.enabled = b.enabled === true;
-    // When each game joined the pilot (the page's before / since): kept for a
-    // game that stays, stamped now for one that joins while the pilot is on,
-    // dropped for one that leaves — and restamped for every game when the
-    // pilot is switched (back) on, so an off period never counts as pilot time.
-    const nowIso = new Date().toISOString();
-    const switchedOn = next.enabled && !cur.enabled;
-    const started = {};
-    for (const g of next.games) {
-      const key = normGame(g);
-      const at = switchedOn ? nowIso : next.started[key] || (next.enabled ? nowIso : null);
-      if (at) started[key] = at;
-    }
-    next.started = started;
-    if (switchedOn) next.since = nowIso;
-    const saved = await settings.setAutoFarm(
-      { brainPilot: next },
+    // 2. Apply to the CURRENT block under the settings lock (settings.setBrainPilot): only the fields
+    //    this request sent change, so a switch and a list save landing together both hold.
+    const saved = await settings.setBrainPilot(
+      (cur) => {
+        const wasOn = cur.enabled === true;
+        const next = {
+          enabled: "enabled" in b ? b.enabled === true : wasOn,
+          games: games || (Array.isArray(cur.games) ? cur.games : []),
+          maxAgeMin: maxAgeMin || Number(cur.maxAgeMin) || brainPilot.DEFAULTS.maxAgeMin,
+          since: cur.since || null,
+          started: {},
+        };
+        // When each game joined the pilot (the page's before / since): kept for a game that stays,
+        // stamped now for one that joins while the pilot is on, dropped for one that leaves — and
+        // restamped for every game when the pilot is switched (back) on, so an off period never
+        // counts as pilot time.
+        const nowIso = new Date().toISOString();
+        const switchedOn = next.enabled && !wasOn;
+        const prev = cur.started && typeof cur.started === "object" ? cur.started : {};
+        for (const g of next.games) {
+          const key = normGame(g);
+          const at = switchedOn ? nowIso : prev[key] || (next.enabled ? nowIso : null);
+          if (at) next.started[key] = at;
+        }
+        if (switchedOn) next.since = nowIso;
+        return next;
+      },
       { actor: require("../utils/systemLog").actorFromReq(req) },
     );
-    res.json({ success: true, brainPilot: saved.brainPilot });
+    res.json({ success: true, brainPilot: saved });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
   }

@@ -88,6 +88,8 @@
   .row .r1 { display:flex; align-items:baseline; gap:9px; flex-wrap:wrap; }
   .row .r1 .t { font-weight:650; font-size:14px; line-height:1.35; word-break:break-word; }
   .row .r1 .amt { margin-left:auto; font-weight:750; font-size:14px; white-space:nowrap; }
+  /* The live pilot's figures are a sentence, not one number: they wrap on a phone. */
+  .row .r1 .amt.wrap { white-space:normal; font-weight:600; text-align:right; }
   .row .r2 { margin-top:5px; font-size:12px; color:var(--muted); display:flex; gap:10px; flex-wrap:wrap; align-items:center; }
   .row .err { margin-top:7px; font-size:12px; color:var(--red); background:rgba(220,38,38,.06); border-radius:8px; padding:7px 9px; line-height:1.45; word-break:break-word; }
   /* A reason, not a fault. "Missing because the reserve floor was reached" is
@@ -851,7 +853,7 @@
         (st.nextRunAt ? " · next in " + Math.max(0, Math.round((new Date(st.nextRunAt).getTime() - Date.now()) / 60000)) + " min" : "") +
         (st.lastError ? ' · last error: <span class="bad">' + esc(st.lastError) + "</span>" : "") +
         (c.enabled ? " · every " + esc(c.intervalMin) + " min" : '. Switch on with settings <span class="mono">autoFarm.demandBrain.enabled = true</span> (no restart).') +
-        " Test mode: it writes down what it would decide and changes nothing.</div>";
+        " Test mode for every game except the live pilot's (see Live pilot): for the rest it writes down what it would decide and changes nothing.</div>";
     }
     function brRow(r) {
       var b = r.br || {}, o = r.old || {};
@@ -928,44 +930,59 @@
       if (f.view === "pilot") {
         // The live pilot (docs/BRAIN-PILOT.md): for these games the brain decides how many accounts
         // the auto-farm holds; only the gap between its target and the stock already there is farmed.
-        var p = await api("/auto-farm/brain-pilot");
+        // The switch is drawn FIRST and from whatever came back: it must never depend on the read-out
+        // (or on the read-out's database queries) working.
+        var p = null, loadError = "";
+        try { p = await api("/auto-farm/brain-pilot"); } catch (e) { loadError = e.message; }
         if (stale(g)) return;
-        var DEC = { farm: "farm", probe: "probe", reuse_existing: "reuse warm bots", skip_low_demand: "skip (no demand)", skip_already_covered: "skip (stock covers it)", skip_probe_budget: "queued (probe budget)", skip_ends_soon: "skip (ends soon)", skip_no_accounts: "skip (pool short)", skip_no_capacity: "skip (no capacity)", skip_host_offline: "skip (host offline)", skip_reuse_only: "skip (reuse-only, none free)" };
+        var known = !!p;
+        p = p || { enabled: null, games: [], rows: [], maxAgeMin: 150, since: null };
+        var DEC = { farm: "farm", probe: "probe", reuse_existing: "reuse warm bots", skip_low_demand: "skip (no demand)", skip_already_covered: "skip (stock covers it)", skip_probe_budget: "queued (probe budget)", skip_brain_pending: "waiting for the brain", skip_ends_soon: "skip (ends soon)", skip_no_accounts: "skip (pool short)", skip_no_capacity: "skip (no capacity)", skip_host_offline: "skip (host offline)", skip_reuse_only: "skip (reuse-only, none free)" };
+        var stockTxt = function (st) { return esc(st.stock) + " (" + esc(st.holders) + " unsold + " + esc(st.inFlight) + " farming" + (st.pending ? " + " + esc(st.pending) + " on the way" : "") + ")"; };
         var pilotRow = function (r) {
-          var v = r.verdict, st = r.stock, a = r.activity, ld = r.lastDecision;
+          var v = r.verdict, st = r.stock, a = r.activity, ld = r.lastDecision, lb = ld && ld.brain;
           var mode = !p.enabled ? '<span class="pill s-unknown">pilot off — old rule</span>'
             : r.active ? '<span class="pill s-ok">brain decides</span>'
             : '<span class="pill s-warn">falling back to the old rule</span>';
-          return '<div class="row"><div class="r1"><span class="t">' + esc(r.game) + " " + mode + '</span><span class="amt">brain <b>' + verdictTxt(v) + "</b>" +
-            (st ? ' · stock <b>' + esc(st.stock) + "</b> (" + esc(st.holders) + " unsold + " + esc(st.inFlight) + " farming)" : "") +
-            (r.gap != null ? " · adds <b>" + esc(r.gap) + "</b>" : "") + "</span></div>" +
+          return '<div class="row"><div class="r1"><span class="t">' + esc(r.game) + " " + mode + '</span><span class="amt wrap">brain <b>' + verdictTxt(v) + "</b>" +
+            (st ? " · stock <b>" + stockTxt(st) + "</b>" : "") +
+            (r.gap != null ? " · adds <b>" + esc(r.gap) + "</b>" : r.wouldAdd != null ? " · would add " + esc(r.wouldAdd) : "") + "</span></div>" +
             '<div class="r2">' +
             (v ? "<span>verdict " + esc(ago(v.at)) + (v.w != null ? " · sells " + esc(v.w) + "/wk" : "") + "</span>" : "") +
             (r.fallback ? '<span class="bad">' + esc(r.fallback) + "</span>" : "") +
             (r.stockError ? '<span class="bad">stock: ' + esc(r.stockError) + "</span>" : "") +
-            (ld ? "<span>last decision: " + esc(DEC[ld.decision] || ld.decision) + " " + esc(ago(ld.at)) + (ld.byBrain ? " (by the brain)" : " (old rule)") + "</span>" : "") +
+            (r.error ? '<span class="bad">' + esc(r.error) + "</span>" : "") +
+            (ld ? "<span>last decision: " + esc(DEC[ld.decision] || ld.decision) + " " + esc(ago(ld.at)) +
+              (lb && lb.waiting ? " (waiting for the brain)" : lb && lb.fallback ? " (old rule: " + esc(lb.fallback) + ")" : ld.byBrain ? " (by the brain" + (lb && lb.stock != null ? ": target " + esc(lb.t) + ", stock " + esc(lb.stock) + ", gap " + esc(lb.gap) : "") + ")" : " (old rule)") + "</span>" : "") +
             (a ? "<span>accounts added: " + esc(a.claimedPerWeekSince) + "/wk since " + esc(day(r.started)) + " vs " + esc(a.claimedPerWeekBefore) + "/wk in the 30 days before</span>" : "") +
             (a && a.forecastAtStart != null && v ? "<span>forecast " + esc(a.forecastAtStart) + " → " + esc(v.w) + "/wk</span>" : "") +
             "</div>" + (ld && ld.reason ? '<div class="why">' + esc(ld.reason) + "</div>" : "") + "</div>";
         };
+        var toggleLabel = p.enabled === true ? "Turn the pilot OFF (old rule for every game)" : p.enabled === false ? "Turn the pilot ON" : "Turn the pilot OFF (old rule for every game)";
         box().innerHTML =
-          '<div class="basisbar">' + (p.enabled ? '<span class="pill s-ok">LIVE PILOT ON</span>' : '<span class="pill s-unknown">live pilot off</span>') +
-          " For these games the farm brain decides how many accounts the auto-farm holds: it counts what is already there (unsold accounts holding the game's drops + accounts farming it now) and farms only the gap to its target. Accounts already farming finish their campaigns; nothing is pulled out. A verdict older than " + esc(p.maxAgeMin) + " min, or one the brain abstains on, falls back to the old rule for that decision." +
-          (p.since ? " On since " + esc(String(p.since).slice(0, 16).replace("T", " ")) + " UTC." : "") + "</div>" +
-          (p.rows.length ? '<div class="rows">' + p.rows.map(pilotRow).join("") + "</div>" : '<div class="empty">No pilot games listed.</div>') +
+          (loadError ? '<div class="flagbox">The pilot\'s read-out could not be loaded (' + esc(loadError) + "). The switch below still works.</div>" : "") +
+          (p.error ? '<div class="flagbox">Part of the read-out failed (' + esc(p.error) + "). The switch and the game list below are from the settings and still work.</div>" : "") +
+          '<div class="basisbar">' + (p.enabled === true ? '<span class="pill s-ok">LIVE PILOT ON</span>' : p.enabled === false ? '<span class="pill s-unknown">live pilot off</span>' : '<span class="pill s-warn">pilot state unknown</span>') +
+          " For these games the farm brain decides how many accounts the auto-farm holds: it counts what is already there (accounts that can still be sold for the game + accounts farming it now + accounts already on the way) and farms only the gap to its target. Accounts already farming finish their campaigns; nothing is pulled out. A verdict older than " + esc(p.maxAgeMin) + " min, one the brain abstains on, or one from a run with incomplete sales data falls back to the old rule for that decision; a brand-new campaign waits for the brain's next hourly run first." +
+          (p.enabled && p.since ? " On since " + esc(String(p.since).slice(0, 16).replace("T", " ")) + " UTC." : "") + "</div>" +
+          (p.rows.length ? '<div class="rows">' + p.rows.map(pilotRow).join("") + "</div>" : known ? '<div class="empty">No pilot games listed.</div>' : "") +
           '<h4 class="sec">Switch and games</h4><div class="basisbar">One game per line, as the brain names it (its Games tab). No-claim games cannot be pilot games. Takes effect on the next decision and the next top-up pass; no restart.</div>' +
-          '<div class="ctl" style="align-items:flex-start;flex-wrap:wrap"><textarea id="pg" rows="6" style="min-width:260px;flex:1">' + esc((p.games || []).join("\n")) + "</textarea>" +
-          '<div style="display:flex;flex-direction:column;gap:8px"><button id="pgSave">Save game list</button><button id="pgToggle">' + (p.enabled ? "Turn the pilot OFF (old rule for every game)" : "Turn the pilot ON") + "</button></div></div>" +
+          '<div class="ctl" style="align-items:flex-start;flex-wrap:wrap">' + (known ? '<textarea id="pg" rows="6" style="min-width:240px;flex:1">' + esc((p.games || []).join("\n")) + "</textarea>" : "") +
+          '<div style="display:flex;flex-direction:column;gap:8px">' + (known ? '<button id="pgSave">Save game list</button>' : "") + '<button id="pgToggle">' + toggleLabel + "</button></div></div>" +
           '<div id="pgMsg" class="note"></div>';
         var msg = function (t, bad) { var el = page.querySelector("#pgMsg"); if (el) { el.textContent = t; el.className = bad ? "note bad" : "note"; } };
-        page.querySelector("#pgSave").onclick = async function () {
-          try { await apiPost("/auto-farm/brain-pilot", { games: page.querySelector("#pg").value.split("\n") }); msg("Saved."); renderBrain(); }
+        var again = function () { renderBrain().catch(fail); };
+        var save = page.querySelector("#pgSave");
+        if (save) save.onclick = async function () {
+          var list = page.querySelector("#pg").value.split("\n").map(function (x) { return x.trim(); }).filter(Boolean);
+          if (!list.length && (p.games || []).length && !confirm("Remove every game from the pilot?")) return;
+          try { await apiPost("/auto-farm/brain-pilot", { games: list }); msg("Saved."); again(); }
           catch (e) { msg(e.message, true); }
         };
         page.querySelector("#pgToggle").onclick = async function () {
-          var on = !p.enabled;
+          var on = p.enabled === false;
           if (!confirm(on ? "Turn the live pilot ON? The brain will decide how many accounts these games farm." : "Turn the live pilot OFF? Every game goes back to the old rule on its next decision.")) return;
-          try { await apiPost("/auto-farm/brain-pilot", { enabled: on }); msg(on ? "Pilot on." : "Pilot off."); renderBrain(); }
+          try { await apiPost("/auto-farm/brain-pilot", { enabled: on }); msg(on ? "Pilot on." : "Pilot off."); again(); }
           catch (e) { msg(e.message, true); }
         };
         return;

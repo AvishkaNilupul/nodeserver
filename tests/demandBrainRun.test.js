@@ -135,6 +135,18 @@ test("a run writes ONE run document and its rows — without the reasons — and
   assert.ok(hb.includes("no-claim Overwatch " + OW_TARGET + "→" + OW_TARGET), hb);
 });
 
+test("a run with incomplete sales evidence carries the reason on its document (the live pilot reads it)", async () => {
+  const m = fakeModels();
+  quietHooks({ settings: () => afWith({ enabled: true }), load: async ({ now }) => ({ ...pack(now), degradedClaim: ["no sale ledger, own sales read as zero"] }), Run: m.Run, Row: m.Row });
+  await B.runOnce();
+  assert.deepEqual(m.runs[0].counts, { claimGames: 1, noclaim: 1, degradedClaim: ["no sale ledger, own sales read as zero"] });
+  B._reset();
+  const m2 = fakeModels();
+  quietHooks({ settings: () => afWith({ enabled: true }), load: async ({ now }) => ({ ...pack(now), degradedClaim: [] }), Run: m2.Run, Row: m2.Row });
+  await B.runOnce();
+  assert.deepEqual(m2.runs[0].counts, { claimGames: 1, noclaim: 1 }, "a clean run carries no flag");
+});
+
 test("a failed log write — run or rows — is reported, never thrown; the run is still visible", async () => {
   for (const which of ["run", "rows"]) {
     B._reset();

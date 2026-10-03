@@ -29,9 +29,15 @@ const READ_MS = 5000;
 // Test seams: the models and the event writer. Never replaced in production.
 const hooks = {
   Row: () => require("../models/DemandBrainRow"),
+  Run: () => require("../models/DemandBrainRun"),
   DropLog: () => require("../models/DropLog"),
   AutoFarmTask: () => require("../models/AutoFarmTask"),
   FarmJob: () => require("../models/FarmJob"),
+  BotAccount: () => require("../models/BotAccount"),
+  marketClaimTags: () => require("./marketClaimTags").MARKET_CLAIM_TAGS,
+  isUnusableScanStatus: (s) => require("./twitchAccountState").isUnusableScanStatus(s),
+  rentedIndex: () => require("./rentedAccounts").rentedIndex(),
+  isRented: (idx, acc) => require("./rentedAccounts").isRented(idx, acc),
   logEvent: (fields) => require("./systemLog").logEvent(fields),
   now: () => Date.now(),
 };
@@ -39,8 +45,31 @@ function _setHooks(h) {
   Object.assign(hooks, h || {});
 }
 const fallbackSeen = new Map(); // key -> last event time
+const runDegradedCache = new Map(); // run id -> "" | why the run's own-sales evidence was incomplete
 function _reset() {
   fallbackSeen.clear();
+  runDegradedCache.clear();
+}
+
+// Was the run that made a verdict degraded — its own-sales evidence incomplete (utils/demandBrain/
+// inputs.js `degradedClaim`: no sale ledger, a capped read, no shelf floor)? Such a run under-reads
+// demand, and a farm game it flips to "skip" would be skipped for good. One small read per run,
+// remembered; an unreadable run document does not block the verdict.
+async function runDegraded(runId) {
+  const k = String(runId || "");
+  if (!k) return "";
+  if (runDegradedCache.has(k)) return runDegradedCache.get(k);
+  let why = "";
+  try {
+    const run = await hooks.Run().findOne({ _id: runId }, { counts: 1 }).maxTimeMS(READ_MS).lean();
+    const list = run && run.counts && Array.isArray(run.counts.degradedClaim) ? run.counts.degradedClaim : [];
+    why = list.length ? String(list[0]).slice(0, 100) : "";
+  } catch {
+    return "";
+  }
+  if (runDegradedCache.size > 50) runDegradedCache.clear();
+  runDegradedCache.set(k, why);
+  return why;
 }
 
 const num = (v, d = 0) => {
@@ -132,7 +161,7 @@ async function verdictFor(game, { af = null, quiet = false } = {}) {
   try {
     row = await hooks
       .Row()
-      .findOne({ k: key, f: "claim" }, { k: 1, at: 1, br: 1 })
+      .findOne({ k: key, f: "claim" }, { k: 1, at: 1, br: 1, live: 1, run: 1, g: 1 })
       .sort({ at: -1 })
       .maxTimeMS(READ_MS)
       .lean();
@@ -155,6 +184,10 @@ async function verdictFor(game, { af = null, quiet = false } = {}) {
     td: num(br.td),
     at,
     ageMin: Math.round(ageMin),
+    // Whether the run that made it saw a live campaign of the game: a skip or a probe depends on it
+    // (a returning or cold probe needs one), a farm does not (campaignGate).
+    live: row.live === true,
+    label: row.g || "",
   };
   if (!Number.isFinite(ageMin)) return out("the brain's verdict has no time", verdict);
   if (ageMin > cfg.maxAgeMin) {
@@ -162,12 +195,14 @@ async function verdictFor(game, { af = null, quiet = false } = {}) {
   }
   if (!VERDICT_CLASSES.has(verdict.c)) return out("the brain abstained (" + (verdict.c || "no class") + ")", verdict);
   if ((verdict.c === "farm" || verdict.c === "probe") && verdict.t < 1) return out("the brain's target is 0 for a " + verdict.c, verdict);
-  if (!quiet) fallbackSeen.delete(key);
+  const degraded = await runDegraded(row.run);
+  if (degraded) return out("the brain's run had incomplete sales evidence (" + degraded + ")", verdict);
   return { listed: true, active: true, key, fallback: null, verdict };
 }
 
-// One audit event when a pilot game starts falling back (and again every 6 h while it does), so the
-// owner can see the pilot is not deciding — never one per decision.
+// One audit event per game per 6 h while a pilot game falls back, so the owner can see the pilot is not
+// deciding — never one per decision. The window is NOT reset by a usable verdict in between: a game
+// whose verdict is fine and whose stock read keeps failing would otherwise write one every pass.
 function noteFallback(key, game, reason) {
   const now = hooks.now();
   const last = fallbackSeen.get(key) || 0;
@@ -191,17 +226,66 @@ function noteFallback(key, game, reason) {
 }
 
 /**
- * The game's stock: what the old system already built and the brain's target is measured against.
- *   holders   unsold, unconnected holders of the game's drops that the auto-farm owns and that are not
- *             on a manual bot (the coverage gate's own split, autoFarmer.splitHolders);
- *   inFlight  usable accounts on the game's active/planned tasks with NO drop of the game yet;
+ * May the brain decide THIS campaign now? A farm verdict holds whatever is live. Any other class
+ * (skip, probe, an abstention) depends on whether a campaign is live — a game quiet between campaigns
+ * reads "skip" where, once a campaign is live, the brain would say "returning probe" — so it must come
+ * from a run that saw one. The brain runs hourly, so a campaign younger than `maxAgeMin` WAITS for that
+ * run (a retryable skip_brain_pending, re-decided every cycle) rather than take a verdict made before
+ * it existed; an older one falls back to the old rule.
+ * @returns {{ use: boolean, wait?: string, fallback?: string }}
+ */
+function campaignGate(p, campaign, { af = null, now = hooks.now() } = {}) {
+  if (!p || !p.listed) return { use: false };
+  const cfg = config(af);
+  const start = campaign && campaign.startAt ? new Date(campaign.startAt).getTime() : NaN;
+  const young = Number.isFinite(start) && now - start >= 0 && now - start < cfg.maxAgeMin * 60000;
+  const v = p.verdict;
+  if (p.active && (v.c === "farm" || v.live)) return { use: true };
+  // The newest verdict was made before this campaign started, or with no campaign live at all.
+  const before = v && v.at && Number.isFinite(start) ? v.at.getTime() < start : true;
+  if (young && (!v || !v.live || before)) {
+    return {
+      use: false,
+      wait: p.active
+        ? "the brain's newest verdict (" + v.c + ", " + v.ageMin + " min old) was made with no campaign of the game live"
+        : p.fallback || "no usable verdict yet",
+    };
+  }
+  return {
+    use: false,
+    fallback: p.active ? "the brain's verdict was made with no campaign of the game live" : p.fallback || "no usable verdict",
+  };
+}
+
+/** The reason a waiting campaign records. */
+function waitReason(why, cfg) {
+  return (
+    "Farm brain (pilot): waiting for the brain's verdict with this campaign live — " +
+    why +
+    ". The brain runs hourly; this retries every cycle, and the old rule decides it if the brain has not by " +
+    cfg.maxAgeMin +
+    " min after the campaign started."
+  );
+}
+
+/**
+ * The game's stock: what the old system already built and the brain's target is measured against —
+ * accounts that can still be SOLD for this game, as the auto-lister would sell them.
+ *   holders   per login (lowercased), across every drop row of the game: something still for sale
+ *             (an unsold row, or one reserved by a live LISTING — a marketplace claim tag, which is
+ *             shelf stock, not a sale) and nothing gone (no row redeemed by a buyer, none reserved for
+ *             a real buyer: the account went to someone for this game). Then only what the lister
+ *             can deliver: owned by the auto-farm (ever on an auto task), not on a manual bot, with a
+ *             password, a live token and not suspended (twitchAccountState), not leased to a renter;
+ *   inFlight  accounts on the game's active/planned tasks with no drop row of the game at all yet
+ *             (case-insensitive), not suspended and not dead (when their account record says so);
  *   pending   accounts already granted to the game but not landed on a task yet — a lane execute job
  *             still queued or running (its plan, or its reuse top-up), or a planned row's
  *             plannedAccounts beyond what it holds. The gap is a RESERVATION, not just a read: a plan
  *             that has not landed is counted, so a second campaign, the next lane cycle or the
  *             backfill pass cannot hand the same gap out again.
- * `owned` (Set of lowercased logins | null = unknown: every non-stashed holder counts) and `stash`
- * (Set | null) are the caller's, read once per cycle or tick. `suspended` (Set) is excluded from
+ * `owned` (Set of lowercased logins | null = unknown: every holder counts) and `stash` (Set | null =
+ * unknown) are the caller's, read once per cycle or tick. `suspended` (Set) is excluded from
  * inFlight. Also returns `logins` (the lowercased holders and in-flight logins it counted), so a
  * reuse can tell which of its warm accounts are not stock yet. Throws on a read failure — the
  * caller falls back to the old rule.
@@ -209,17 +293,63 @@ function noteFallback(key, game, reason) {
 async function stockFor(game, { owned = null, stash = null, suspended = null } = {}) {
   const DropLog = hooks.DropLog();
   const AutoFarmTask = hooks.AutoFarmTask();
-  const holderLogins = await DropLog.distinct("login", { game, connected: { $ne: true }, soldAt: null }).maxTimeMS(15000);
-  const holders = new Set();
+  const BotAccount = hooks.BotAccount();
+  const tags = hooks.marketClaimTags();
+  // One row per login: is any of its rows gone to a buyer, does any still sit for sale, and which
+  // account records hold them. Grouped in the database: a few hundred small rows, never the drops.
+  const tag = { $toLower: { $trim: { input: { $ifNull: ["$soldToUsername", ""] } } } };
+  const sold = { $ne: [{ $ifNull: ["$soldAt", null] }, null] };
+  const perLogin = await DropLog.aggregate([
+    { $match: { game } },
+    {
+      $group: {
+        _id: { $toLower: { $ifNull: ["$login", ""] } },
+        accounts: { $addToSet: "$account" },
+        gone: { $max: { $cond: [{ $or: [{ $eq: ["$connected", true] }, { $and: [sold, { $not: [{ $in: [tag, tags] }] }] }] }, 1, 0] } },
+        forSale: { $max: { $cond: [{ $and: [{ $ne: ["$connected", true] }, { $or: [{ $not: [sold] }, { $in: [tag, tags] }] }] }, 1, 0] } },
+      },
+    },
+  ]).option({ maxTimeMS: 15000 });
+  const withRow = new Set();
+  const candidates = [];
   let stashed = 0;
   let other = 0;
-  for (const raw of holderLogins || []) {
-    const l = lower(raw);
+  let gone = 0;
+  for (const r of perLogin || []) {
+    const l = r && r._id;
     if (!l) continue;
+    withRow.add(l);
+    if (r.gone || !r.forSale) {
+      gone++;
+      continue;
+    }
     if (stash && stash.has(l)) stashed++;
-    else if (!owned || owned.has(l)) holders.add(l);
-    else other++;
+    else if (owned && !owned.has(l)) other++;
+    else candidates.push(r);
   }
+  // Deliverable, as the lister requires: a password, a usable token, not leased to a renter.
+  const accIds = [];
+  for (const r of candidates) for (const id of r.accounts || []) if (id) accIds.push(id);
+  const records = accIds.length
+    ? await BotAccount.find({ _id: { $in: accIds } }, { login: 1, credPassword: 1, lastScanStatus: 1, clientSecret: 1 })
+        .maxTimeMS(READ_MS)
+        .lean()
+    : [];
+  const rented = records.length ? await hooks.rentedIndex() : null;
+  const usable = new Set();
+  for (const a of records || []) {
+    if (!a.credPassword) continue;
+    if (hooks.isUnusableScanStatus(a.lastScanStatus)) continue;
+    if (rented && hooks.isRented(rented, a)) continue;
+    usable.add(String(a._id));
+  }
+  const holders = new Set();
+  let unusable = 0;
+  for (const r of candidates) {
+    if ((r.accounts || []).some((id) => usable.has(String(id)))) holders.add(r._id);
+    else unusable++;
+  }
+
   const tasks = await AutoFarmTask.find(
     { game, status: { $in: ["active", "planned"] } },
     { assignedAccounts: 1, status: 1, campaignId: 1, plannedAccounts: 1 },
@@ -235,20 +365,31 @@ async function stockFor(game, { owned = null, stash = null, suspended = null } =
       assigned.get(l).add(String(u));
     }
   }
-  const notHolders = [...assigned.keys()].filter((l) => !holders.has(l));
+  // Farming now: on a live task, no drop row of the game at all (a sold or listed one has rows).
+  const fresh = [...assigned.keys()].filter((l) => !withRow.has(l));
   const counted = new Set(holders);
   let inFlight = 0;
-  if (notHolders.length) {
+  if (fresh.length) {
     const spellings = new Set();
-    for (const l of notHolders) {
+    for (const l of fresh) {
       spellings.add(l);
-      for (const s of assigned.get(l)) spellings.add(s);
+      for (const sp of assigned.get(l)) spellings.add(sp);
     }
-    const withRow = new Set(
-      ((await DropLog.distinct("login", { game, login: { $in: [...spellings] } }).maxTimeMS(15000)) || []).map(lower),
-    );
-    for (const l of notHolders) {
-      if (withRow.has(l)) continue;
+    // A record that says the token is dead or the account suspended will never farm; no record yet
+    // (a just-deployed account) counts.
+    const dead = new Set();
+    const recs = await BotAccount.find({ login: { $in: [...spellings] } }, { login: 1, lastScanStatus: 1 })
+      .maxTimeMS(READ_MS)
+      .lean();
+    const byLogin = new Map();
+    for (const a of recs || []) {
+      const l = lower(a.login);
+      if (!byLogin.has(l)) byLogin.set(l, []);
+      byLogin.get(l).push(a);
+    }
+    for (const [l, list] of byLogin) if (list.every((a) => hooks.isUnusableScanStatus(a.lastScanStatus))) dead.add(l);
+    for (const l of fresh) {
+      if (dead.has(l)) continue;
       inFlight++;
       counted.add(l);
     }
@@ -287,6 +428,8 @@ async function stockFor(game, { owned = null, stash = null, suspended = null } =
     stock: holders.size + inFlight + pending,
     stashed,
     other,
+    gone,
+    unusable,
     logins: counted,
   };
 }
@@ -360,6 +503,7 @@ function reuseNote(v, st, gap) {
  */
 function record(p, st = null, gap = null) {
   if (!p || !p.listed) return null;
+  if (p.waiting) return { pilot: true, waiting: p.waiting };
   if (!p.active) return { pilot: true, fallback: p.fallback || "fallback" };
   const v = p.verdict;
   return {
@@ -428,10 +572,13 @@ async function holdsTarget(game, { af = null } = {}) {
 }
 
 /**
- * The pilot as the page and the health check see it: the switch, and per game the verdict, its age,
- * the stock, the gap and whether the brain or the old rule is deciding. Read-only.
+ * The pilot as the page sees it: the switch, and per game the verdict, its age, the stock counted the
+ * way the engines count it, and whether the brain or the old rule is deciding. `gap` — what the brain
+ * would add now — is given only while the brain really decides the game (the pilot on, the verdict
+ * usable); `wouldAdd` is the same number while the pilot is off. A stale or abstained verdict shows
+ * neither. Read-only, and never writes a fallback event.
  */
-async function status({ af = null, owned = null } = {}) {
+async function status({ af = null, owned = null, suspended = null } = {}) {
   const cfg = config(af);
   const out = {
     enabled: cfg.enabled,
@@ -441,22 +588,39 @@ async function status({ af = null, owned = null } = {}) {
     rows: [],
   };
   if (!cfg.games.length) return out;
-  // Without the pilot on, still show what the brain would do for the listed games (quietly: a page
-  // read never writes a fallback event).
+  // Without the pilot on, still show what the brain would do for the listed games.
   const base = af || settings.getAutoFarm();
   const probeAf = cfg.enabled ? base : { ...base, brainPilot: { ...(base.brainPilot || {}), enabled: true } };
   for (const game of cfg.games) {
     const p = await verdictFor(game, { af: probeAf, quiet: true }).catch((e) => ({ listed: true, active: false, fallback: String(e.message || e), verdict: null }));
-    const row = { game, key: normGame(game), active: cfg.enabled && !!p.active, fallback: p.fallback || null, verdict: p.verdict, stock: null, gap: null };
-    if (p.verdict && p.verdict.c !== "skip") {
+    const usable = !!p.active;
+    const row = {
+      game,
+      key: normGame(game),
+      active: cfg.enabled && usable,
+      fallback: p.fallback || null,
+      verdict: p.verdict,
+      stock: null,
+      gap: null,
+      wouldAdd: null,
+    };
+    const give = (n) => {
+      if (!usable) return;
+      if (cfg.enabled) row.gap = n;
+      else row.wouldAdd = n;
+    };
+    if (p.verdict && usable && p.verdict.c === "skip") {
+      give(0);
+    } else {
       try {
-        row.stock = await stockFor(game, { owned });
-        row.gap = gapOf(p.verdict.t, row.stock.stock);
+        // the numbers only: the login set stockFor also returns is for a reuse's warm-account count
+        const st = await stockFor(game, { owned, suspended });
+        delete st.logins;
+        row.stock = st;
+        if (p.verdict) give(gapOf(p.verdict.t, st.stock));
       } catch (e) {
         row.stockError = String((e && e.message) || e).slice(0, 120);
       }
-    } else if (p.verdict && p.verdict.c === "skip") {
-      row.gap = 0;
     }
     out.rows.push(row);
   }
@@ -476,6 +640,9 @@ module.exports = {
   reuseNote,
   record,
   withWarm,
+  reportFallback: (game, reason) => noteFallback(normGame(game), game, reason),
+  campaignGate,
+  waitReason,
   backfillPlan,
   holdsTarget,
   status,

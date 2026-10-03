@@ -24,19 +24,34 @@ No-claim games (Overwatch, Rainbow Six, Call of Duty) can never be pilot games: 
 Kill switch: `enabled: false` (or remove a game) — the next decision and the next backfill pass use the old rule.
 
 ## 2. The brain's number for a pilot game
-- The newest `DemandBrainRow {k: key, f: "claim"}` (indexed `{k, f, at}`), read per use. It is **valid** when it is
-  at most `maxAgeMin` old and its class is `farm`, `probe` or `skip`.
-- Otherwise (no row, stale, `unknown`, unreadable) that use **falls back to the old rule** — the decision says so
-  ("farm brain: fallback — verdict 3.1 h old"), and the health page warns while any pilot game is on fallback.
+- The newest `DemandBrainRow {k: key, f: "claim"}` (indexed `{k, f, at}`), read per use. It is **usable** when it is
+  at most `maxAgeMin` old, its class is `farm`, `probe` or `skip`, and its run's own-sales evidence was complete (a
+  run with no sale ledger, a capped read or no shelf floor says so in `counts.degradedClaim`; such a run under-reads
+  demand, and a farm game it flipped to "skip" would be skipped for good).
+- The brain logs a row for **every listed pilot game on every run**, campaign or not (`demandBrain/inputs.js`), so a
+  quiet game between campaigns still has a fresh verdict.
+- **A campaign decision also needs a verdict that answers a live campaign.** A `farm` holds whatever is live; a `skip`
+  or a `probe` does not — the brain reads a quiet game as "skip" and the same game with a campaign live as "returning
+  probe". The brain runs hourly and a lane decides a new campaign within minutes, so a campaign younger than `maxAgeMin`
+  whose newest verdict was made before it (or with none live, or is missing) **waits**: `skip_brain_pending`, a new
+  retryable decision, re-decided every cycle until the brain has run. One the brain still has not answered by then
+  goes to the old rule.
+- Otherwise (no row, stale, `unknown`, a degraded run, unreadable stock) that use **falls back to the old rule** — the
+  row says so (`decisionInputs.brain.fallback`), one audit event per game per 6 h, and the health check warns.
 - `T` = the brain's target (`br.t`): for a farm, 4 weeks of forecast sales + 6 safety, never under the engine's
   shelf floor (12); for a probe, the brain's small batch; for a skip, 0.
 
 ## 3. Stock — what "carry the old sets" counts
-For a pilot game, at the moment of use:
-- **unsold holders**: accounts holding any of the game's drops, unsold and not connected, that belong to the
-  auto-farm (ever on an auto task) and are not on a manual bot — exactly the coverage gate's `holders`;
-- **farming now**: usable accounts on the game's active or planned tasks that have **no** drop of the game yet
-  (no `DropLog` row for it), suspended accounts excluded;
+For a pilot game, at the moment of use — accounts that can still be SOLD for the game, as the auto-lister would sell
+them, plus what is on its way to becoming that:
+- **unsold holders**, decided per login (lower-cased) across every drop row of the game, in one database grouping:
+  something still for sale — an unsold row, or one reserved by a live **listing** (a marketplace claim tag,
+  `utils/marketClaimTags.js`: shelf stock, not a sale) — and nothing gone — no row redeemed by a buyer, none reserved
+  for a real buyer (the account went to someone for this game; twins under two records are one login). Then only what
+  the lister can deliver: owned by the auto-farm (ever on an auto task), not on a manual bot, with a password, a
+  usable token (not suspended, not `token_invalid`), not leased to a renter;
+- **farming now**: accounts on the game's active or planned tasks with **no** drop row of the game at all yet
+  (case-insensitive), not suspended and not dead;
 - **on the way**: accounts already granted to the game that have not landed on a task yet — a lane execute job still
   queued or running (its plan, or a reuse's top-up grant), or a planned row's `plannedAccounts` beyond what it holds
   (per campaign the larger of the two, since the job writes that row as it runs). This makes the gap a reservation,
@@ -44,14 +59,19 @@ For a pilot game, at the moment of use:
   gives up hands it back. (No per-cycle ledger: the legacy engine executes inside its decision, so its next campaign
   already reads the plan landed.)
 
-`stock = holders + farming now + on the way`, `gap = max(0, T − stock)`. A sold account is none of these (its row is
-sold), so selling opens the gap; an account that claims its first drop moves from "farming now" to "holders" and is
-counted once. A **reuse** also counts the warm accounts it is about to restart that are not stock yet (on a finished
-task, no drop of the game claimed): they are about to farm it, so the top-up asks only for what they leave.
+`stock = holders + farming now + on the way`, `gap = max(0, T − stock)`. Selling an account, or a buyer redeeming it,
+takes it out of stock and opens the gap; an account that claims its first drop moves from "farming now" to "holders"
+and is counted once. A **reuse** also counts the warm accounts it is about to restart that are not stock yet (on a
+finished task, no drop of the game claimed): they are about to farm it, so the top-up asks only for what they leave.
+
+This is deliberately NOT the old coverage gate's count (any login with one unsold row): that one misses everything on
+the shelf (a listing reserves its set at publish) and counts accounts already sold for another set of the game,
+suspended ones and ones with no password.
 
 ## 4. What changes for a pilot game (both engines — the lane and the legacy fallback — the same way)
-1. **Sellability**: the brain's class replaces `demandAllocation`'s. `skip` → `skip_low_demand` (terminal, as
-   today), or `skip_probe_budget` (retryable) when the brain held a probe for the budget. No reuse after a skip.
+1. **Sellability**: the brain's class replaces `demandAllocation`'s. A young campaign the brain has not answered
+   yet waits (`skip_brain_pending`, retryable — §2). `skip` → `skip_low_demand` (terminal, as today), or
+   `skip_probe_budget` (retryable) when the brain held a probe for the budget. No reuse after a skip.
    `probe` → a probe of `T` (probe rules unchanged: no shelf floor, stop-loss, cooldown, budget) — and the engine's
    own probe gate, read now, must allow it too: a full budget queues it (`skip_probe_budget`), the post-failure
    cooldown refuses it (`skip_low_demand`). `farm` → a farm.
@@ -97,21 +117,36 @@ known weak spot), Fortnite (top seller, market-led verdict; wait for the forward
 probe budget), World of Tanks (same shape as Albion).
 
 ## 7. Observability
-- Brain status API: `pilot` — config, and per game the verdict, its age, stock, gap, brain-led or fallback (why).
-- Page (Price tracker → Farm brain): a "Live pilot" card with the same, the latest decision, and the accounts the
-  farm took for each game since the pilot started against the 30 days before; on/off and the game list (superadmin).
-- Health: a warning while the pilot is on and any pilot game is on fallback.
-- Settings changes are audited (`settings_changed`).
+- `GET /auto-farm/brain-pilot` (superadmin + 2FA): the switch and the list (always — they are settings; a failing
+  query marks its own row, never the answer), and per game the verdict, its age, the stock counted the engines' way,
+  the gap (only while the brain really decides the game; "would add" while the pilot is off), the last decision with
+  the numbers the ENGINE recorded for it, and accounts added per week since the game joined against the 30 days before.
+- `POST /auto-farm/brain-pilot` `{enabled?, games?, maxAgeMin?}`: games one per line (never split on commas), stored
+  under the brain's own label, at most 20, no no-claim game, a new name must be one the brain logged in the last 24 h;
+  applied to the CURRENT block under the settings lock (`settings.setBrainPilot`), so a switch and a list save landing
+  together both hold; audited (`settings_changed`, the admin's id).
+- Page (Price tracker → Farm brain → Live pilot): the same read-out; the switch is drawn first and works even when
+  the read-out cannot load.
+- Health `farm.brainPilot`: warns while the pilot is on and a pilot game has no usable verdict, or its newest decision
+  (last 6 h) was made by the old rule — a fresh verdict alone does not prove the brain decided (the stock read can
+  fail too) — or the list is empty.
+- The Auto-farm tab shows `skip_brain_pending` as "BRAIN · waiting for its verdict".
 
 ## 7a. Known limits (reviewed 2026-10-03)
 - Backfill runs inside the legacy tick, which skips its manual-bot stash sweep when it decides nothing (main mode), so
-  backfill's stock can include an owned holder that sits on a manual bot; the lane, which sweeps the stash, does not
-  count it. Backfill therefore sees the same or MORE stock — it can only add less, never more.
+  backfill is told the stash is unknown and can count an owned holder that sits on a manual bot; the lane, which sweeps
+  the stash, does not. Backfill therefore sees the same or MORE stock — it can only add less, never more. The page's
+  read-out counts the same way as backfill.
 - Stock is read by the game's exact label, as the engine's coverage gate reads it. Each of the five pilot games has
   exactly one spelling in tasks, drop logs, campaigns and lanes (checked on production 2026-10-03).
 - A pilot game's skips at the engine's own gates (host offline, ends soon, no capacity, reuse-only) are made after the
   brain said farm, so replay reports them `brain_led` too: the old economics would score a game the brain farms and the
   old rule skips as a false disagreement.
+- The brain holds a cold or returning probe against ITS OWN share-out of the probe budget across all games; a pilot
+  probe can wait there (`skip_probe_budget`) while the engine's real budget has room. It is retried every cycle and
+  takes the next brain run's answer. None of the five pilot games is a probe today.
+- The brain's demand counts hand sales and bulk-pack sales; stock does not count the manual stash. The mismatch only
+  ever makes the pilot farm more, never less.
 
 ## 8. Rollback
 `setAutoFarm({brainPilot: {enabled: false, …}})` or the page's switch: no restart, nothing to undo — rows written

@@ -30,6 +30,7 @@ const LEGACY_DECISIONS = Object.freeze([
   "skip_host_offline",
   "skip_already_covered",
   "skip_reuse_only",
+  "skip_brain_pending",
 ]);
 
 // Everything utils/farm2/steps/decide.js can return.
@@ -60,6 +61,7 @@ const LANE_DECISIONS = Object.freeze([
   "skip_host_offline",
   "skip_already_covered",
   "skip_reuse_only",
+  "skip_brain_pending",
 ]);
 
 // The gates the lane cannot express. Expected to be EMPTY; a test asserts it.
@@ -95,6 +97,7 @@ const ACTION_CLASS = Object.freeze({
   skip_host_offline: "skip",
   skip_already_covered: "skip",
   skip_reuse_only: "skip",
+  skip_brain_pending: "skip",
 });
 
 // "unknown" for anything unclassified — never a silent fallback to "skip".
@@ -118,6 +121,9 @@ const DEMAND_STAGE_DECISIONS = Object.freeze([
   "probe",
   "skip_low_demand",
   "skip_probe_budget",
+  // the farm brain pilot's wait at the sellability gate (docs/BRAIN-PILOT.md); replay reports such
+  // rows as brain-led and never scores them
+  "skip_brain_pending",
 ]);
 
 // Decisions that prove the demand stage PASSED (it wanted to farm) but that

@@ -1347,6 +1347,40 @@ async function setAutoFarm(patch, opts = {}) {
   return next;
 }
 
+// The farm brain pilot's block (autoFarm.brainPilot, docs/BRAIN-PILOT.md), edited under the lock from
+// its CURRENT value: `mutate(current)` returns the next block. The page saves its switch and its game
+// list separately, and a save built from a copy read before another one landed would write that other
+// one back out — here both land. A `mutate` that throws saves nothing. Audited like setAutoFarm.
+async function setBrainPilot(mutate, opts = {}) {
+  let before = null;
+  let after = null;
+  await updateSettings((s) => {
+    const af = s.autoFarm && typeof s.autoFarm === "object" ? s.autoFarm : {};
+    const cur =
+      af.brainPilot && typeof af.brainPilot === "object"
+        ? af.brainPilot
+        : freshDefault("autoFarm").brainPilot;
+    before = JSON.parse(JSON.stringify(cur));
+    after = JSON.parse(JSON.stringify(mutate(JSON.parse(JSON.stringify(cur)))));
+    s.autoFarm = { ...freshDefault("autoFarm"), ...af, brainPilot: after };
+  });
+  try {
+    if (JSON.stringify(before) !== JSON.stringify(after)) {
+      require("./systemLog").logEvent({
+        category: "settings",
+        action: "settings_changed",
+        actor: opts.actor || "system",
+        subject: "brainPilot",
+        detail: "changed: brainPilot",
+        meta: { brainPilot: { from: before, to: after } },
+      });
+    }
+  } catch (e) {
+    /* never block a settings write on its audit */
+  }
+  return after;
+}
+
 // Normalise a game label for tolerant comparison ("Rainbow Six Siege",
 // "rainbow-six siege", "RainbowSix  Siege" all collapse to the same key).
 function normGameName(s) {
@@ -1928,6 +1962,7 @@ module.exports = {
   setRequire2fa,
   getAutoFarm,
   setAutoFarm,
+  setBrainPilot,
   getEpicAutoClaim,
   setEpicAutoClaim,
   normGameName,

@@ -89,6 +89,7 @@ const REAL_DEPS = {
   // plus the brain's logged rows, so a fresh copy reads the same as the
   // server's — no loadedModule() needed.
   brainPilot: () => require("./brainPilot"),
+  AutoFarmTask: () => require("../models/AutoFarmTask"),
   // How long this process has been up. Those in-memory stamps start empty at
   // every restart, so the restart is where a loop's clock starts.
   uptimeMs: () => () => process.uptime() * 1000,
@@ -3285,14 +3286,22 @@ const CHECKS = [
     severity: "warn",
     // docs/BRAIN-PILOT.md §7: while the live pilot is on, every pilot game
     // should be decided by a fresh brain verdict. A game whose verdict is
-    // stale, missing or abstained falls back to the old rule for that use —
-    // safe, but then the pilot is not running there, which is worth a warning.
-    // Reads settings and the brain's newest row per game (an indexed read);
-    // never the stock, which the page shows.
+    // stale, missing, abstained or from a degraded run falls back to the old
+    // rule for that use — safe, but then the pilot is not running there.
+    //
+    // A usable verdict alone does not prove the brain decided: the stock read
+    // behind every decision can fail too, and that fallback leaves the verdict
+    // looking fine. So the game's newest decision in the last few hours is read
+    // as well — the engine records which rule made it (decisionInputs.brain).
+    // Reads settings, the brain's newest row per game and one task row per
+    // game (indexed reads); never the stock, which the page shows.
     async run(ctx) {
       const bp = ctx.dep("brainPilot");
       const af = ctx.dep("settings").getAutoFarm();
       const cfg = bp.config(af);
+      const threshold =
+        "every pilot game decided by a brain verdict at most " + cfg.maxAgeMin +
+        " min old, and its newest decision made by the brain";
       if (!cfg.enabled) {
         return {
           status: "ok",
@@ -3304,6 +3313,23 @@ const CHECKS = [
           items: [],
         };
       }
+      if (!cfg.games.length) {
+        return {
+          status: "warn",
+          measured: "0 games",
+          threshold,
+          summary: "The live pilot is on but lists no game, so the brain decides nothing.",
+          items: [],
+        };
+      }
+      const RECENT_DECISION_MS = 6 * 3600 * 1000;
+      const nowMs = ctx.now().getTime();
+      let Task = null;
+      try {
+        Task = ctx.dep("AutoFarmTask");
+      } catch {
+        Task = null;
+      }
       const items = [];
       for (const game of cfg.games) {
         let p;
@@ -3313,27 +3339,48 @@ const CHECKS = [
           p = { active: false, fallback: String((e && e.message) || e).slice(0, 120), verdict: null };
         }
         const v = p.verdict;
+        let note = p.active ? null : p.fallback;
+        let status = p.active ? "ok" : "warn";
+        // The newest recent decision: did the old rule make it?
+        if (p.active && Task) {
+          try {
+            const last = await Task.findOne(
+              { game, decidedAt: { $gte: new Date(nowMs - RECENT_DECISION_MS) } },
+              { decidedAt: 1, decision: 1, "decisionInputs.brain": 1 },
+            )
+              .sort({ decidedAt: -1 })
+              .lean();
+            const lb = last && last.decisionInputs ? last.decisionInputs.brain : null;
+            if (lb && lb.fallback) {
+              status = "warn";
+              note = "its newest decision (" + last.decision + ") fell back to the old rule: " + lb.fallback;
+            }
+          } catch {
+            /* the verdict's own state stands */
+          }
+        }
         items.push({
           label: game,
-          status: p.active ? "ok" : "warn",
+          status,
           verdict: v ? v.c + (v.c === "skip" ? "" : " " + v.t) : null,
           age: v ? v.ageMin + " min" : null,
-          note: p.active ? null : p.fallback,
+          note,
         });
       }
       const falling = items.filter((i) => i.status !== "ok");
       return {
         status: worstStatus(items),
         measured: items.length - falling.length + " of " + items.length + " brain-led",
-        threshold: "every pilot game decided by a brain verdict at most " + cfg.maxAgeMin + " min old",
+        threshold,
         summary: falling.length
           ? falling.length + " pilot game(s) on the old rule: " + falling.map((i) => i.label + " (" + i.note + ")").join("; ")
           : "All " + items.length + " pilot game(s) decided by the brain: " + items.map((i) => i.label + " → " + i.verdict).join(", "),
         detail:
           "The live pilot (docs/BRAIN-PILOT.md) lets the farm brain decide how many accounts the listed " +
           "games hold. Each use reads the brain's newest logged verdict for the game; one older than " +
-          cfg.maxAgeMin + " min, missing, or abstained falls back to the old rule for that decision — " +
-          "nothing breaks, but the pilot is not deciding that game until the brain logs again (it runs hourly).",
+          cfg.maxAgeMin + " min, missing, abstained, or from a run with incomplete sales data falls back " +
+          "to the old rule for that decision, and so does a decision whose stock read failed — nothing " +
+          "breaks, but the pilot is not deciding that game until the cause clears (the brain runs hourly).",
         items: capItems(items),
       };
     },

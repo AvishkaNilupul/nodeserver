@@ -609,6 +609,39 @@ test("v2 a failed bulk-pack lookup makes the no-claim evidence unreadable for th
   assert.equal(ev.noclaim, null, "and the scorer skips it too");
 });
 
+/* --------------------------- the live pilot's side --------------------------- */
+
+test("the live pilot's games get a row every run — campaign, sale and radar or not", async () => {
+  // "Quiet Pilot Game" has no live campaign, no sale in 45 days and no radar row: without the pilot
+  // list it would not be a candidate at all, and a pilot decision would find no fresh verdict for it.
+  const without = await I.load({ now: NOW, deps: world().deps });
+  assert.ok(!without.claim.some((g) => g.key === "quiet pilot game"));
+  const p = await I.load({ now: NOW, deps: world({ af: { brainPilot: { enabled: true, games: ["Quiet Pilot Game", "Game A", "Overwatch 2"] } } }).deps });
+  const quiet = p.claim.find((g) => g.key === "quiet pilot game");
+  assert.ok(quiet, "listed pilot games are always candidates");
+  assert.equal(quiet.label, "Quiet Pilot Game", "named as the owner listed it when nothing else names it");
+  assert.equal(quiet.live, false);
+  assert.equal(p.claim.filter((g) => g.key === "game a").length, 1, "a game already a candidate is not added twice");
+  assert.ok(!p.claim.some((g) => g.key === "overwatch 2"), "a no-claim game never becomes a claim row, listed or not");
+  // listed while the pilot is OFF: still logged (the page shows what the brain would do)
+  const off = await I.load({ now: NOW, deps: world({ af: { brainPilot: { enabled: false, games: ["Quiet Pilot Game"] } } }).deps });
+  assert.ok(off.claim.some((g) => g.key === "quiet pilot game"));
+});
+
+test("a run says when its own-sales evidence is incomplete, so the pilot does not act on it", async () => {
+  const clean = await I.load({ now: NOW, deps: world().deps });
+  assert.deepEqual(clean.degradedClaim, []);
+  const noLedger = await I.load({ now: NOW, deps: world({ report: { ledger: null, prepared: { rows: [] }, games: [] } }).deps });
+  assert.deepEqual(noLedger.degradedClaim, ["no sale ledger, own sales read as zero"]);
+  const capped = await I.load({ now: NOW, deps: world({ report: { ledger: { sales: [], demandOnly: [] }, truncated: true, prepared: { rows: [] }, games: [] } }).deps });
+  assert.deepEqual(capped.degradedClaim, ["the sale ledger read hit its row cap"]);
+  const noFloor = await I.load({ now: NOW, deps: world({ floorFails: true }).deps });
+  assert.deepEqual(noFloor.degradedClaim, ["the shelf floor could not be read"]);
+  // a radar outage is NOT one: it removes market evidence, the own-sales verdicts stand
+  const noRadar = await I.load({ now: NOW, deps: world({ radarFails: true }).deps });
+  assert.deepEqual(noRadar.degradedClaim, []);
+});
+
 /* ------------------------------- source rules ------------------------------- */
 
 const SRC = (f) => fs.readFileSync(path.join(__dirname, "..", "utils", "demandBrain", f), "utf8").replace(/\/\/.*$/gm, "");

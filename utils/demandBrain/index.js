@@ -190,7 +190,12 @@ async function runOnce({ force = false } = {}) {
         noclaimBurstGuard: !!pack.burstGuardLive,
       },
       summary: run.summary,
-      counts: pack.counts || {},
+      // `degradedClaim`: why this run's own-sales evidence was incomplete (inputs.js) — the live
+      // pilot does not act on such a run's verdicts (utils/brainPilot.js).
+      counts: {
+        ...(pack.counts || {}),
+        ...(Array.isArray(pack.degradedClaim) && pack.degradedClaim.length ? { degradedClaim: pack.degradedClaim.slice(0, 5) } : {}),
+      },
       notes: (pack.notes || []).slice(0, 20).map((n) => String(n).slice(0, 300)),
       rowsN: rows.length,
     };

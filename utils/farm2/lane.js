@@ -41,6 +41,7 @@ const RETRYABLE_FALLBACK = new Set([
   "skip_already_covered",
   "skip_reuse_only",
   "skip_probe_budget",
+  "skip_brain_pending",
 ]);
 function retryableSet() {
   try {

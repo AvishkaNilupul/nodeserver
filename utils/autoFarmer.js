@@ -188,6 +188,7 @@ const RETRYABLE = new Set([
   "skip_already_covered", // covered accounts may sell — demand reopens
   "skip_reuse_only", // reuse-only game — retries once one of its own accounts recycles back to the pool
   "skip_probe_budget", // cold-start candidate held off by the concurrency budget — retries when a probe slot frees
+  "skip_brain_pending", // farm brain pilot game waiting for a verdict made with its campaign live (docs/BRAIN-PILOT.md)
 ]);
 
 const state = {
@@ -2333,7 +2334,34 @@ async function processCampaign(c, ctx) {
   let pilot = await brainPilot.verdictFor(game, { af });
   let pv = pilot.active ? pilot.verdict : null;
   const pilotRecord = brainPilot.record(pilot);
-  if (pilotRecord) recordedInputs = withBrainInputs(recordedInputs, pilotRecord);
+  const baseInputs = recordedInputs;
+  if (pilotRecord) recordedInputs = withBrainInputs(baseInputs, pilotRecord);
+  // The brain decides THIS campaign only on a verdict that answers a live
+  // campaign (utils/brainPilot.campaignGate): a farm verdict holds either way,
+  // a skip or probe made before the campaign existed does not. A young campaign
+  // waits for the brain's next hourly run (retryable); one the brain has still
+  // not answered by then goes to the old rule.
+  if (pilot.listed) {
+    const gate = brainPilot.campaignGate(pilot, c, { af });
+    if (gate.wait) {
+      recordedInputs = withBrainInputs(baseInputs, brainPilot.record({ ...pilot, waiting: gate.wait }));
+      await record({
+        decision: "skip_brain_pending",
+        status: "skipped",
+        reason: brainPilot.waitReason(gate.wait, brainPilot.config(af)),
+        demandScore: research ? Number(research.demandScore || 0) : null,
+        hadResearch: !!research,
+        internalSales,
+      });
+      return { decision: "skip_brain_pending" };
+    }
+    if (!gate.use && pilot.active) {
+      pilot = { ...pilot, active: false, fallback: gate.fallback };
+      pv = null;
+      brainPilot.reportFallback(game, pilot.fallback);
+      recordedInputs = withBrainInputs(baseInputs, brainPilot.record(pilot));
+    }
+  }
   if (pv && pv.c === "skip") {
     // The brain's skip: queued when it held a probe for the budget, terminal
     // otherwise — and no reuse after it, as after the old rule's skip.
@@ -2472,6 +2500,7 @@ async function processCampaign(c, ctx) {
         fallback: "stock could not be read (" + String((e && e.message) || e).slice(0, 80) + ")",
       };
       pv = null;
+      brainPilot.reportFallback(game, pilot.fallback);
       recordedInputs = withBrainInputs(recordedInputs, brainPilot.record(pilot));
       if (alloc.skip) return oldSkip();
     }
@@ -4934,9 +4963,14 @@ async function runOnce() {
       try {
         const topped = await backfillActiveTasks(af, host, progress, {
           // For the farm brain pilot's stock count: the tick's ownership read
-          // and its stash sweep (empty when nothing was decided this tick).
+          // and its stash sweep — null (unknown) when the sweep was skipped
+          // because nothing was decided this tick, never an empty set that
+          // would read as "nobody is on a manual bot".
           owned,
-          stash: farmMap && farmMap.logins ? farmMap.logins : null,
+          stash:
+            hostOnline && candidates.length && farmMap && farmMap.logins
+              ? farmMap.logins
+              : null,
         });
         if (topped) progress("Backfill added " + topped + " account(s) total.");
       } catch (e) {

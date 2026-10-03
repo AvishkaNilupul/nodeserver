@@ -1,58 +1,72 @@
 // The farm brain's live pilot (docs/BRAIN-PILOT.md, utils/brainPilot.js): the switch, the verdict it
-// trusts, the stock it counts ("carry the old sets") and the gap it hands the farm. Pure: every model
-// and the event writer come through the module's hooks, so no database is touched.
+// trusts, when a campaign may use it, the gap it hands the farm and the words it records. Pure: every
+// model and the event writer come through the module's hooks, so no database is touched. The stock
+// count itself (a database aggregation) is proven on a real Mongo in tests/brainPilotStock.test.js.
 const test = require("node:test");
 const assert = require("node:assert/strict");
 
 const bp = require("../utils/brainPilot");
+const { MARKET_CLAIM_TAG_SET } = require("../utils/marketClaimTags");
 
 const NOW = Date.UTC(2026, 9, 3, 12, 0, 0);
 const minsAgo = (m) => new Date(NOW - m * 60000);
 
 // A chainable stand-in for a Mongoose query: every builder returns itself, `lean()` (or awaiting it)
 // resolves the value.
-function q(value, onCall) {
+function q(value) {
   const p = {
     sort: () => p,
     select: () => p,
     maxTimeMS: () => p,
+    option: () => p,
     limit: () => p,
-    lean: () => Promise.resolve(typeof value === "function" ? value() : value),
-    then: (a, b) => Promise.resolve(typeof value === "function" ? value() : value).then(a, b),
+    lean: () => Promise.resolve(value),
+    then: (a, b) => Promise.resolve(value).then(a, b),
   };
-  if (onCall) onCall();
   return p;
 }
+const failing = (err) => {
+  const p = q(null);
+  p.lean = () => Promise.reject(err);
+  p.then = (a, b) => Promise.reject(err).then(a, b);
+  return p;
+};
 
-function rows(map) {
-  // map: key -> row (or Error to throw)
-  return {
-    findOne(filter) {
-      const r = map[filter.k];
-      if (r instanceof Error) {
-        const p = q(null);
-        p.lean = () => Promise.reject(r);
-        return p;
-      }
-      return q(r || null);
-    },
-  };
-}
-
-// DropLog: rows [{ game, login, connected, soldAt }]; AutoFarmTask: tasks [{ game, status, assignedAccounts,
-// campaignId, plannedAccounts }]; FarmJob: jobs [{ laneKey, kind, status, campaignId, payload }]
-function world({ drops = [], tasks = [], jobs = [] } = {}) {
+// drops [{ game, login, account, connected, soldAt, soldToUsername }], tasks [{ game, status,
+// assignedAccounts, campaignId, plannedAccounts }], jobs [{ laneKey, kind, status, campaignId, payload }],
+// accounts [{ _id, login, credPassword, lastScanStatus }]. The aggregate stand-in groups per lowercased
+// login the way the real pipeline does (the pipeline itself is checked against Mongo elsewhere).
+function world({ drops = [], tasks = [], jobs = [], accounts = null, runs = {} } = {}) {
+  const accs =
+    accounts ||
+    [...new Map(drops.map((d) => [String(d.account || d.login), { _id: d.account || d.login, login: d.login, credPassword: "x", lastScanStatus: "ok" }])).values()];
   return {
     DropLog: {
-      distinct(field, filter) {
-        let out = drops.filter((d) => d.game === filter.game);
-        if (filter.connected) out = out.filter((d) => d.connected !== true);
-        if ("soldAt" in filter) out = out.filter((d) => d.soldAt == null);
-        if (filter.login && filter.login.$in) {
-          const want = new Set(filter.login.$in);
-          out = out.filter((d) => want.has(d.login));
+      aggregate(pipeline) {
+        const game = pipeline[0].$match.game;
+        const by = new Map();
+        for (const d of drops.filter((x) => x.game === game)) {
+          const l = String(d.login || "").toLowerCase();
+          const g = by.get(l) || { _id: l, accounts: [], gone: 0, forSale: 0 };
+          const id = d.account || d.login;
+          if (!g.accounts.includes(id)) g.accounts.push(id);
+          const listed = MARKET_CLAIM_TAG_SET.has(String(d.soldToUsername || "").trim().toLowerCase());
+          const sold = d.soldAt != null;
+          if (d.connected === true || (sold && !listed)) g.gone = 1;
+          if (d.connected !== true && (!sold || listed)) g.forSale = 1;
+          by.set(l, g);
         }
-        return q([...new Set(out.map((d) => d.login))]);
+        return q([...by.values()]);
+      },
+    },
+    BotAccount: {
+      find(filter) {
+        if (filter._id) {
+          const want = new Set(filter._id.$in.map(String));
+          return q(accs.filter((a) => want.has(String(a._id))));
+        }
+        const want = new Set(filter.login.$in.map((x) => String(x).toLowerCase()));
+        return q(accs.filter((a) => want.has(String(a.login).toLowerCase())));
       },
     },
     AutoFarmTask: {
@@ -65,19 +79,39 @@ function world({ drops = [], tasks = [], jobs = [] } = {}) {
         return q(jobs.filter((j) => j.laneKey === filter.laneKey && j.kind === filter.kind && filter.status.$in.includes(j.status)));
       },
     },
+    Run: {
+      findOne(filter) {
+        const r = runs[String(filter._id)];
+        return r instanceof Error ? failing(r) : q(r || null);
+      },
+    },
+  };
+}
+
+function rows(map) {
+  // map: key -> row (or Error to throw)
+  return {
+    findOne(filter) {
+      const r = map[filter.k];
+      return r instanceof Error ? failing(r) : q(r || null);
+    },
   };
 }
 
 const events = [];
-function setup({ rowMap = {}, drops, tasks, jobs } = {}) {
+function setup({ rowMap = {}, drops, tasks, jobs, accounts, runs } = {}) {
   bp._reset();
   events.length = 0;
-  const w = world({ drops, tasks, jobs });
+  const w = world({ drops, tasks, jobs, accounts, runs });
   bp._setHooks({
     Row: () => rows(rowMap),
+    Run: () => w.Run,
     DropLog: () => w.DropLog,
+    BotAccount: () => w.BotAccount,
     AutoFarmTask: () => w.AutoFarmTask,
     FarmJob: () => w.FarmJob,
+    rentedIndex: async () => ({ secrets: new Set(), logins: new Set(), size: 0 }),
+    isRented: () => false,
     logEvent: (f) => {
       events.push(f);
       return Promise.resolve();
@@ -88,6 +122,7 @@ function setup({ rowMap = {}, drops, tasks, jobs } = {}) {
 
 const af = (pilot) => ({ noClaimGames: ["overwatch", "rainbow six", "call of duty"], brainPilot: pilot });
 const on = (games, extra = {}) => af({ enabled: true, games, ...extra });
+const row = (br, at = minsAgo(20), extra = {}) => ({ k: "x", at, br, live: true, ...extra });
 
 /* ------------------------------------ the switch ------------------------------------ */
 
@@ -110,12 +145,27 @@ test("config: off by default, games keyed and deduped, no-claim games refused, a
   assert.equal(bp.listed("Albion Online", af({ enabled: false, games: ["Albion Online"] })), false);
 });
 
+test("config reads the no-claim list from the SAME settings snapshot — never the settings file", () => {
+  const settings = require("../utils/settings");
+  const real = settings.getAutoFarm;
+  let reads = 0;
+  settings.getAutoFarm = () => {
+    reads++;
+    return real.call(settings);
+  };
+  try {
+    const snap = on(["Albion Online", "Marvel Rivals", "NBA 2K27", "Plants on Fire", "Predecessor"]);
+    for (let i = 0; i < 50; i++) bp.config(snap);
+    assert.equal(reads, 0, "this runs on every decision of every game: no file read per listed game");
+  } finally {
+    settings.getAutoFarm = real;
+  }
+});
+
 /* ------------------------------------ the verdict ----------------------------------- */
 
-const row = (br, at = minsAgo(20)) => ({ k: "x", at, br });
-
 test("verdict: an unlisted game is not the pilot's; a fresh decided verdict is active", async () => {
-  setup({ rowMap: { "albion online": row({ c: "farm", t: 15, b: "own", w: 2.02 }) } });
+  setup({ rowMap: { "albion online": row({ c: "farm", t: 15, b: "own", w: 2.02 }, minsAgo(20), { g: "Albion Online" }) } });
   const off = await bp.verdictFor("Albion Online", { af: af({ enabled: false, games: ["Albion Online"] }) });
   assert.deepEqual([off.listed, off.active], [false, false]);
   const not = await bp.verdictFor("Fortnite", { af: on(["Albion Online"]) });
@@ -123,18 +173,18 @@ test("verdict: an unlisted game is not the pilot's; a fresh decided verdict is a
   const p = await bp.verdictFor("Albion Online", { af: on(["Albion Online"]) });
   assert.equal(p.active, true);
   assert.equal(p.fallback, null);
-  assert.deepEqual([p.verdict.c, p.verdict.t, p.verdict.b, p.verdict.ageMin], ["farm", 15, "own", 20]);
+  assert.deepEqual([p.verdict.c, p.verdict.t, p.verdict.b, p.verdict.ageMin, p.verdict.live, p.verdict.label], ["farm", 15, "own", 20, true, "Albion Online"]);
   assert.equal(events.length, 0, "no event while the brain decides");
 });
 
-test("verdict: missing, stale, abstained, empty or unreadable all fall back — once-per-6h event", async () => {
+test("verdict: missing, stale, abstained, empty or unreadable all fall back — one event per game per 6 h", async () => {
   const cases = [
     [{}, /no verdict/],
-    [{ "g": row({ c: "farm", t: 15 }, minsAgo(151)) }, /2\.5 h old \(limit 150 min\)/],
-    [{ "g": row({ c: "unknown", t: 0 }) }, /abstained \(unknown\)/],
-    [{ "g": row({ c: "farm", t: 0 }) }, /target is 0/],
-    [{ "g": row({ c: "error", t: 0 }) }, /abstained/],
-    [{ "g": new Error("socket hang up") }, /could not be read \(socket hang up\)/],
+    [{ g: row({ c: "farm", t: 15 }, minsAgo(151)) }, /2\.5 h old \(limit 150 min\)/],
+    [{ g: row({ c: "unknown", t: 0 }) }, /abstained \(unknown\)/],
+    [{ g: row({ c: "farm", t: 0 }) }, /target is 0/],
+    [{ g: row({ c: "error", t: 0 }) }, /abstained/],
+    [{ g: new Error("socket hang up") }, /could not be read \(socket hang up\)/],
   ];
   for (const [rowMap, re] of cases) {
     setup({ rowMap });
@@ -151,44 +201,67 @@ test("verdict: missing, stale, abstained, empty or unreadable all fall back — 
   setup({});
   await bp.verdictFor("G", { af: on(["G"]), quiet: true });
   assert.equal(events.length, 0);
-  // a stale verdict at the limit's edge is still used
+  // a verdict at the limit's edge is still used
   setup({ rowMap: { g: row({ c: "skip", t: 0 }, minsAgo(149)) } });
   assert.equal((await bp.verdictFor("G", { af: on(["G"]) })).active, true, "a skip needs no target");
 });
 
-/* ------------------------------------- the stock ------------------------------------ */
-
-test("stock: unsold holders the farm owns + accounts farming it with no drop of it yet", async () => {
-  const game = "Marvel Rivals";
-  setup({
-    drops: [
-      { game, login: "Hold1" }, // unsold holder, owned
-      { game, login: "hold2" }, // unsold holder, owned (also on the active task)
-      { game, login: "stash1" }, // on a manual bot: not stock
-      { game, login: "stranger" }, // belongs to no auto task: not stock
-      { game, login: "sold1", soldAt: new Date() }, // sold: not stock
-      { game, login: "conn1", connected: true }, // the buyer linked it: not stock
-      { game: "Other", login: "fresh1" }, // another game's drop does not make fresh1 a holder here
-    ],
-    tasks: [
-      { game, status: "active", assignedAccounts: ["hold2", "fresh1", "FRESH2", "sold1", "conn1", "susp1"] },
-      { game, status: "planned", assignedAccounts: ["fresh3", "fresh2"] },
-      { game, status: "completed", assignedAccounts: ["old1"] }, // finished: not farming now
-      { game: "Other", status: "active", assignedAccounts: ["elsewhere"] },
-    ],
-  });
-  const owned = new Set(["hold1", "hold2", "stash1", "sold1", "conn1", "fresh1", "fresh2", "fresh3"]);
-  const st = await bp.stockFor(game, { owned, stash: new Set(["stash1"]), suspended: new Set(["susp1"]) });
-  assert.deepEqual(
-    (({ holders, inFlight, pending, stock, stashed, other }) => ({ holders, inFlight, pending, stock, stashed, other }))(st),
-    { holders: 2, inFlight: 3, pending: 0, stock: 5, stashed: 1, other: 1 },
-  );
-  assert.deepEqual([...st.logins].sort(), ["fresh1", "fresh2", "fresh3", "hold1", "hold2"], "what was counted, lowercased");
-  // ownership unknown: every non-stashed holder counts (the coverage gate's conservative reading)
-  const st2 = await bp.stockFor(game, { owned: null, stash: null, suspended: null });
-  assert.equal(st2.holders, 4, "Hold1, hold2, stash1, stranger");
-  assert.equal(st2.inFlight, 4, "fresh1, fresh2, fresh3, susp1 (no suspended list)");
+test("the 6-hour event window holds while a usable verdict and a failing stock read alternate", async () => {
+  setup({ rowMap: { g: row({ c: "farm", t: 15 }) } });
+  bp._setHooks({ DropLog: () => ({ aggregate: () => failing(new Error("drop log down")) }) });
+  for (let i = 0; i < 5; i++) {
+    const plan = await bp.backfillPlan("G", { af: on(["G"]) });
+    assert.equal(plan.active, false);
+  }
+  assert.equal(events.length, 1, "a fresh verdict in between must not re-arm the event");
+  bp.reportFallback("G", "again");
+  assert.equal(events.length, 1);
 });
+
+test("a verdict from a run with incomplete sales evidence is not acted on", async () => {
+  setup({
+    rowMap: { g: row({ c: "skip", t: 0, w: 0 }, minsAgo(10), { run: "run1" }), h: row({ c: "farm", t: 12 }, minsAgo(10), { run: "run2" }) },
+    runs: { run1: { counts: { degradedClaim: ["no sale ledger, own sales read as zero"] } }, run2: { counts: { claimGames: 100 } } },
+  });
+  const p = await bp.verdictFor("G", { af: on(["G", "H"]) });
+  assert.equal(p.active, false);
+  assert.match(p.fallback, /incomplete sales evidence \(no sale ledger, own sales read as zero\)/);
+  assert.equal((await bp.verdictFor("H", { af: on(["G", "H"]) })).active, true, "a clean run's verdict is used");
+  // an unreadable run document does not block the verdict
+  setup({ rowMap: { g: row({ c: "farm", t: 12 }, minsAgo(10), { run: "boom" }) }, runs: { boom: new Error("x") } });
+  assert.equal((await bp.verdictFor("G", { af: on(["G"]) })).active, true);
+});
+
+/* ------------------------------- may it decide a campaign? -------------------------- */
+
+test("campaign gate: a farm verdict always decides; a skip or probe must come from a run that saw a live campaign", () => {
+  const a = on(["G"]);
+  const camp = (minsOld) => ({ startAt: new Date(NOW - minsOld * 60000) });
+  const P = (v, extra = {}) => ({ listed: true, active: true, key: "g", fallback: null, verdict: { c: "farm", t: 12, live: true, at: minsAgo(20), ageMin: 20, ...v }, ...extra });
+  assert.deepEqual(bp.campaignGate({ listed: false }, camp(5), { af: a, now: NOW }), { use: false });
+  assert.equal(bp.campaignGate(P({ live: false }), camp(5), { af: a, now: NOW }).use, true, "a farm does not depend on a live campaign");
+  assert.equal(bp.campaignGate(P({ c: "skip", t: 0, live: true }), camp(5), { af: a, now: NOW }).use, true);
+  assert.equal(bp.campaignGate(P({ c: "probe", t: 6, live: true }), camp(5), { af: a, now: NOW }).use, true);
+  // a skip made with no campaign live, on a campaign 5 minutes old: wait for the brain's next run
+  const w = bp.campaignGate(P({ c: "skip", t: 0, live: false }), camp(5), { af: a, now: NOW });
+  assert.equal(w.use, false);
+  assert.match(w.wait, /newest verdict \(skip, 20 min old\) was made with no campaign of the game live/);
+  // the same on a campaign older than the brain's window: the old rule decides
+  const f = bp.campaignGate(P({ c: "skip", t: 0, live: false }), camp(200), { af: a, now: NOW });
+  assert.equal(f.wait, undefined);
+  assert.match(f.fallback, /no campaign of the game live/);
+  // no usable verdict at all: a young campaign waits, an old one (or one with no start) falls back
+  const none = { listed: true, active: false, key: "g", fallback: "the brain has no verdict for this game yet", verdict: null };
+  assert.match(bp.campaignGate(none, camp(5), { af: a, now: NOW }).wait, /no verdict/);
+  assert.match(bp.campaignGate(none, camp(200), { af: a, now: NOW }).fallback, /no verdict/);
+  assert.match(bp.campaignGate(none, {}, { af: a, now: NOW }).fallback, /no verdict/);
+  // an abstention made WITH the campaign live will not change next run: fall back now
+  const abst = { listed: true, active: false, key: "g", fallback: "the brain abstained (unknown)", verdict: { c: "unknown", t: 0, live: true, at: minsAgo(2), ageMin: 2 } };
+  assert.match(bp.campaignGate(abst, camp(5), { af: a, now: NOW }).fallback, /abstained/);
+  assert.match(bp.waitReason("x", bp.config(a)), /^Farm brain \(pilot\): waiting for the brain's verdict with this campaign live — x\. .* 150 min after the campaign started\.$/);
+});
+
+/* ------------------------------------- the gap -------------------------------------- */
 
 test("gap: the brain's target minus the stock, never negative", () => {
   assert.equal(bp.gapOf(15, 5), 10);
@@ -196,38 +269,6 @@ test("gap: the brain's target minus the stock, never negative", () => {
   assert.equal(bp.gapOf(6, 0), 6);
   assert.equal(bp.gapOf("x", 3), 0);
   assert.equal(bp.gapOf(12.9, 2.2), 10);
-});
-
-/* ------------------------------ the words and the record ---------------------------- */
-
-test("reasons say what the brain decided and on what stock", () => {
-  const v = { c: "farm", t: 15, b: "own", w: 2.02 };
-  const st = { holders: 57, inFlight: 8, stock: 65 };
-  assert.equal(bp.planReason(v, st, 0), "Farm brain (pilot): sells about 2.02 a week → keep 15 in stock; 65 in stock (57 unsold + 8 farming now) — nothing to add.");
-  assert.match(bp.planReason({ ...v, b: "cold", c: "probe", t: 6 }, { holders: 0, inFlight: 0, stock: 0 }, 6), /a new drop — small test batch → keep 6 in stock; 0 in stock .* → farm 6 more\./);
-  assert.match(bp.reuseNote(v, st, 0), /→ no fresh top-up\.$/);
-  assert.match(bp.reuseNote(v, { holders: 3, inFlight: 2, stock: 5 }, 10), /→ top up 10\.$/);
-  assert.match(bp.skipReason({ c: "skip", w: 0.16 }), /^Farm brain \(pilot\): forecast 0\.16 a week is under the brain's threshold — no accounts spent\.$/);
-  assert.match(bp.skipReason({ c: "skip", held: "budget" }), /probe budget is full — queued/);
-  assert.match(bp.skipReason({ c: "skip", dud: "probe" }), /a past probe of this game sold nothing/);
-  assert.match(bp.skipReason({ c: "skip", held: "tested" }), /rivals list it but it does not sell/);
-});
-
-test("record: brain-led rows carry the verdict and the stock; a fallback row says why", () => {
-  assert.equal(bp.record({ listed: false }), null, "not a pilot game: nothing recorded");
-  assert.deepEqual(bp.record({ listed: true, active: false, fallback: "stale" }), { pilot: true, fallback: "stale" });
-  const at = minsAgo(10);
-  const r = bp.record(
-    { listed: true, active: true, verdict: { c: "farm", t: 15, b: "own", held: null, w: 2, at } },
-    { holders: 5, inFlight: 1, stock: 6 },
-    9,
-  );
-  assert.deepEqual(r, { pilot: true, c: "farm", t: 15, b: "own", held: null, w: 2, at, holders: 5, inFlight: 1, pending: 0, stock: 6, gap: 9 });
-  const inputs = require("../utils/decisionInputs");
-  assert.equal(inputs.isBrainLed({ brain: r }), true);
-  assert.equal(inputs.isBrainLed({ brain: { pilot: true, fallback: "stale" } }), false, "a fallback row is the old rule's");
-  assert.equal(inputs.isBrainLed({}), false);
-  assert.equal(inputs.withBrainInputs({ version: 1 }, null).brain, undefined, "no record, no field");
 });
 
 test("pending: a granted plan that has not landed is stock — the gap is a reservation, not a read", async () => {
@@ -269,6 +310,40 @@ test("warm accounts a reuse restarts count before a fresh top-up — never twice
   assert.equal(r.logins, undefined, "the record carries numbers, never the login set");
 });
 
+/* ------------------------------ the words and the record ---------------------------- */
+
+test("reasons say what the brain decided and on what stock", () => {
+  const v = { c: "farm", t: 15, b: "own", w: 2.02 };
+  const st = { holders: 57, inFlight: 8, stock: 65 };
+  assert.equal(bp.planReason(v, st, 0), "Farm brain (pilot): sells about 2.02 a week → keep 15 in stock; 65 in stock (57 unsold + 8 farming now) — nothing to add.");
+  assert.match(bp.planReason({ ...v, b: "cold", c: "probe", t: 6 }, { holders: 0, inFlight: 0, stock: 0 }, 6), /a new drop — small test batch → keep 6 in stock; 0 in stock .* → farm 6 more\./);
+  assert.match(bp.reuseNote(v, st, 0), /→ no fresh top-up\.$/);
+  assert.match(bp.reuseNote(v, { holders: 3, inFlight: 2, stock: 5 }, 10), /→ top up 10\.$/);
+  assert.match(bp.skipReason({ c: "skip", w: 0.16 }), /^Farm brain \(pilot\): forecast 0\.16 a week is under the brain's threshold — no accounts spent\.$/);
+  assert.match(bp.skipReason({ c: "skip", held: "budget" }), /probe budget is full — queued/);
+  assert.match(bp.skipReason({ c: "skip", dud: "probe" }), /a past probe of this game sold nothing/);
+  assert.match(bp.skipReason({ c: "skip", held: "tested" }), /rivals list it but it does not sell/);
+});
+
+test("record: brain-led rows carry the verdict and the stock; fallback and waiting rows say why", () => {
+  assert.equal(bp.record({ listed: false }), null, "not a pilot game: nothing recorded");
+  assert.deepEqual(bp.record({ listed: true, active: false, fallback: "stale" }), { pilot: true, fallback: "stale" });
+  assert.deepEqual(bp.record({ listed: true, active: true, waiting: "pre-live", verdict: {} }), { pilot: true, waiting: "pre-live" });
+  const at = minsAgo(10);
+  const r = bp.record(
+    { listed: true, active: true, verdict: { c: "farm", t: 15, b: "own", held: null, w: 2, at } },
+    { holders: 5, inFlight: 1, stock: 6 },
+    9,
+  );
+  assert.deepEqual(r, { pilot: true, c: "farm", t: 15, b: "own", held: null, w: 2, at, holders: 5, inFlight: 1, pending: 0, stock: 6, gap: 9 });
+  const inputs = require("../utils/decisionInputs");
+  assert.equal(inputs.isBrainLed({ brain: r }), true);
+  assert.equal(inputs.isBrainLed({ brain: { pilot: true, waiting: "pre-live" } }), true, "a waiting row was not decided by the old rule either");
+  assert.equal(inputs.isBrainLed({ brain: { pilot: true, fallback: "stale" } }), false, "a fallback row is the old rule's");
+  assert.equal(inputs.isBrainLed({}), false);
+  assert.equal(inputs.withBrainInputs({ version: 1 }, null).brain, undefined, "no record, no field");
+});
+
 /* --------------------------------- backfill and ratchet ----------------------------- */
 
 test("backfill plan: skip adds nothing, farm adds only the gap, a broken stock read falls back", async () => {
@@ -279,15 +354,7 @@ test("backfill plan: skip adds nothing, farm adds only the gap, a broken stock r
   assert.deepEqual([f.active, f.target, f.stock.stock, f.gapLeft], [true, 15, 2, 13]);
   const off = await bp.backfillPlan("F", { af: af({ enabled: false, games: ["F"] }) });
   assert.equal(off.active, false);
-  bp._setHooks({
-    DropLog: () => ({
-      distinct: () => {
-        const p = q(null);
-        p.maxTimeMS = () => Promise.reject(new Error("drop log down"));
-        return p;
-      },
-    }),
-  });
+  bp._setHooks({ DropLog: () => ({ aggregate: () => failing(new Error("drop log down")) }) });
   const broken = await bp.backfillPlan("F", { af: on(["S", "F"]) });
   assert.equal(broken.active, false);
   assert.match(broken.fallback, /stock could not be read \(drop log down\)/);
@@ -301,20 +368,23 @@ test("the ratchet is held only while the brain decides the game", async () => {
   assert.equal(await bp.holdsTarget("F", { af: af({ enabled: false, games: ["F"] }) }), false);
 });
 
-test("status: per game the verdict, stock and gap — the brain's view even while the pilot is off", async () => {
+test("status: the engine's stock per game; 'adds' only while the brain really decides it", async () => {
   setup({
-    rowMap: { a: row({ c: "farm", t: 15, w: 2 }), b: row({ c: "skip", t: 0 }) },
-    drops: [{ game: "A", login: "h1" }],
+    rowMap: { a: row({ c: "farm", t: 15, w: 2 }), b: row({ c: "skip", t: 0 }), d: row({ c: "farm", t: 9 }, minsAgo(400)) },
+    drops: [{ game: "A", login: "h1" }, { game: "D", login: "d1" }],
     tasks: [],
   });
-  const st = await bp.status({ af: af({ enabled: false, games: ["A", "B", "C"] }) });
+  const st = await bp.status({ af: af({ enabled: false, games: ["A", "B", "C", "D"] }) });
   assert.equal(st.enabled, false);
-  const [a, b, c] = st.rows;
-  assert.deepEqual([a.active, a.verdict.t, a.stock.stock, a.gap], [false, 15, 1, 14], "shown, not active, while off");
-  assert.deepEqual([b.verdict.c, b.gap], ["skip", 0]);
+  const [a, b, c, d] = st.rows;
+  assert.deepEqual([a.active, a.verdict.t, a.stock.stock, a.gap, a.wouldAdd], [false, 15, 1, null, 14], "off: what it WOULD add, never 'adds'");
+  assert.equal(a.stock.logins, undefined, "numbers only");
+  assert.deepEqual([b.verdict.c, b.gap, b.wouldAdd], ["skip", null, 0]);
   assert.equal(c.verdict, null);
   assert.match(c.fallback, /no verdict/);
+  assert.deepEqual([d.gap, d.wouldAdd, d.stock.stock], [null, null, 1], "a stale verdict shows the stock and no number to add");
   assert.equal(events.length, 0, "a page read never writes a fallback event");
-  const live = await bp.status({ af: on(["A"]) });
-  assert.equal(live.rows[0].active, true);
+  const live = await bp.status({ af: on(["A", "D"]) });
+  assert.deepEqual([live.rows[0].active, live.rows[0].gap, live.rows[0].wouldAdd], [true, 14, null]);
+  assert.deepEqual([live.rows[1].active, live.rows[1].gap], [false, null]);
 });

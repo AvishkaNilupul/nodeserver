@@ -868,6 +868,7 @@
       skip_already_covered: ["SKIP · already covered", "off"],
       skip_reuse_only: ["SKIP · reuse only", "off"],
       skip_probe_budget: ["PROBE · queued (budget)", "off"],
+      skip_brain_pending: ["BRAIN · waiting for its verdict", ""],
     };
     const m = map[t.decision] || [t.decision, ""];
     return '<span class="chip ' + m[1] + '">' + esc(m[0]) + "</span>";
@@ -1233,6 +1234,7 @@
       skip_ends_soon: ["", "ENDS SOON"], skip_host_offline: ["off", "HOST OFF"],
       skip_reuse_only: ["", "REUSE ONLY"], reuse_existing: ["on", "REUSE"], pending: ["", "PENDING"],
       skip_probe_budget: ["", "PROBE QUEUED"],
+      skip_brain_pending: ["", "BRAIN WAIT"],
     };
     const m = map[ev.decision] || ["", String(ev.decision || "?").toUpperCase()];
     return '<span class="chip ' + m[0] + '">' + esc(m[1]) + "</span>";

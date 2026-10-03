@@ -580,6 +580,27 @@ async function decideCampaign({ campaign, lane, cycle, af, shadow, hostCache, ct
     );
   };
 
+  // The brain decides THIS campaign only on a verdict that answers a live
+  // campaign. A farm verdict holds either way; a skip or a probe made before
+  // the campaign existed (or with none live) does not — the brain reads a quiet
+  // game as "skip" and the same game with a campaign live as "returning probe"
+  // — and acting on it would be terminal. So a young campaign WAITS for the
+  // brain's next hourly run (retryable, re-decided every cycle), and one the
+  // brain still has not answered by then goes to the old rule.
+  if (pilot.listed) {
+    const gate = brainPilot.campaignGate(pilot, campaign, { af: af2 });
+    if (gate.wait) {
+      common.decisionInputs = withBrainInputs(recordedInputs, brainPilot.record({ ...pilot, waiting: gate.wait }));
+      return skip("skip_brain_pending", brainPilot.waitReason(gate.wait, brainPilot.config(af2)));
+    }
+    if (!gate.use && pilot.active) {
+      pilot = { ...pilot, active: false, fallback: gate.fallback };
+      pv = null;
+      brainPilot.reportFallback(game, pilot.fallback);
+      common.decisionInputs = withBrainInputs(recordedInputs, brainPilot.record(pilot));
+    }
+  }
+
   if (pv && pv.c === "skip") {
     // The brain's skip. A probe it held for the budget is queued (retryable),
     // as the engine queues its own; anything else is terminal, as today.
@@ -646,6 +667,7 @@ async function decideCampaign({ campaign, lane, cycle, af, shadow, hostCache, ct
         fallback: "stock could not be read (" + String((e && e.message) || e).slice(0, 80) + ")",
       };
       pv = null;
+      brainPilot.reportFallback(game, pilot.fallback);
       common.decisionInputs = withBrainInputs(recordedInputs, brainPilot.record(pilot));
       if (alloc.skip) return oldSkip();
     }

@@ -118,15 +118,28 @@ function saleLogFrom(G, { sales = [], connected = [], now, days = model.HISTORY_
   return out;
 }
 
-async function claimSaleLog(d, report, now, notes) {
+// `degraded` (optional array) collects, in a few words, every way this run's OWN-SALES evidence is
+// incomplete. A verdict made on such a run under-reads demand, so the live pilot (utils/brainPilot.js)
+// does not act on it; the notes are the same facts for the page.
+async function claimSaleLog(d, report, now, notes, degraded = null) {
+  const flag = (why) => {
+    if (degraded) degraded.push(why);
+  };
   const ledger = report && report.ledger;
   if (!ledger || !Array.isArray(ledger.sales)) {
     notes.push("The price tracker report has no sale ledger: own sales read as zero.");
+    flag("no sale ledger, own sales read as zero");
     return new Map();
   }
-  if (report.truncated) notes.push("The price tracker's read hit its row cap: the oldest sales are missing.");
+  if (report.truncated) {
+    notes.push("The price tracker's read hit its row cap: the oldest sales are missing.");
+    flag("the sale ledger read hit its row cap");
+  }
   const ch = await connectedHistory(d, now);
-  if (ch.truncated) notes.push("The connection history hit its cap of " + CONNECTED_GROUP_CAP + " accounts: the oldest are missing.");
+  if (ch.truncated) {
+    notes.push("The connection history hit its cap of " + CONNECTED_GROUP_CAP + " accounts: the oldest are missing.");
+    flag("the connection history hit its cap");
+  }
   return saleLogFrom(d.games, { sales: ledger.sales.concat(ledger.demandOnly || []), connected: ch.rows, now, days: model.HISTORY_DAYS });
 }
 
@@ -361,8 +374,8 @@ function slimFeed(feed) {
 }
 
 // A game's display name: the live campaign's label, else the tracker's, else the radar's.
-function labelFor(key, { campaign, game, radar }) {
-  return (campaign && campaign.label) || (game && game.game) || (radar && radar.game) || key;
+function labelFor(key, { campaign, game, radar, pilot }) {
+  return (campaign && campaign.label) || (game && game.game) || (radar && radar.game) || pilot || key;
 }
 
 /**
@@ -380,16 +393,19 @@ async function load({ now = Date.now(), deps = null } = {}) {
   const sizing = { coverageDays: num(sz.coverageDays, 28), safetyStock: num(sz.safetyStock, 6), maxPerGame: num(sz.maxPerGame, 250) };
   const probeSize = Math.max(1, Math.floor(num(af.probeSize, 15)));
   let floor = 0;
+  // What makes this run's claim verdicts unsafe to ACT on (the live pilot falls back on them).
+  const degradedClaim = [];
   try {
     floor = typeof d.autoFarmer.marketStockFloor === "function" ? Math.max(0, Math.floor(num(d.autoFarmer.marketStockFloor(af)))) : 0;
   } catch {
     floor = 0;
     notes.push("The auto-farm's shelf floor could not be read: compared without it.");
+    degradedClaim.push("the shelf floor could not be read");
   }
   const engine = { floor, maxPerGame: num(af.maxPerGame, 0) };
 
   const report = await d.priceTracker.getReport();
-  const saleLog = await claimSaleLog(d, report, now, notes);
+  const saleLog = await claimSaleLog(d, report, now, notes, degradedClaim);
   const spans = model.listingSpans(report && report.prepared ? report.prepared.rows : [], now);
   const gameRows = new Map(((report && report.games) || []).map((g) => [g.key, g]));
 
@@ -420,7 +436,19 @@ async function load({ now = Date.now(), deps = null } = {}) {
   for (const key of camps.claim.keys()) add(key, "live");
   for (const [key, entries] of saleLog) if (entries.some((e) => e.t > now - 45 * DAY && e.t <= now)) add(key, "sold");
   for (const r of radarRows) if (r.perWeek != null && r.perWeek > 0) add(r.key, "market");
-  let keys = [...cand.keys()].sort((a, b) => (cand.get(b).has("live") ? 1 : 0) - (cand.get(a).has("live") ? 1 : 0));
+  // The live pilot's games (docs/BRAIN-PILOT.md) get a row EVERY run, campaign or not: a pilot decision
+  // trusts only a fresh verdict, and a quiet game between campaigns would otherwise have none.
+  const pilotBlock = af && af.brainPilot && typeof af.brainPilot === "object" ? af.brainPilot : null;
+  const pilotLabels = new Map();
+  for (const g of pilotBlock && Array.isArray(pilotBlock.games) ? pilotBlock.games : []) {
+    const key = d.normGame(g);
+    if (!key) continue;
+    add(key, "pilot");
+    if (!pilotLabels.has(key)) pilotLabels.set(key, String(g).trim());
+  }
+  // Pilot games first, then live ones, if the cap ever bites.
+  const rank = (k) => (cand.get(k).has("pilot") ? 2 : 0) + (cand.get(k).has("live") ? 1 : 0);
+  let keys = [...cand.keys()].sort((a, b) => rank(b) - rank(a));
   if (keys.length > MAX_CLAIM_GAMES) {
     notes.push(keys.length + " candidate games; only the first " + MAX_CLAIM_GAMES + " (live campaigns first) were compared.");
     keys = keys.slice(0, MAX_CLAIM_GAMES);
@@ -431,7 +459,8 @@ async function load({ now = Date.now(), deps = null } = {}) {
     const campaign = camps.claim.get(key) || null;
     const game = gameRows.get(key) || null;
     const radarRow = radarByKey.get(key) || null;
-    const label = labelFor(key, { campaign, game, radar: radarRow });
+    // A pilot game with no campaign, game row or radar row is named as the owner listed it.
+    const label = labelFor(key, { campaign, game, radar: radarRow, pilot: pilotLabels.get(key) });
     // The engine's own no-claim rule on the label, as the lane engine applies it.
     if (rules.isNoClaim(label)) continue;
     claimGames.push({ key, label, campaign, game, radarRow });
@@ -545,6 +574,7 @@ async function load({ now = Date.now(), deps = null } = {}) {
     claim,
     noclaim,
     demandRates: nc.demandRates,
+    degradedClaim,
     // The owner's switch for the feeder's burst guard (docs/LIVE-FIXES-1003.md §1, dark): while on,
     // the feeder's live snapshot is the guarded rule v2g, not v2.
     burstGuardLive,
