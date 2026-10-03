@@ -36,23 +36,43 @@ For a pilot game, at the moment of use:
 - **unsold holders**: accounts holding any of the game's drops, unsold and not connected, that belong to the
   auto-farm (ever on an auto task) and are not on a manual bot — exactly the coverage gate's `holders`;
 - **farming now**: usable accounts on the game's active or planned tasks that have **no** drop of the game yet
-  (no `DropLog` row for it), suspended accounts excluded.
+  (no `DropLog` row for it), suspended accounts excluded;
+- **on the way**: accounts already granted to the game that have not landed on a task yet — a lane execute job still
+  queued or running (its plan, or a reuse's top-up grant), or a planned row's `plannedAccounts` beyond what it holds
+  (per campaign the larger of the two, since the job writes that row as it runs). This makes the gap a reservation,
+  not a read: a second campaign, the next cycle or the backfill pass cannot hand out the same gap again, and a job that
+  gives up hands it back. (No per-cycle ledger: the legacy engine executes inside its decision, so its next campaign
+  already reads the plan landed.)
 
-`stock = holders + farming now`, `gap = max(0, T − stock)`. A sold account is neither (its row is sold), so selling
-opens the gap; an account that claims its first drop moves from "farming now" to "holders" and is counted once.
+`stock = holders + farming now + on the way`, `gap = max(0, T − stock)`. A sold account is none of these (its row is
+sold), so selling opens the gap; an account that claims its first drop moves from "farming now" to "holders" and is
+counted once. A **reuse** also counts the warm accounts it is about to restart that are not stock yet (on a finished
+task, no drop of the game claimed): they are about to farm it, so the top-up asks only for what they leave.
 
 ## 4. What changes for a pilot game (both engines — the lane and the legacy fallback — the same way)
 1. **Sellability**: the brain's class replaces `demandAllocation`'s. `skip` → `skip_low_demand` (terminal, as
    today), or `skip_probe_budget` (retryable) when the brain held a probe for the budget. No reuse after a skip.
-   `probe` → a probe of `T` (probe rules unchanged: no shelf floor, stop-loss, cooldown, budget). `farm` → a farm.
-2. **Reuse-first** (warm bots restarted, accounts re-armed) is unchanged; the **top-up** asks for `gap` instead of
-   `old target − reused accounts`.
-3. **Fresh farm/probe** plans `min(gap, budget, free seats)` instead of `old wanted − holders`, and records
-   `targetAccounts = T`. `gap < 1` → `skip_already_covered` (retryable) with the brain's numbers in the reason.
+   `probe` → a probe of `T` (probe rules unchanged: no shelf floor, stop-loss, cooldown, budget) — and the engine's
+   own probe gate, read now, must allow it too: a full budget queues it (`skip_probe_budget`), the post-failure
+   cooldown refuses it (`skip_low_demand`). `farm` → a farm.
+2. **Reuse-first** (warm bots restarted, accounts re-armed) is unchanged; the **top-up** asks for `gap` (warm accounts
+   included, §3) instead of `old target − reused accounts`. With nothing free to reuse (every warm account on another
+   live campaign) and no gap, the decision is the brain's retryable `skip_already_covered` — in both engines, never a
+   reuse verdict with nothing in it (the lane would neither run nor record it) or an ACTIVE row with 0 accounts (which
+   backfill would fill the moment the pilot stopped deciding the game).
+3. **Fresh farm/probe** plans `min(gap, budget, free seats)` instead of `old wanted − holders`. The row's
+   `targetAccounts` is this campaign's own share — the gap it is meant to fill — never the game-wide `T` (that is in
+   `decisionInputs.brain.t`): per-task readers (backfill on a fallback, the allocation forecast) would otherwise count
+   the game's target once per campaign. `gap < 1` → `skip_already_covered` (retryable) with the brain's numbers.
 4. **Backfill** (every 10 min) tops a pilot game up only by its `gap`, shared across its active tasks, instead of
-   each task toward its stored target. Brain `skip` → no top-ups. Stock above `T` is never removed.
+   each task toward its stored target, and never above the game's own ceiling (`capForGame`, which `executeTask`
+   re-checks on every other path). Brain `skip` → no top-ups. Stock above `T` is never removed.
+4a. **The legacy tick's fair share** asks the pool for a pilot game's `T` (0 on the brain's skip) instead of the old
+   rule's number, so a campaign the brain farms and the old rule skips is not starved to "pool has no spendable
+   accounts" when the legacy engine decides it (a paused or missing lane).
 5. The **+3 refill ratchet** never raises a pilot game's `targetAccounts`.
-6. Every pilot decision records `decisionInputs.brain = { pilot: true, c, t, b, at, holders, inFlight, stock, gap }`
+6. Every pilot decision records `decisionInputs.brain = { pilot: true, c, t, b, held, w, at, holders, inFlight, pending,
+   warm?, stock, gap }`
    (or `{ pilot: true, fallback }`), and its reason starts "Farm brain (pilot)". The farm2 replay reports brain-led
    rows as `brain_led` and does not score them against the old economics.
 
@@ -82,6 +102,16 @@ probe budget), World of Tanks (same shape as Albion).
   farm took for each game since the pilot started against the 30 days before; on/off and the game list (superadmin).
 - Health: a warning while the pilot is on and any pilot game is on fallback.
 - Settings changes are audited (`settings_changed`).
+
+## 7a. Known limits (reviewed 2026-10-03)
+- Backfill runs inside the legacy tick, which skips its manual-bot stash sweep when it decides nothing (main mode), so
+  backfill's stock can include an owned holder that sits on a manual bot; the lane, which sweeps the stash, does not
+  count it. Backfill therefore sees the same or MORE stock — it can only add less, never more.
+- Stock is read by the game's exact label, as the engine's coverage gate reads it. Each of the five pilot games has
+  exactly one spelling in tasks, drop logs, campaigns and lanes (checked on production 2026-10-03).
+- A pilot game's skips at the engine's own gates (host offline, ends soon, no capacity, reuse-only) are made after the
+  brain said farm, so replay reports them `brain_led` too: the old economics would score a game the brain farms and the
+  old rule skips as a false disagreement.
 
 ## 8. Rollback
 `setAutoFarm({brainPilot: {enabled: false, …}})` or the page's switch: no restart, nothing to undo — rows written

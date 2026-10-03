@@ -2178,6 +2178,57 @@ async function probeHost(host, log) {
 
 /* --------------------------- decision + exec --------------------------- */
 
+// The tick's fair-share requests: what each candidate campaign asks of the
+// spendable pool before processCampaign decides it. A farm brain pilot game
+// asks for the brain's target (or nothing, on the brain's skip) — never the
+// old rule's number, which would starve a campaign the brain farms and the old
+// rule skips (budget 0 → "pool has no spendable accounts" on a full pool), or
+// over-ask for one the brain trims (docs/BRAIN-PILOT.md §4). Every other game's
+// request is exactly what it always was. One verdict read per game per tick.
+async function fairShareRequests(candidates, infoMap, af) {
+  const requests = [];
+  const pilotVerdicts = new Map();
+  for (const c of candidates) {
+    const info = infoMap.get(c.campaignId);
+    const alloc = demandAllocation(info.research, af, info.sales, {
+      game: c.game,
+    });
+    if (!pilotVerdicts.has(c.game)) {
+      pilotVerdicts.set(
+        c.game,
+        await brainPilot.verdictFor(c.game, { af }).catch(() => null),
+      );
+    }
+    const pilotNow = pilotVerdicts.get(c.game);
+    if (pilotNow && pilotNow.active) {
+      const v = pilotNow.verdict;
+      requests.push(
+        v.c === "skip"
+          ? { key: c.campaignId, want: 0, weight: 0 }
+          : {
+              key: c.campaignId,
+              want: v.t,
+              weight: Math.max(1, Number(alloc.effective || 0) || 5),
+            },
+      );
+      continue;
+    }
+    if (alloc.skip) {
+      requests.push({ key: c.campaignId, want: 0, weight: 0 });
+    } else {
+      requests.push({
+        key: c.campaignId,
+        want: Math.min(
+          Math.max(alloc.target, alloc.probe ? 0 : marketStockFloor(af)),
+          alloc.cap || af.maxPerGame,
+        ),
+        weight: Math.max(1, Number(alloc.effective || 0) || 5),
+      });
+    }
+  }
+  return requests;
+}
+
 // Decide (and in live mode execute) one campaign. `budgetMap` caps how many
 // accounts this campaign may claim this tick (fair-share result).
 async function processCampaign(c, ctx) {
@@ -2302,21 +2353,29 @@ async function processCampaign(c, ctx) {
     }
     return { decision };
   }
-  if (pv && pv.c === "probe" && probeBudgetBlocked) {
+  if (pv && pv.c === "probe" && !probeAllowed) {
+    // The engine's own probe gate, read now, must allow the brain's probe too:
+    // a full budget queues it, the post-failure cooldown refuses it.
+    const decision = probeBudgetBlocked ? "skip_probe_budget" : "skip_low_demand";
+    const reason =
+      "Farm brain (pilot): a probe of " +
+      pv.t +
+      ", but " +
+      (probeBudgetBlocked
+        ? (Number(af.probeMaxGames) || 0) + " probes are already running (budget full) — queued."
+        : "a probe of this game sold nothing inside its re-probe cooldown — no accounts spent.");
     await record({
-      decision: "skip_probe_budget",
+      decision,
       status: "skipped",
-      reason:
-        "Farm brain (pilot): a probe of " +
-        pv.t +
-        ", but " +
-        (Number(af.probeMaxGames) || 0) +
-        " probes are already running (budget full) — queued.",
+      reason,
       demandScore: alloc.effective ?? null,
       hadResearch: !!research,
       internalSales,
     });
-    return { decision: "skip_probe_budget" };
+    if (!probeBudgetBlocked && isNewDecision(decision)) {
+      await tg("🤖 Auto-farm SKIP — " + game + "\n" + reason);
+    }
+    return { decision };
   }
   // The old rule's sellability skip — also what a pilot game falls back to
   // when its stock cannot be read (below).
@@ -2392,11 +2451,12 @@ async function processCampaign(c, ctx) {
 
   // The pilot game's stock (docs/BRAIN-PILOT.md §3), read once for the reuse
   // top-up and the fresh plan. A read failure makes this decision fall back to
-  // the old rule, including its own skip.
+  // the old rule, including its own skip. This engine executes a plan inside
+  // this call, so the next campaign's read already sees it landed; a plan not
+  // landed (a dry-run plan, a lane job in flight) is counted as pending by the
+  // read itself — no per-tick ledger is needed (or wanted: it would count a
+  // landed plan twice).
   let pilotStock = null;
-  // The tick's ledger of what pilot games were already granted this tick (one
-  // gap per game, shared by its campaigns); a ctx without one gets a private map.
-  const pilotCache = ctx.brainPilotCache || new Map();
   if (pv) {
     try {
       const suspendedNow = await suspendedAccounts.suspendedLoginSet().catch(() => null);
@@ -2416,8 +2476,7 @@ async function processCampaign(c, ctx) {
       if (alloc.skip) return oldSkip();
     }
   }
-  const pilotGap = () =>
-    Math.max(0, brainPilot.gapOf(pv.t, pilotStock.stock) - brainPilot.grantedSoFar(pilotCache, pilot.key));
+  const pilotGap = (st = pilotStock) => brainPilot.gapOf(pv.t, st.stock);
   if (pv) recordedInputs = withBrainInputs(recordedInputs, brainPilot.record(pilot, pilotStock, pilotGap()));
 
   // 4) Reuse-first: weekly campaigns restart the game's existing auto-bot.
@@ -2448,9 +2507,43 @@ async function processCampaign(c, ctx) {
   }
   if (reusable) {
     const bots = reusable.bots || [];
-    // A pilot game tops up only the brain's gap (its target minus the stock,
-    // the reused accounts included) — read once, before anything is spent.
-    const pilotTopUpGap = pv ? pilotGap() : null;
+    // A pilot game tops up only the brain's gap: its target minus the stock,
+    // the warm accounts this reuse restarts included (one on a finished task
+    // holding no drop of the game yet is not stock until it farms it). Read
+    // once, before anything is spent — with the same spoken-for rule the reuse
+    // below applies, so the warm accounts counted are the ones it will restart.
+    let pilotTopUpGap = null;
+    let pilotReuseStock = null;
+    if (pv) {
+      const others = await AutoFarmTask.find(
+        { status: { $in: ["active", "planned"] }, _id: { $ne: reusable._id } },
+        { assignedAccounts: 1 },
+      ).lean();
+      const taken = new Set();
+      for (const o of others) for (const u of o.assignedAccounts || []) taken.add(String(u).toLowerCase());
+      const freeNow = (reusable.assignedAccounts || []).filter((u) => !taken.has(String(u).toLowerCase()));
+      pilotReuseStock = brainPilot.withWarm(pilotStock, freeNow);
+      pilotTopUpGap = pilotGap(pilotReuseStock);
+      recordedInputs = withBrainInputs(recordedInputs, brainPilot.record(pilot, pilotReuseStock, pilotTopUpGap));
+      if (!freeNow.length && pilotTopUpGap < 1) {
+        // Nothing to reuse (every warm account is on another live campaign)
+        // and no gap: the brain's covered skip, retryable — never the ACTIVE
+        // reuse row with no accounts that backfill would read as under target
+        // the moment the pilot stops deciding this game.
+        const why =
+          brainPilot.planReason(pv, pilotReuseStock, 0) + " Its warm accounts are all on another live campaign.";
+        await record({
+          decision: "skip_already_covered",
+          status: "skipped",
+          reason: why,
+          demandScore,
+          hadResearch: !!research,
+          internalSales,
+        });
+        if (isNewDecision("skip_already_covered")) await tg("🤖 Auto-farm SKIP — " + game + "\n" + why);
+        return { decision: "skip_already_covered" };
+      }
+    }
     const reason =
       "Recurring campaign for a game we already farm — reusing existing bot" +
       (bots.length > 1 ? "s" : "") +
@@ -2459,7 +2552,7 @@ async function processCampaign(c, ctx) {
       ") with their " +
       (reusable.assignedAccounts || []).length +
       " accounts instead of spending new pool accounts." +
-      (pv ? brainPilot.reuseNote(pv, pilotStock, pilotTopUpGap) : "");
+      (pv ? brainPilot.reuseNote(pv, pilotReuseStock, pilotTopUpGap) : "");
     if (af.dryRun) {
       // The reuse inputs, beside the sellability snapshot (utils/
       // decisionInputs.js). Dry-run computes no spoken-for set, so `free` is
@@ -2624,9 +2717,6 @@ async function processCampaign(c, ctx) {
       } catch {
         /* reuse alone stands; fresh accounts can join on a later campaign */
       }
-      // What this game's gap already spent this tick (a later campaign of the
-      // same pilot game reads the rest).
-      if (pv) brainPilot.noteGranted(pilotCache, pilot.key, toppedUp);
     }
     await tg(
       "🤖 Auto-farm REUSE — " +
@@ -2716,6 +2806,11 @@ async function processCampaign(c, ctx) {
     ? pv.t
     : Math.min(Math.max(alloc.target, floor), alloc.cap || af.maxPerGame);
   const uncovered = pv ? pilotGap() : Math.max(0, wanted - covered);
+  // A pilot campaign's ROW records its own share — the gap it is meant to fill
+  // — not the brain's game-wide target (kept in decisionInputs.brain.t), so a
+  // per-task reader never counts the game's target once per campaign. The old
+  // rule records `wanted`, unchanged.
+  const rowTarget = pv ? uncovered : wanted;
   if (pv && uncovered < 1) {
     await record({
       decision: "skip_already_covered",
@@ -2725,7 +2820,6 @@ async function processCampaign(c, ctx) {
       hadResearch: !!research,
       internalSales,
       coverage: { manualFarmers, archiveHolders, stashHolders, otherHolders },
-      targetAccounts: wanted,
     });
     if (isNewDecision("skip_already_covered")) {
       await tg("🤖 Auto-farm SKIP — " + game + "\n" + brainPilot.planReason(pv, pilotStock, 0));
@@ -2835,9 +2929,6 @@ async function processCampaign(c, ctx) {
   const botCount = Math.ceil(accounts / af.accountsPerBot);
   const isProbe = pv ? pv.c === "probe" : !!alloc.probe;
   const decision = isProbe ? "probe" : "farm";
-  // What this game's gap already spent this tick, for a later campaign of the
-  // same pilot game (the plan below is executed in this call).
-  if (pv) brainPilot.noteGranted(pilotCache, pilot.key, accounts);
   const covNote =
     covered > 0
       ? " (" +
@@ -2897,7 +2988,7 @@ async function processCampaign(c, ctx) {
       // `targetAccounts || plannedAccounts || 0` falls through to the flat
       // marketStockFloor — which is why ten active tasks sat at 18 accounts
       // regardless of demand, capping proven sellers whose tier says 30.
-      targetAccounts: wanted,
+      targetAccounts: rowTarget,
     });
     await tg(
       "🤖 Auto-farm PLAN (dry-run) — " +
@@ -2919,7 +3010,7 @@ async function processCampaign(c, ctx) {
     internalSales,
     coverage: { manualFarmers, archiveHolders, stashHolders, otherHolders },
     plannedAccounts: accounts,
-    targetAccounts: wanted,
+    targetAccounts: rowTarget,
   });
   return executeTask(task, ctx);
 }
@@ -4717,34 +4808,13 @@ async function runOnce() {
     const ready = await countReadyPool();
     const pristineHeld = await pristineProtect(af);
     const spendable = farmSpendable(ready, af.poolReserve, pristineHeld);
-    const requests = [];
-    for (const c of candidates) {
-      const info = infoMap.get(c.campaignId);
-      const alloc = demandAllocation(info.research, af, info.sales, {
-        game: c.game,
-      });
-      if (alloc.skip) {
-        requests.push({ key: c.campaignId, want: 0, weight: 0 });
-      } else {
-        requests.push({
-          key: c.campaignId,
-          want: Math.min(
-            Math.max(alloc.target, alloc.probe ? 0 : marketStockFloor(af)),
-            alloc.cap || af.maxPerGame,
-          ),
-          weight: Math.max(1, Number(alloc.effective || 0) || 5),
-        });
-      }
-    }
+    const requests = await fairShareRequests(candidates, infoMap, af);
     const budgetMap = fairShare(requests, spendable);
 
     // Phase timing (scan visibility): mark boundaries so "Scan complete" can
     // report where the tick spent its wall-clock. Timestamps only, no logic change.
     const decideStartMs = Date.now();
     const results = [];
-    // The farm brain pilot's ledger for this tick: one gap per pilot game,
-    // shared by all of its campaigns decided below (docs/BRAIN-PILOT.md).
-    const brainPilotCache = new Map();
     for (let index = 0; index < candidates.length; index++) {
       const c = candidates[index];
       try {
@@ -4772,7 +4842,6 @@ async function runOnce() {
           priorTasks,
           reusableMap,
           hostState,
-          brainPilotCache,
         });
         progress(
           "Decided " +
@@ -5508,22 +5577,34 @@ async function backfillActiveTasks(af, host, progress, { owned = null, stash = n
     //
     // Sales are looked up once per GAME per pass, not once per task: several
     // tasks share a game and internalSalesForGame is a full aggregation.
-    //
-    // A brain-led pilot game needs neither: its target is the brain's, and
-    // what it may still add is the gap in its plan.
+    let gameSales = backfillSales.get(task.game);
+    if (gameSales === undefined) {
+      gameSales = await internalSalesForGame(task.game).catch(() => ({
+        count: 0,
+        revenue: 0,
+        avgPrice: 0,
+      }));
+      backfillSales.set(task.game, gameSales);
+    }
+    // A brain-led pilot game's target is the brain's — under the same per-game
+    // ceiling every other path reads (executeTask re-checks it at execution;
+    // backfill must too, or it is the one uncapped path) — and what it may
+    // still add is the gap in its plan, clipped once per pass to that ceiling.
     let target;
     if (pilot.active) {
+      if (!pilot.capped) {
+        const ceiling = capForGame(af, gameSales, task.game);
+        if (pilot.target > ceiling) {
+          pilot.target = ceiling;
+          pilot.gapLeft = Math.min(
+            pilot.gapLeft,
+            Math.max(0, ceiling - (pilot.stock ? pilot.stock.stock : 0)),
+          );
+        }
+        pilot.capped = true;
+      }
       target = pilot.target;
     } else {
-      let gameSales = backfillSales.get(task.game);
-      if (gameSales === undefined) {
-        gameSales = await internalSalesForGame(task.game).catch(() => ({
-          count: 0,
-          revenue: 0,
-          avgPrice: 0,
-        }));
-        backfillSales.set(task.game, gameSales);
-      }
       target = Math.min(
         Math.max(
           Number(task.targetAccounts) || Number(task.plannedAccounts) || 0,
@@ -5877,9 +5958,11 @@ module.exports = {
   fairShare,
   demandAllocation,
   capForGame,
-  // The farm brain pilot's backfill rule is driven directly by
-  // tests/brainPilotEngines.test.js (runOnce is the only production caller).
+  // The farm brain pilot's backfill rule and the tick's fair-share requests
+  // are driven directly by tests/brainPilotEngines.test.js (runOnce is the only
+  // production caller of either).
   backfillActiveTasks,
+  fairShareRequests,
   salesOf,
   internalSalesForGame,
   resolveFarmHost,

@@ -35,7 +35,8 @@ const { normGame } = require("../utils/priceTracker/setIdentity");
 let mem;
 let tmpDir;
 const created = [];
-const orig = { getAutoFarm: settings.getAutoFarm, resolveHost: hosts.resolveHost, createBot: botFactory.createBot };
+const orig = { getAutoFarm: settings.getAutoFarm, resolveHost: hosts.resolveHost, createBot: botFactory.createBot, startContainer: botFactory.startContainer };
+const startedContainers = [];
 const HOST = { id: "tmp", label: "Tmp host", transport: "local", runtime: "docker", dir: "" };
 
 const hoursFromNow = (h) => new Date(Date.now() + h * 3600000);
@@ -79,6 +80,10 @@ test.before(async () => {
   AF = baseAf();
   settings.getAutoFarm = () => AF;
   hosts.resolveHost = (id) => (String(id) === "tmp" ? HOST : orig.resolveHost(id));
+  // A reuse "restarts" its warm bots: recorded, never a real docker call.
+  botFactory.startContainer = async (host, container) => {
+    startedContainers.push(container);
+  };
   botFactory.createBot = async (host, batch, game) => {
     created.push({ game, accounts: batch.map((a) => a.username) });
     return { host: host.id, file: "config_" + created.length + ".json", container: "twitchbotx" + (900 + created.length), config: {}, startError: "" };
@@ -89,6 +94,7 @@ test.after(async () => {
   settings.getAutoFarm = orig.getAutoFarm;
   hosts.resolveHost = orig.resolveHost;
   botFactory.createBot = orig.createBot;
+  botFactory.startContainer = orig.startContainer;
   brainPilot._reset();
   await mongoose.disconnect();
   if (mem) await mem.stop();
@@ -184,7 +190,7 @@ test("brain farm below its target: the lane farms only the gap and records why",
   assert.equal(old.plannedAccounts, 25, "the old rule: 30 − 5 holders");
   assert.equal(v.decision, "farm");
   assert.equal(v.plannedAccounts, 10, "the brain: 15 − 5 in stock");
-  assert.equal(v.targetAccounts, 15);
+  assert.equal(v.targetAccounts, 10, "the row records this campaign's share; the brain's 15 is in decisionInputs.brain.t");
   assert.equal(v.wouldFarm, true);
   assert.match(v.reason, /^Farm brain \(pilot\): sells about 2\.02 a week → keep 15 in stock; 5 in stock \(5 unsold \+ 0 farming now\) → farm 10 more\./);
   assert.deepEqual(
@@ -204,7 +210,7 @@ test("stock at or above the brain's target: skip_already_covered, in the brain's
   const v = await decide(game, { owned });
   assert.equal(v.decision, "skip_already_covered");
   assert.equal(v.wouldFarm, false);
-  assert.equal(v.targetAccounts, 15);
+  assert.equal(v.targetAccounts, 0);
   assert.match(v.reason, /keep 15 in stock; 20 in stock \(20 unsold \+ 0 farming now\) — nothing to add\./);
   assert.equal(v.decisionInputs.brain.gap, 0);
 });
@@ -320,9 +326,18 @@ test("two campaigns of one pilot game in one cycle share ONE gap", async () => {
   const hostCache = new Map();
   const cycle = cycleFor(game);
   const a = await decide(game, { campaignId: "ca", owned, hostCache, cycle });
+  // The lane enqueues the first campaign's execute job before it decides the next one.
+  await FarmJob.create({ lane: game, laneKey: settings.normGameName(game), kind: "execute", campaignId: "ca", status: "queued", payload: { verdict: { decision: a.decision, plannedAccounts: a.plannedAccounts }, granted: a.plannedAccounts } });
   const b = await decide(game, { campaignId: "cb", owned, hostCache, cycle });
   assert.equal(a.plannedAccounts, 10);
   assert.equal(b.decision, "skip_already_covered", "the second campaign finds the gap already handed out");
+  assert.equal(b.decisionInputs.brain.pending, 10, "the queued plan is counted as on the way");
+  // a later cycle (fresh cache) and the backfill pass see it the same way, until it lands or gives up
+  const c = await decide(game, { campaignId: "cc", owned, hostCache: new Map(), cycle: cycleFor(game) });
+  assert.equal(c.decision, "skip_already_covered");
+  await FarmJob.updateMany({ laneKey: settings.normGameName(game) }, { $set: { status: "failed" } });
+  const d = await decide(game, { campaignId: "cd", owned, hostCache: new Map(), cycle: cycleFor(game) });
+  assert.equal(d.plannedAccounts, 10, "a job that gave up hands its gap back");
 });
 
 test("reuse: warm bots still restart; the fresh top-up asks only for the gap", async () => {
@@ -371,6 +386,60 @@ test("reuse with every warm account on another live campaign and no gap: a recor
   assert.ok(autoFarmer.RETRYABLE.has(v.decision));
 });
 
+
+test("reuse: warm accounts with no drop of the game yet are stock before any fresh top-up", async () => {
+  const game = "Pilot Warm Game";
+  await reset(game);
+  await research(game, 90);
+  const warm = ["wa0", "wa1", "wa2", "wa3", "wa4", "wa5"]; // on a finished task, never claimed a drop of it
+  await AutoFarmTask.create({ game, campaignId: "old", decision: "farm", status: "completed", assignedAccounts: warm, bots: [{ host: "tmp", file: "config_6.json", container: "bot6" }] });
+  AF = pilotOn([game]);
+  await brainSays(game, { c: "farm", t: 10, b: "own", w: 1 });
+  const v = await decide(game, { owned: warm, hostCache: new Map([["tmp|config_6.json", true]]) });
+  assert.equal(v.decision, "reuse_existing");
+  assert.equal(v.plannedAccounts, 6);
+  assert.equal(v.topUpWanted, 4, "10 − (0 in stock + 6 warm to restart), not 10");
+  assert.equal(v.decisionInputs.brain.warm, 6);
+  assert.match(v.reason, /\+ 6 warm to restart\) → top up 4\.$/);
+});
+
+test("a brain probe also needs the engine's own probe gate: cooldown refuses it, a full budget queues it", async () => {
+  const game = "Pilot Probe Gate Game";
+  await reset(game);
+  await research(game, 2, 0);
+  await brainSays(game, { c: "probe", t: 6, b: "market", w: 1.5 });
+  // a probe of this game expired with no sale a day ago: inside the 90-day cooldown
+  await AutoFarmTask.create({ game, campaignId: "dud", decision: "probe", status: "completed", probeOutcome: "expired", completedAt: new Date(Date.now() - 864e5) });
+  AF = { ...pilotOn([game]), probeColdStart: true, probeCooldownDays: 90, probeMaxGames: 2 };
+  const cooled = await decide(game);
+  assert.equal(cooled.decision, "skip_low_demand");
+  assert.match(cooled.reason, /re-probe cooldown — no accounts spent\.$/);
+  // no cooldown, but the budget is full of other games' probes
+  await AutoFarmTask.deleteMany({ game, campaignId: "dud" });
+  for (const g of ["Other Probe A", "Other Probe B"]) {
+    await AutoFarmTask.deleteMany({ game: g });
+    await AutoFarmTask.create({ game: g, campaignId: "p", decision: "probe", status: "active" });
+  }
+  const full = await decide(game);
+  assert.equal(full.decision, "skip_probe_budget");
+  assert.match(full.reason, /2 probes are already running \(budget full\) — queued\./);
+  for (const g of ["Other Probe A", "Other Probe B"]) await AutoFarmTask.deleteMany({ game: g });
+  const open = await decide(game);
+  assert.equal(open.decision, "probe", "with the gate open the brain's probe goes ahead");
+  assert.equal(open.plannedAccounts, 6);
+});
+
+test("skip announcements for pilot decisions use the brain's own words, once per transition", () => {
+  const laneMod = require("../utils/farm2/lane");
+  const v = { decision: "skip_low_demand", game: "G", reason: "Farm brain (pilot): forecast 0.1 a week is under the brain's threshold — no accounts spent.", effectiveDemand: 90 };
+  assert.equal(laneMod.skipAnnouncement(v, null), "🤖 Auto-farm SKIP (lane) — G\n" + v.reason);
+  assert.equal(laneMod.skipAnnouncement(v, "skip_low_demand"), null);
+  const c = { decision: "skip_already_covered", game: "G", reason: "Farm brain (pilot): sells about 2 a week → keep 15 in stock; 20 in stock (20 unsold + 0 farming now) — nothing to add.", coverage: {} };
+  assert.match(laneMod.skipAnnouncement(c, "reuse_existing"), /keep 15 in stock/);
+  assert.equal(laneMod.skipAnnouncement({ decision: "skip_probe_budget", game: "G", reason: "Farm brain (pilot): …" }, null), null, "queued probes stay silent, as before");
+  assert.match(laneMod.skipAnnouncement({ decision: "skip_low_demand", game: "G", reason: "Effective demand 3 …", effectiveDemand: 3 }, null), /Effective demand 3 \(items not salable\)/, "the old rule's words are unchanged");
+});
+
 /* =================================== the legacy engine =================================== */
 
 function legacyCtx(campaignId, info, owned, extra = {}) {
@@ -403,7 +472,7 @@ test("legacy: the same rules — a pilot game plans only the gap, with the brain
   const row = await AutoFarmTask.findOne({ game, campaignId: "lg1" }).lean();
   assert.equal(row.status, "planned");
   assert.equal(row.plannedAccounts, 10);
-  assert.equal(row.targetAccounts, 15);
+  assert.equal(row.targetAccounts, 10, "this campaign's share, not the game's target");
   assert.match(row.reason, /^Farm brain \(pilot\): sells about 2\.02 a week → keep 15 in stock; 5 in stock/);
   assert.equal(row.decisionInputs.brain.gap, 10, "persisted through the schema");
   assert.equal(inputsMod.isBrainLed(row.decisionInputs), true);
@@ -443,6 +512,87 @@ test("legacy: covered and skipped pilot games, in the brain's words", async () =
   assert.equal(r2.decision, "skip_low_demand");
   const row2 = await AutoFarmTask.findOne({ game: g2, campaignId: "ls1" }).lean();
   assert.match(row2.reason, /^Farm brain \(pilot\): forecast 0\.1 a week/);
+});
+
+test("legacy LIVE reuse with nothing free and no gap: a recorded covered skip, never an empty ACTIVE row", async () => {
+  const game = "Legacy Pilot Spoken For";
+  await reset(game);
+  const warm = await holders(game, 4, "ls");
+  fs.writeFileSync(path.join(tmpDir, "config_15.json"), "{}");
+  await AutoFarmTask.create({ game, campaignId: "sibling", decision: "reuse_existing", status: "active", assignedAccounts: warm, executedAt: new Date() });
+  const source = await AutoFarmTask.create({ game, campaignId: "source", decision: "farm", status: "completed", assignedAccounts: warm, bots: [{ host: "tmp", file: "config_15.json", container: "bot15" }] });
+  AF = pilotOn([game]);
+  await brainSays(game, { c: "farm", t: 3, b: "own", w: 0.5 });
+  const ctx = legacyCtx("lsn", proven, warm, { reusableMap: new Map([[game, source.toObject()]]) });
+  const r = await autoFarmer.processCampaign({ game, campaignId: "lsn", name: "New", endAt: hoursFromNow(72) }, ctx);
+  assert.equal(r.decision, "skip_already_covered");
+  const row = await AutoFarmTask.findOne({ game, campaignId: "lsn" }).lean();
+  assert.equal(row.status, "skipped", "retryable skip — not an ACTIVE reuse row with 0 accounts for backfill to fill");
+  assert.match(row.reason, /Its warm accounts are all on another live campaign\./);
+});
+
+test("legacy fair-share requests: a pilot game asks for the brain's number, everyone else as before", async () => {
+  const farmGame = "Fair Share Pilot Farm";
+  const skipGame = "Fair Share Pilot Skip";
+  const oldGame = "Fair Share Old Rule";
+  for (const g of [farmGame, skipGame, oldGame]) await reset(g);
+  AF = pilotOn([farmGame, skipGame]);
+  await brainSays(farmGame, { c: "farm", t: 12, b: "own", w: 1.1 });
+  await brainSays(skipGame, { c: "skip", t: 0, b: "none", w: 0 });
+  const low = { research: { demandScore: 3, sellers: 20, scannedAt: new Date() }, sales: { count: 0, revenue: 0, avgPrice: 0 } };
+  const candidates = [
+    { game: farmGame, campaignId: "f1" },
+    { game: farmGame, campaignId: "f2" },
+    { game: skipGame, campaignId: "s1" },
+    { game: oldGame, campaignId: "o1" },
+  ];
+  const infoMap = new Map([["f1", low], ["f2", low], ["s1", proven], ["o1", proven]]);
+  const reqs = Object.fromEntries((await autoFarmer.fairShareRequests(candidates, infoMap, AF)).map((r) => [r.key, r]));
+  assert.equal(reqs.f1.want, 12, "the old rule would skip it (want 0) — the brain farms it");
+  assert.equal(reqs.f2.want, 12);
+  assert.equal(reqs.s1.want, 0, "the brain skips a game the old rule farms");
+  const alloc = autoFarmer.demandAllocation(proven.research, AF, proven.sales, { game: oldGame });
+  assert.equal(reqs.o1.want, Math.min(Math.max(alloc.target, autoFarmer.marketStockFloor(AF)), alloc.cap || AF.maxPerGame), "unchanged for a non-pilot game");
+});
+
+test("legacy: a brain probe also needs the engine's own probe gate (cooldown refuses, full budget queues)", async () => {
+  const game = "Legacy Pilot Probe Gate";
+  await reset(game);
+  await brainSays(game, { c: "probe", t: 6, b: "market", w: 1.5 });
+  await AutoFarmTask.create({ game, campaignId: "dud", decision: "probe", status: "completed", probeOutcome: "expired", completedAt: new Date(Date.now() - 864e5) });
+  AF = { ...pilotOn([game]), dryRun: true, probeColdStart: true, probeCooldownDays: 90, probeMaxGames: 2 };
+  const low = { research: { demandScore: 2, sellers: 0, scannedAt: new Date() }, sales: { count: 0, revenue: 0, avgPrice: 0 } };
+  const r = await autoFarmer.processCampaign({ game, campaignId: "pg1", name: "W", endAt: hoursFromNow(72) }, legacyCtx("pg1", low, []));
+  assert.equal(r.decision, "skip_low_demand");
+  assert.match((await AutoFarmTask.findOne({ game, campaignId: "pg1" }).lean()).reason, /re-probe cooldown/);
+  await AutoFarmTask.deleteMany({ game, campaignId: "dud" });
+  for (const g of ["Legacy Other Probe A", "Legacy Other Probe B"]) await AutoFarmTask.create({ game: g, campaignId: "p", decision: "probe", status: "active" });
+  const r2 = await autoFarmer.processCampaign({ game, campaignId: "pg2", name: "W", endAt: hoursFromNow(72) }, legacyCtx("pg2", low, []));
+  assert.equal(r2.decision, "skip_probe_budget");
+  await AutoFarmTask.deleteMany({ game: { $in: ["Legacy Other Probe A", "Legacy Other Probe B"] } });
+});
+
+test("legacy LIVE reuse: warm accounts restart, and the fresh top-up fills only the gap they leave", async () => {
+  const game = "Legacy Pilot Warm Reuse";
+  await reset(game);
+  await AutoFarmTask.updateMany({ status: "active" }, { $set: { status: "completed" } });
+  await AvailableAccount.deleteMany({});
+  await pool(20, "lw");
+  const warm = ["lwa0", "lwa1", "lwa2", "lwa3", "lwa4", "lwa5"]; // finished task, no drop of the game claimed yet
+  fs.writeFileSync(path.join(tmpDir, "config_16.json"), "{}");
+  const source = await AutoFarmTask.create({ game, campaignId: "src", decision: "farm", status: "completed", assignedAccounts: warm, bots: [{ host: "tmp", file: "config_16.json", container: "bot16" }] });
+  AF = pilotOn([game]);
+  await brainSays(game, { c: "farm", t: 10, b: "own", w: 1 });
+  startedContainers.length = 0;
+  const ctx = legacyCtx("lw1", proven, warm, { reusableMap: new Map([[game, source.toObject()]]) });
+  const r = await autoFarmer.processCampaign({ game, campaignId: "lw1", name: "New", endAt: hoursFromNow(72) }, ctx);
+  assert.equal(r.decision, "reuse_existing");
+  assert.deepEqual(startedContainers, ["bot16"], "the warm bot restarts as before");
+  const row = await AutoFarmTask.findOne({ game, campaignId: "lw1" }).lean();
+  assert.equal(row.status, "active");
+  assert.equal(row.assignedAccounts.length, 10, "6 warm + a top-up of 4 = the brain's 10 — not 6 + 10");
+  assert.match(row.reason, /\+ 6 warm to restart\) → top up 4\./);
+  assert.equal(row.decisionInputs.brain.warm, 6);
 });
 
 test("lane and legacy agree on a pilot game: same decision, same plan, same target", async () => {
@@ -505,6 +655,21 @@ test("backfill: a pilot game gets only its gap, shared by its tasks; a covered o
   assert.ok(lines.some((l) => /Backfilling Backfill Pilot Gap: \+9 account\(s\) toward target 15 \(have 3; farm brain pilot: target 15, stock 6, gap 9\)/.test(l)), lines.join("\n"));
   const ev = await AutoFarmEvent.findOne({ game: gapGame, type: "topped_up" }).lean();
   assert.match(ev.reason, /farm brain pilot: target 15, stock 6, gap 9/);
+});
+
+test("backfill: a pilot game's target sits under the game's own cap, like every other path", async () => {
+  const game = "Backfill Pilot Capped";
+  await reset(game);
+  await AutoFarmTask.updateMany({ status: "active" }, { $set: { status: "completed" } });
+  await AvailableAccount.deleteMany({});
+  await pool(30, "cap");
+  await AutoFarmTask.create({ game, campaignId: "k1", decision: "farm", status: "active", assignedAccounts: [], targetAccounts: 40, plannedAccounts: 40, demandScore: 90, executedAt: new Date(), campaignEndAt: hoursFromNow(72), bots: [] });
+  AF = { ...pilotOn([game]), gameAccountCaps: { [game]: 5 } };
+  await brainSays(game, { c: "farm", t: 15, b: "own", w: 2 });
+  const lines = [];
+  const added = await autoFarmer.backfillActiveTasks(AF, HOST, (m) => lines.push(String(m)), { owned: new Set(), stash: null });
+  assert.equal(added, 5, "the owner's per-game cap of 5 holds, not the brain's 15");
+  assert.equal((await AutoFarmTask.findOne({ game, campaignId: "k1" }).lean()).assignedAccounts.length, 5);
 });
 
 /* ================================= the ratchet and replay ================================ */

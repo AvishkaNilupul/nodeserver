@@ -254,6 +254,14 @@ a quiet 6 minutes (06:57–07:03 UTC) and the 6 minutes around the 07:29 run.
 
 ## 5. Wiring the brain in later (after the test week)
 
+> **2026-10-03: wired for a pilot list of games** — `docs/BRAIN-PILOT.md`. The seams below are the ones it uses
+> (decide, the legacy decide, the reuse top-up, backfill and the ratchet, in one deploy); the owner's §5.4 calls
+> were made as: (1) a **stock level** per game — accounts holding its drops unsold plus accounts farming it now
+> count against the brain's target; (3) yes, that stock durably reduces what is farmed (backfill tops up only the
+> gap); (6) a brain failure **falls back to today's number** for that decision; (2) pilot games get no +3 ratchet
+> and keep the shelf floor (12) inside the brain's farm target. (4) and (5) are no-claim questions — the no-claim
+> farm is not in the pilot.
+
 ### 5.1 The seams
 - Auto-farm: `farm2/steps/decide.js:472-478` and `:645-648` **and** the legacy path
   `autoFarmer.js:1789-1811` and `:2170-2174` — in one deploy, or legacy decides with the old number.

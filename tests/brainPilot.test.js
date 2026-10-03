@@ -39,8 +39,9 @@ function rows(map) {
   };
 }
 
-// DropLog: rows [{ game, login, connected, soldAt }]; AutoFarmTask: tasks [{ game, status, assignedAccounts }]
-function world({ drops = [], tasks = [] } = {}) {
+// DropLog: rows [{ game, login, connected, soldAt }]; AutoFarmTask: tasks [{ game, status, assignedAccounts,
+// campaignId, plannedAccounts }]; FarmJob: jobs [{ laneKey, kind, status, campaignId, payload }]
+function world({ drops = [], tasks = [], jobs = [] } = {}) {
   return {
     DropLog: {
       distinct(field, filter) {
@@ -59,18 +60,24 @@ function world({ drops = [], tasks = [] } = {}) {
         return q(tasks.filter((t) => t.game === filter.game && filter.status.$in.includes(t.status)));
       },
     },
+    FarmJob: {
+      find(filter) {
+        return q(jobs.filter((j) => j.laneKey === filter.laneKey && j.kind === filter.kind && filter.status.$in.includes(j.status)));
+      },
+    },
   };
 }
 
 const events = [];
-function setup({ rowMap = {}, drops, tasks } = {}) {
+function setup({ rowMap = {}, drops, tasks, jobs } = {}) {
   bp._reset();
   events.length = 0;
-  const w = world({ drops, tasks });
+  const w = world({ drops, tasks, jobs });
   bp._setHooks({
     Row: () => rows(rowMap),
     DropLog: () => w.DropLog,
     AutoFarmTask: () => w.AutoFarmTask,
+    FarmJob: () => w.FarmJob,
     logEvent: (f) => {
       events.push(f);
       return Promise.resolve();
@@ -172,7 +179,11 @@ test("stock: unsold holders the farm owns + accounts farming it with no drop of 
   });
   const owned = new Set(["hold1", "hold2", "stash1", "sold1", "conn1", "fresh1", "fresh2", "fresh3"]);
   const st = await bp.stockFor(game, { owned, stash: new Set(["stash1"]), suspended: new Set(["susp1"]) });
-  assert.deepEqual(st, { holders: 2, inFlight: 3, stock: 5, stashed: 1, other: 1 });
+  assert.deepEqual(
+    (({ holders, inFlight, pending, stock, stashed, other }) => ({ holders, inFlight, pending, stock, stashed, other }))(st),
+    { holders: 2, inFlight: 3, pending: 0, stock: 5, stashed: 1, other: 1 },
+  );
+  assert.deepEqual([...st.logins].sort(), ["fresh1", "fresh2", "fresh3", "hold1", "hold2"], "what was counted, lowercased");
   // ownership unknown: every non-stashed holder counts (the coverage gate's conservative reading)
   const st2 = await bp.stockFor(game, { owned: null, stash: null, suspended: null });
   assert.equal(st2.holders, 4, "Hold1, hold2, stash1, stranger");
@@ -211,7 +222,7 @@ test("record: brain-led rows carry the verdict and the stock; a fallback row say
     { holders: 5, inFlight: 1, stock: 6 },
     9,
   );
-  assert.deepEqual(r, { pilot: true, c: "farm", t: 15, b: "own", held: null, w: 2, at, holders: 5, inFlight: 1, stock: 6, gap: 9 });
+  assert.deepEqual(r, { pilot: true, c: "farm", t: 15, b: "own", held: null, w: 2, at, holders: 5, inFlight: 1, pending: 0, stock: 6, gap: 9 });
   const inputs = require("../utils/decisionInputs");
   assert.equal(inputs.isBrainLed({ brain: r }), true);
   assert.equal(inputs.isBrainLed({ brain: { pilot: true, fallback: "stale" } }), false, "a fallback row is the old rule's");
@@ -219,16 +230,43 @@ test("record: brain-led rows carry the verdict and the stock; a fallback row say
   assert.equal(inputs.withBrainInputs({ version: 1 }, null).brain, undefined, "no record, no field");
 });
 
-test("the cycle ledger: one gap per game, shared by its campaigns", () => {
-  const cache = new Map();
-  assert.equal(bp.grantedSoFar(cache, "g"), 0);
-  bp.noteGranted(cache, "g", 4);
-  bp.noteGranted(cache, "g", 3);
-  bp.noteGranted(cache, "g", 0);
-  bp.noteGranted(cache, "g", -2);
-  assert.equal(bp.grantedSoFar(cache, "g"), 7);
-  assert.equal(bp.grantedSoFar(cache, "h"), 0);
-  assert.equal(bp.grantedSoFar(null, "g"), 0, "no cache, no ledger");
+test("pending: a granted plan that has not landed is stock — the gap is a reservation, not a read", async () => {
+  const game = "Pending Game";
+  setup({
+    tasks: [
+      // a planned row 4 short of its plan (the job writes it as it runs), the same campaign's job queued
+      { game, status: "planned", campaignId: "c1", plannedAccounts: 10, assignedAccounts: ["p1", "p2", "p3", "p4", "p5", "p6"] },
+      // a planned row with nothing landed and no job yet (a legacy dry-run plan)
+      { game, status: "planned", campaignId: "c2", plannedAccounts: 7, assignedAccounts: [] },
+    ],
+    jobs: [
+      { laneKey: "pending game", kind: "execute", status: "queued", campaignId: "c1", payload: { verdict: { decision: "farm", plannedAccounts: 10 }, granted: 10 } },
+      // a reuse whose top-up is still running: its GRANT is what is on the way
+      { laneKey: "pending game", kind: "execute", status: "running", campaignId: "c3", payload: { verdict: { decision: "reuse_existing", plannedAccounts: 8 }, granted: 5 } },
+      // finished or given up: nothing on the way
+      { laneKey: "pending game", kind: "execute", status: "done", campaignId: "c4", payload: { verdict: { decision: "farm", plannedAccounts: 9 } } },
+      { laneKey: "pending game", kind: "execute", status: "failed", campaignId: "c5", payload: { verdict: { decision: "farm", plannedAccounts: 9 } } },
+      // another game's job
+      { laneKey: "other game", kind: "execute", status: "queued", campaignId: "x", payload: { verdict: { decision: "farm", plannedAccounts: 30 } } },
+    ],
+  });
+  const st = await bp.stockFor(game, { owned: null });
+  assert.equal(st.inFlight, 6, "the six landed on c1 are farming now");
+  assert.equal(st.pending, 10 + 7 + 5, "c1: max(job 10, row 10 − 6) = 10; c2: 7; c3: the reuse grant 5");
+  assert.equal(st.stock, 6 + 22);
+  assert.match(bp.planReason({ c: "farm", t: 40, b: "own", w: 3 }, st, 12), /28 in stock \(0 unsold \+ 6 farming now \+ 22 on the way\) → farm 12 more\./);
+});
+
+test("warm accounts a reuse restarts count before a fresh top-up — never twice", () => {
+  const st = { holders: 3, inFlight: 1, pending: 0, stock: 4, logins: new Set(["h1", "h2", "h3", "f1"]) };
+  const w = bp.withWarm(st, ["H1", "w1", "W1", "w2", "", null]);
+  assert.equal(w.warm, 2, "h1 is already a holder; w1/W1 are one account");
+  assert.equal(w.stock, 6);
+  assert.match(bp.reuseNote({ c: "farm", t: 10, b: "own", w: 1 }, w, 4), /6 in stock \(3 unsold \+ 1 farming now \+ 2 warm to restart\) → top up 4\./);
+  assert.equal(bp.withWarm(st, []).stock, 4);
+  const r = bp.record({ listed: true, active: true, verdict: { c: "farm", t: 10, b: "own", held: null, w: 1, at: new Date(0) } }, w, 4);
+  assert.deepEqual([r.warm, r.stock, r.gap, r.pending], [2, 6, 4, 0]);
+  assert.equal(r.logins, undefined, "the record carries numbers, never the login set");
 });
 
 /* --------------------------------- backfill and ratchet ----------------------------- */

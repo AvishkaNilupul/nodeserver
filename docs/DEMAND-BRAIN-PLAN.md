@@ -1,6 +1,8 @@
 # Farm brain — one demand model for both farms (TEST MODE: log only)
 
 > **Model v2 live since 2026-10-03 06:54Z** (deploy `_deploy_backup_20261003064819_live-fixes-1003`, commit 3181b93): cold/returning probes gated like the engine (untested market, probe budget), SBA/TSB/v2g scored not used, one feeder read per run. Forward scores compare runs of the same model version.
+>
+> **Live pilot (2026-10-03, owner's ask):** for a short list of games the brain's verdict now DECIDES the claim farm's account numbers — only the gap between its target and the stock already there is farmed. Contract, rules and staging: `docs/BRAIN-PILOT.md` (switch `autoFarm.brainPilot`, ships off). Every other game stays log-only as below.
 
 Owner ask, 2026-10-02: "I want this new system to replace the account distribution of the
 auto farm and the no-claim farm … for now it's logging data only: first we build it like a

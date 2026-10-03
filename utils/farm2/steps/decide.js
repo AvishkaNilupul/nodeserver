@@ -585,16 +585,19 @@ async function decideCampaign({ campaign, lane, cycle, af, shadow, hostCache, ct
     // as the engine queues its own; anything else is terminal, as today.
     return skip(pv.held === "budget" ? "skip_probe_budget" : "skip_low_demand", brainPilot.skipReason(pv));
   }
-  if (pv && pv.c === "probe" && probeBudgetBlocked) {
-    // The brain counted the probe budget at its last run; the engine's own
-    // count, read now, says it is full. Both must allow a probe.
+  if (pv && pv.c === "probe" && !probeAllowed) {
+    // The brain counted the probe budget at its last run (and never holds a
+    // market-led probe for it); the engine's own gate, read now, says no —
+    // the budget is full, or this game is inside its post-failure cooldown.
+    // Both must allow a probe, as the engine's own probe would need.
     return skip(
-      "skip_probe_budget",
+      probeBudgetBlocked ? "skip_probe_budget" : "skip_low_demand",
       "Farm brain (pilot): a probe of " +
         pv.t +
         ", but " +
-        (Number(af2.probeMaxGames) || 0) +
-        " probes are already running (budget full) — queued.",
+        (probeBudgetBlocked
+          ? (Number(af2.probeMaxGames) || 0) + " probes are already running (budget full) — queued."
+          : "a probe of this game sold nothing inside its re-probe cooldown — no accounts spent."),
     );
   }
   if (!pv && alloc.skip) return oldSkip();
@@ -647,10 +650,12 @@ async function decideCampaign({ campaign, lane, cycle, af, shadow, hostCache, ct
       if (alloc.skip) return oldSkip();
     }
   }
-  // What the brain still wants added for the game: its target minus the stock,
-  // minus what this cycle already handed another of the game's campaigns.
-  const pilotGap = () =>
-    Math.max(0, brainPilot.gapOf(pv.t, pilotStock.stock) - brainPilot.grantedSoFar(hostCache, pilot.key));
+  // What the brain still wants added for the game: its target minus the stock.
+  // The stock already includes what was granted and has not landed yet (a
+  // queued or running execute job, a planned row's remainder), so a second
+  // campaign decided this cycle, the next cycle, or the backfill pass cannot
+  // hand the same gap out twice (utils/brainPilot.stockFor).
+  const pilotGap = (st = pilotStock) => brainPilot.gapOf(pv.t, st.stock);
   // Every row from here on carries the stock and gap it was decided against.
   if (pv) common.decisionInputs = withBrainInputs(recordedInputs, brainPilot.record(pilot, pilotStock, pilotGap()));
 
@@ -686,11 +691,14 @@ async function decideCampaign({ campaign, lane, cycle, af, shadow, hostCache, ct
     // the reused count — that is what legacy's reuse row records — and the
     // top-up shows up as assignedAccounts growth, exactly as legacy's does.
     // A pilot game tops up only the brain's gap — its target minus the stock
-    // already there (the reused accounts are part of that stock) — never
-    // `old target − reused`.
-    const gapNow = pv ? pilotGap() : null;
+    // already there, the warm accounts this reuse restarts included (one on a
+    // finished task that holds no drop of the game yet is not stock until it
+    // farms it, so it is added here) — never `old target − reused`.
+    const reuseStock = pv ? brainPilot.withWarm(pilotStock, reuse.accounts) : null;
+    const gapNow = pv ? pilotGap(reuseStock) : null;
     const topUpWanted = pv ? gapNow : Math.max(0, (Number(alloc.target) || 0) - reuse.accounts.length);
     const topUpAllowed = hrs >= af2.minHoursLeft || forced;
+    if (pv) common.decisionInputs = withBrainInputs(recordedInputs, brainPilot.record(pilot, reuseStock, gapNow));
     if (pv && reuse.accounts.length === 0 && topUpWanted === 0) {
       // Nothing to reuse (every warm account is already on another live
       // campaign) and no gap to fill: the brain's covered skip, retryable and
@@ -699,11 +707,9 @@ async function decideCampaign({ campaign, lane, cycle, af, shadow, hostCache, ct
       // Auto-farm tab while it is re-decided every cycle.
       return skip(
         "skip_already_covered",
-        brainPilot.planReason(pv, pilotStock, 0) + " Its warm accounts are all on another live campaign.",
-        { targetAccounts: pv.t },
+        brainPilot.planReason(pv, reuseStock, 0) + " Its warm accounts are all on another live campaign.",
       );
     }
-    if (pv && topUpAllowed && topUpWanted > 0) brainPilot.noteGranted(hostCache, pilot.key, topUpWanted);
     return {
       ...common,
       decision: "reuse_existing",
@@ -726,7 +732,7 @@ async function decideCampaign({ campaign, lane, cycle, af, shadow, hostCache, ct
       // Reuse itself spends nothing from the cycle budget; only the top-up
       // draws on it, and that is granted separately by the runner.
       budgetLimited: false,
-      reason: reuse.reason + (pv ? brainPilot.reuseNote(pv, pilotStock, gapNow) : ""),
+      reason: reuse.reason + (pv ? brainPilot.reuseNote(pv, reuseStock, gapNow) : ""),
     };
   }
 
@@ -776,9 +782,15 @@ async function decideCampaign({ campaign, lane, cycle, af, shadow, hostCache, ct
     ? pv.t
     : Math.min(Math.max(Number(alloc.target) || 0, floor), alloc.cap || Number(af2.maxPerGame) || 0);
   const uncovered = pv ? pilotGap() : Math.max(0, wanted - cov.covered);
+  // The target a pilot campaign's ROW records is its own share — the gap it is
+  // meant to fill — not the brain's game-wide target (that is kept in
+  // decisionInputs.brain.t). Per-task readers (backfill on a fallback, the
+  // allocation forecast) would otherwise count the game's target once per
+  // campaign. The old rule records `wanted`, unchanged.
+  const rowTarget = pv ? uncovered : wanted;
   if (pv && uncovered < 1) {
     return skip("skip_already_covered", brainPilot.planReason(pv, pilotStock, 0), {
-      targetAccounts: wanted,
+      targetAccounts: 0,
       coverage,
     });
   }
@@ -816,7 +828,7 @@ async function decideCampaign({ campaign, lane, cycle, af, shadow, hostCache, ct
         : "Pool has no spendable accounts (reserve floor " +
             af2.poolReserve +
             " protects manual work) — will retry when the pool refills.",
-      { targetAccounts: wanted, coverage },
+      { targetAccounts: rowTarget, coverage },
     );
   }
 
@@ -838,7 +850,7 @@ async function decideCampaign({ campaign, lane, cycle, af, shadow, hostCache, ct
             " are busy and no running bot has a free seat — queued; retries when a " +
             "campaign ends and frees capacity.",
       // The legacy row keeps the intended plan on a capacity skip.
-      { plannedAccounts: target, targetAccounts: wanted, coverage },
+      { plannedAccounts: target, targetAccounts: rowTarget, coverage },
     );
   }
 
@@ -860,7 +872,7 @@ async function decideCampaign({ campaign, lane, cycle, af, shadow, hostCache, ct
         "): no fresh pool accounts are ever spent here — only accounts already " +
         "farmed on this game. None of its own recycled accounts are free right " +
         "now; will retry when one recycles back to the pool.",
-      { targetAccounts: wanted, coverage },
+      { targetAccounts: rowTarget, coverage },
     );
   }
 
@@ -871,15 +883,15 @@ async function decideCampaign({ campaign, lane, cycle, af, shadow, hostCache, ct
   // what the replay harness rebuilds to check against.
   const planned = Math.min(target, cap.seatCapacity);
   if (pv) {
-    // The brain's plan: its class, its target, and only the gap to fill.
-    brainPilot.noteGranted(hostCache, pilot.key, planned);
+    // The brain's plan: its class, and only the gap to fill (the row records
+    // the gap as its target; the brain's own target is in decisionInputs.brain).
     const isProbe = pv.c === "probe";
     return {
       ...common,
       decision: isProbe ? "probe" : "farm",
       wouldFarm: planned > 0,
       plannedAccounts: planned,
-      targetAccounts: wanted,
+      targetAccounts: rowTarget,
       probe: isProbe,
       coldStart: isProbe && pv.b === "cold",
       reuseOnly,

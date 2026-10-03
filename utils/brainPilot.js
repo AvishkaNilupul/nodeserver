@@ -31,6 +31,7 @@ const hooks = {
   Row: () => require("../models/DemandBrainRow"),
   DropLog: () => require("../models/DropLog"),
   AutoFarmTask: () => require("../models/AutoFarmTask"),
+  FarmJob: () => require("../models/FarmJob"),
   logEvent: (fields) => require("./systemLog").logEvent(fields),
   now: () => Date.now(),
 };
@@ -54,28 +55,32 @@ const lower = (s) => String(s || "").toLowerCase();
  * @returns {{ enabled: boolean, games: string[], keys: Set<string>, maxAgeMin: number, since: Date|null }}
  */
 function config(af) {
-  let block = null;
+  let a = null;
   try {
-    const a = af || settings.getAutoFarm();
-    block = a && a.brainPilot && typeof a.brainPilot === "object" ? a.brainPilot : null;
+    a = af || settings.getAutoFarm();
   } catch {
-    block = null;
+    a = null;
   }
+  const block = a && a.brainPilot && typeof a.brainPilot === "object" ? a.brainPilot : null;
   const raw = block || {};
+  // No-claim games belong to the standalone no-claim system; the claim farm never decides them.
+  // Matched exactly as settings.isNoClaimGame matches (a normalised keyword as a substring), but
+  // against the SAME settings snapshot: isNoClaimGame re-reads settings.json on every call, and
+  // this runs on every decision of every game.
+  const noClaimKeys = (a && Array.isArray(a.noClaimGames) ? a.noClaimGames : [])
+    .map((x) => settings.normGameName(x))
+    .filter(Boolean);
+  const isNoClaim = (label) => {
+    const g = settings.normGameName(label);
+    return !!g && noClaimKeys.some((k) => g.includes(k));
+  };
   const games = [];
   const keys = new Set();
   for (const g of Array.isArray(raw.games) ? raw.games : []) {
     const label = String(g || "").trim();
     const key = normGame(label);
     if (!key || keys.has(key)) continue;
-    // No-claim games belong to the standalone no-claim system; the claim farm never decides them.
-    let noClaim = false;
-    try {
-      noClaim = settings.isNoClaimGame(label);
-    } catch {
-      noClaim = false;
-    }
-    if (noClaim) continue;
+    if (isNoClaim(label)) continue;
     keys.add(key);
     games.push(label);
     if (games.length >= MAX_GAMES) break;
@@ -189,10 +194,17 @@ function noteFallback(key, game, reason) {
  * The game's stock: what the old system already built and the brain's target is measured against.
  *   holders   unsold, unconnected holders of the game's drops that the auto-farm owns and that are not
  *             on a manual bot (the coverage gate's own split, autoFarmer.splitHolders);
- *   inFlight  usable accounts on the game's active/planned tasks with NO drop of the game yet.
+ *   inFlight  usable accounts on the game's active/planned tasks with NO drop of the game yet;
+ *   pending   accounts already granted to the game but not landed on a task yet — a lane execute job
+ *             still queued or running (its plan, or its reuse top-up), or a planned row's
+ *             plannedAccounts beyond what it holds. The gap is a RESERVATION, not just a read: a plan
+ *             that has not landed is counted, so a second campaign, the next lane cycle or the
+ *             backfill pass cannot hand the same gap out again.
  * `owned` (Set of lowercased logins | null = unknown: every non-stashed holder counts) and `stash`
  * (Set | null) are the caller's, read once per cycle or tick. `suspended` (Set) is excluded from
- * inFlight. Throws on a read failure — the caller falls back to the old rule.
+ * inFlight. Also returns `logins` (the lowercased holders and in-flight logins it counted), so a
+ * reuse can tell which of its warm accounts are not stock yet. Throws on a read failure — the
+ * caller falls back to the old rule.
  */
 async function stockFor(game, { owned = null, stash = null, suspended = null } = {}) {
   const DropLog = hooks.DropLog();
@@ -208,7 +220,10 @@ async function stockFor(game, { owned = null, stash = null, suspended = null } =
     else if (!owned || owned.has(l)) holders.add(l);
     else other++;
   }
-  const tasks = await AutoFarmTask.find({ game, status: { $in: ["active", "planned"] } }, { assignedAccounts: 1 })
+  const tasks = await AutoFarmTask.find(
+    { game, status: { $in: ["active", "planned"] } },
+    { assignedAccounts: 1, status: 1, campaignId: 1, plannedAccounts: 1 },
+  )
     .maxTimeMS(READ_MS)
     .lean();
   const assigned = new Map(); // lower -> original spellings
@@ -221,6 +236,7 @@ async function stockFor(game, { owned = null, stash = null, suspended = null } =
     }
   }
   const notHolders = [...assigned.keys()].filter((l) => !holders.has(l));
+  const counted = new Set(holders);
   let inFlight = 0;
   if (notHolders.length) {
     const spellings = new Set();
@@ -231,9 +247,48 @@ async function stockFor(game, { owned = null, stash = null, suspended = null } =
     const withRow = new Set(
       ((await DropLog.distinct("login", { game, login: { $in: [...spellings] } }).maxTimeMS(15000)) || []).map(lower),
     );
-    for (const l of notHolders) if (!withRow.has(l)) inFlight++;
+    for (const l of notHolders) {
+      if (withRow.has(l)) continue;
+      inFlight++;
+      counted.add(l);
+    }
   }
-  return { holders: holders.size, inFlight, stock: holders.size + inFlight, stashed, other };
+  // Granted, not landed: per campaign the larger of its queued/running execute job's spend and its
+  // planned row's unclaimed remainder (the job writes that row as it runs, so the two overlap).
+  const pendingBy = new Map();
+  const bump = (cid, n) => {
+    const k = String(cid || "");
+    if (!(n > 0)) return;
+    pendingBy.set(k, Math.max(pendingBy.get(k) || 0, Math.floor(n)));
+  };
+  for (const t of tasks || []) {
+    if (t.status !== "planned") continue;
+    bump(t.campaignId, num(t.plannedAccounts) - (t.assignedAccounts || []).length);
+  }
+  const jobs = await hooks
+    .FarmJob()
+    .find(
+      { laneKey: settings.normGameName(game), kind: "execute", status: { $in: ["queued", "running"] } },
+      { campaignId: 1, "payload.granted": 1, "payload.verdict.decision": 1, "payload.verdict.plannedAccounts": 1 },
+    )
+    .maxTimeMS(READ_MS)
+    .lean();
+  for (const j of jobs || []) {
+    const p = j.payload || {};
+    const v = p.verdict || {};
+    bump(j.campaignId, v.decision === "reuse_existing" ? num(p.granted) : num(v.plannedAccounts));
+  }
+  let pending = 0;
+  for (const n of pendingBy.values()) pending += n;
+  return {
+    holders: holders.size,
+    inFlight,
+    pending,
+    stock: holders.size + inFlight + pending,
+    stashed,
+    other,
+    logins: counted,
+  };
 }
 
 const gapOf = (target, stock) => Math.max(0, Math.floor(num(target)) - Math.max(0, Math.floor(num(stock))));
@@ -249,7 +304,17 @@ function demandText(v) {
 }
 
 function stockText(st) {
-  return st.stock + " in stock (" + st.holders + " unsold + " + st.inFlight + " farming now)";
+  return (
+    st.stock +
+    " in stock (" +
+    st.holders +
+    " unsold + " +
+    st.inFlight +
+    " farming now" +
+    (num(st.pending) > 0 ? " + " + st.pending + " on the way" : "") +
+    (num(st.warm) > 0 ? " + " + st.warm + " warm to restart" : "") +
+    ")"
+  );
 }
 
 /** Why a pilot game was skipped, from the brain's verdict. */
@@ -305,22 +370,31 @@ function record(p, st = null, gap = null) {
     held: v.held,
     w: v.w,
     at: v.at,
-    ...(st ? { holders: st.holders, inFlight: st.inFlight, stock: st.stock } : {}),
+    ...(st
+      ? {
+          holders: st.holders,
+          inFlight: st.inFlight,
+          pending: num(st.pending),
+          ...(num(st.warm) > 0 ? { warm: st.warm } : {}),
+          stock: st.stock,
+        }
+      : {}),
     ...(gap !== null && gap !== undefined ? { gap } : {}),
   };
 }
 
-// --- per cycle: one gap per game, shared by every campaign decided in it ---------------------------
-// A lane decides all of its game's due campaigns before any execute job runs, so the stock it reads
-// for the second campaign does not yet include what the first was granted. The cycle's cache keeps
-// what was already handed out; the next cycle re-reads the world.
-function grantedSoFar(cache, key) {
-  if (!cache) return 0;
-  return num(cache.get("__brainPilot:granted|" + key), 0);
-}
-function noteGranted(cache, key, n) {
-  if (!cache || !(n > 0)) return;
-  cache.set("__brainPilot:granted|" + key, grantedSoFar(cache, key) + Math.floor(n));
+/**
+ * A reuse restarts warm accounts that may not be stock yet (on a finished task, no drop of the game
+ * claimed): they are about to farm it, so they count before any fresh top-up is asked for.
+ * Returns the stock with them added (`warm` says how many) — never counting one twice.
+ */
+function withWarm(st, warmLogins) {
+  const extra = (warmLogins || []).filter((u) => {
+    const l = lower(u);
+    return l && !(st.logins && st.logins.has(l));
+  });
+  const warm = new Set(extra.map(lower)).size;
+  return { ...st, warm, stock: st.stock + warm };
 }
 
 /**
@@ -401,8 +475,7 @@ module.exports = {
   planReason,
   reuseNote,
   record,
-  grantedSoFar,
-  noteGranted,
+  withWarm,
   backfillPlan,
   holdsTarget,
   status,
