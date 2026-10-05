@@ -373,8 +373,11 @@ function fleetEnv({
   pristine = {},
   ram = null,
   realLog = false,
+  fence = {}, // token -> { host, file, login }: enabled in a regular bot config
+  fenceError = null,
 } = {}) {
-  const env = { events: [], saved: [], usage: [], telegrams: [], ramCalls: [] };
+  const env = { events: [], saved: [], usage: [], telegrams: [], ramCalls: [], fenceCalls: [], forgets: [] };
+  env.fence = new Map(Object.entries(fence));
   env.pool = poolModel(pool);
   env.host = fakeHost(host);
   env.pristine = pristineFake(pristine);
@@ -389,6 +392,17 @@ function fleetEnv({
     "./systemLog": realLog ? realSystemLog(env.saved) : { logEvent: (e) => env.events.push(e) },
     "./unclaimedAutoList": sellersEngine(),
     "./pristineReserve": env.pristine,
+    // utils/fleetIntegrity.claimFence("noclaim"): what the regular bot configs
+    // hold (tests/oneFarmPerAccount.test.js drives the real module).
+    "./fleetIntegrity": {
+      claimFence: async (side) => {
+        env.fenceCalls.push(side);
+        if (fenceError) throw fenceError;
+        return { exclude: [...env.fence.keys()], taken: env.fence };
+      },
+      reportFencedRows: async () => 0,
+      forget: (which) => env.forgets.push(which),
+    },
     "./hostCapacity": {
       newContainerAllowed: async (id) => {
         env.ramCalls.push(id);
@@ -1475,5 +1489,75 @@ test("the stuck-bot plan note and alert say that Restart rebuilds its container"
     await env.alloc.apply({ plan: p });
     assert.match(env.telegrams[0], /Restart rebuilds its container/);
     assert.match(env.events.find((e) => e.action === "provision_stuck").detail, /rebuilds its container/);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// One account, one bot (2026-10-06): an account enabled in a regular bot config
+// is never claimed for, nor written into, a no-claim bot — whatever its pool
+// row says. The fence itself is utils/fleetIntegrity.claimFence("noclaim"),
+// pinned in tests/oneFarmPerAccount.test.js; here it is what the fleet does
+// with the answer. (Old bytes: the pool row alone decided, and an account that
+// read "available" while it farmed in a claiming bot went into both.)
+// ---------------------------------------------------------------------------
+
+const IN_X44 = { host: "contabo", file: "config_44.json", login: "busy" };
+
+test("an account enabled in a regular bot is not claimed for the no-claim farm; the next one is", async () => {
+  const pool = [acct("busy", 9), acct("free1", 8), acct("free2", 7)];
+  await withFleet({ pool, fence: { "sec-busy": IN_X44 } }, async (env) => {
+    const claimed = await env.fleet.claimForGame("Overwatch", 2);
+    assert.deepEqual(claimed.map((d) => d._id), ["free1", "free2"]);
+    assert.equal(env.pool.get("busy").status, "available", "its pool row is left for a person to put right");
+    assert.deepEqual(env.fenceCalls, ["noclaim"], "asked once per claim call");
+    for (const q of env.pool.calls.claim) {
+      assert.equal(q.$and.length, 2, "folded into the ready query, not a third clause");
+      assert.deepEqual(q.$and[0].clientSecret, { $gt: "", $nin: ["sec-busy"] });
+    }
+  });
+});
+
+test("when the regular configs cannot be read the no-claim farm claims nothing", async () => {
+  const pool = [acct("a", 2), acct("b", 1)];
+  const fenceError = Object.assign(new Error("The regular bot configs on contabo could not be read"), { status: 503 });
+  await withFleet({ pool, fenceError }, async (env) => {
+    await assert.rejects(env.fleet.claimForGame("Overwatch", 2), /could not be read/);
+    assert.equal(env.pool.calls.claim.length, 0, "no claim was attempted");
+    assert.deepEqual(env.pool.docs.map((d) => d.status), ["available", "available"]);
+  });
+});
+
+test("a top-up leaves out an account that is enabled in a regular bot and says so in absentIds", async () => {
+  const docs = [acct("busy", 2), acct("ok", 1)];
+  await withFleet({ host: { configs: { 5: botConfig(["old"]) } }, fence: { "sec-busy": IN_X44 } }, async (env) => {
+    const res = await env.fleet.topUpBot("5", docs, "Overwatch");
+    assert.equal(res.added, 1);
+    assert.deepEqual(secretsIn(env, "5"), ["old", "sec-ok"]);
+    assert.deepEqual(res.absentIds, ["busy"], "the caller puts back what the config does not hold");
+    assert.ok(env.forgets.includes("noclaim"), "the next no-claim read is a fresh one");
+  });
+});
+
+test("a top-up made blind writes nothing", async () => {
+  const fenceError = Object.assign(new Error("regular configs could not be read"), { status: 503 });
+  await withFleet({ host: { configs: { 5: botConfig(["old"]) } }, fenceError }, async (env) => {
+    await assert.rejects(env.fleet.topUpBot("5", [acct("ok", 1)], "Overwatch"), /could not be read/);
+    assert.deepEqual(secretsIn(env, "5"), ["old"]);
+    assert.ok(!env.host.scripts.some((s) => s.startsWith("GUARDED_WRITE")));
+  });
+});
+
+test("a new no-claim config holding an account from a regular bot is refused, and nothing is written", async () => {
+  await withFleet({ fence: { "sec-busy": IN_X44 } }, async (env) => {
+    await assert.rejects(
+      env.fleet.writeBotConfig("9", [acct("busy", 2), acct("ok", 1)], "Overwatch"),
+      (e) => e.status === 409 && /busy is enabled in contabo\/config_44\.json/.test(e.message),
+    );
+    assert.ok(!env.host.scripts.some((s) => s.startsWith("GUARDED_WRITE")));
+    assert.equal(env.host.files.size, 0);
+
+    await env.fleet.writeBotConfig("9", [acct("ok", 1)], "Overwatch");
+    assert.deepEqual(secretsIn(env, "9"), ["sec-ok"]);
+    assert.ok(env.forgets.includes("noclaim"));
   });
 });

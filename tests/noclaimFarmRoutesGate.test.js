@@ -45,6 +45,7 @@ function fakeFleet(over = {}) {
     assertNoClaimGame: (g) => g,
     spendable: rec("spendable", { ready: 7, reserve: 2, spendable: 5, pristineHeld: 150 }),
     findSecretInConfigs: rec("findSecretInConfigs", []),
+    assertNotInManagedBot: rec("assertNotInManagedBot", undefined),
     newContainerGate: rec("newContainerGate", { ok: true, reason: "" }),
     provisionBusy: rec("provisionBusy", false),
     nextBotId: rec("nextBotId", "9"),
@@ -217,7 +218,7 @@ test("a personal bot that launches is gated, marked, written and launched in tha
     assert.equal(r.body.provisionError, undefined);
     assert.deepEqual(
       fleet.calls.filter((c) => c !== "sh"),
-      ["findSecretInConfigs", "newContainerGate", "provisionBusy", "nextBotId", "setPersonal", "writeBotConfig", "launchProvision"],
+      ["findSecretInConfigs", "assertNotInManagedBot", "newContainerGate", "provisionBusy", "nextBotId", "setPersonal", "writeBotConfig", "launchProvision"],
     );
     assert.equal(s.seen.fenced, 1);
   } finally {

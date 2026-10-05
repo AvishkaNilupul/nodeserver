@@ -133,6 +133,15 @@ stub("pristineReserve", {
   noteClaimed: (doc) => calls.noted.push(doc),
 });
 
+// utils/fleetIntegrity.js: no account sits in a no-claim bot here
+// (tests/oneFarmPerAccount.test.js drives the real module).
+stub("fleetIntegrity", {
+  claimFence: async () => ({ exclude: [], homes: new Map() }),
+  reportFencedRows: async () => 0,
+  guardManagedWrite: async (host, file, text) => text,
+  forget() {},
+});
+
 // utils/hostCapacity.js (§2): newContainerAllowed(hostId).
 const RAM = { ok: true };
 stub("hostCapacity", {
@@ -2151,4 +2160,54 @@ test("main mode with a hung lane read: the tick finishes, deferring its decision
   const next = await within(autoFarmer.runOnce(), 2000);
   assert.notEqual(next, "still waiting");
   assert.notDeepEqual(next, { skipped: "already running" });
+});
+
+/* ========== one account, one bot (2026-10-06): the no-claim fence ========== */
+// utils/fleetIntegrity.claimFence("managed") names every token that sits in a
+// no-claim bot; the auto-farm never claims one, whatever its pool row says.
+// (Old bytes: the pool row alone decided — on 09-21 68 accounts in no-claim
+// Overwatch bots read "available", were claimed for Rocket League and had
+// their unclaimed drops claimed.) The fence itself: tests/oneFarmPerAccount.test.js.
+
+test("every farm claim leaves out the accounts that sit in a no-claim bot", async () => {
+  const integrity = STUBS.get(path.join(UTILS, "fleetIntegrity"));
+  const real = integrity.claimFence;
+  const sides = [];
+  integrity.claimFence = async (side) => {
+    sides.push(side);
+    return { exclude: ["tok-in-noclaim-34"], homes: new Map() };
+  };
+  try {
+    const r = await autoFarmer.executeTask(albionTask({ plannedAccounts: 4 }), {
+      af: { ...AF, dryRun: false },
+      host: HOST,
+    });
+    assert.equal(r.accounts, 4);
+    assert.deepEqual([...new Set(sides)], ["managed"]);
+    assert.ok(calls.claims.length >= 4);
+    for (const f of calls.claims) {
+      assert.deepEqual(f.$and[0].clientSecret, { $gt: "", $nin: ["tok-in-noclaim-34"] });
+      assert.equal(f.$and[0].status, "available", "the rest of the ready-pool query is intact");
+      assert.equal(f.$and.length, 2, "folded into the ready query, not a third clause");
+    }
+  } finally {
+    integrity.claimFence = real;
+  }
+});
+
+test("when the no-claim configs cannot be read the auto-farm claims nothing", async () => {
+  const integrity = STUBS.get(path.join(UTILS, "fleetIntegrity"));
+  const real = integrity.claimFence;
+  integrity.claimFence = async () => {
+    throw new Error("ssh: host unreachable");
+  };
+  try {
+    await assert.rejects(
+      autoFarmer.executeTask(albionTask({ plannedAccounts: 4 }), { af: { ...AF, dryRun: false }, host: HOST }),
+      /Could not claim any pool accounts/,
+    );
+    assert.equal(calls.claims.length, 0, "no claim was attempted");
+  } finally {
+    integrity.claimFence = real;
+  }
 });
