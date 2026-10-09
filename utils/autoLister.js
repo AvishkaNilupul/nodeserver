@@ -636,9 +636,9 @@ function filterVerifiedHolders(rows, accById, { needByKey, assignedLower }) {
 }
 
 // Assigned accounts that ACTUALLY hold EVERY item in `items`, unconnected and
-// unsold (per-drop reservation via AVAILABLE_DROP), with a usable password.
-// Same verification as the Shop's availableAccountsForSet, intersected with the
-// task's assigned accounts.
+// unsold (per-drop reservation via AVAILABLE_DROP), with a usable password —
+// and not already taken for the items' game. Same verification as the Shop's
+// availableAccountsForSet, intersected with the task's assigned accounts.
 async function verifiedHoldersForItems(task, items) {
   const keys = [
     ...new Set((items || []).map((i) => i.itemKey).filter(Boolean)),
@@ -687,7 +687,25 @@ async function verifiedHoldersForItems(task, items) {
       },
     ]),
   );
-  return filterVerifiedHolders(rows, accById, { needByKey, assignedLower });
+  const holders = filterVerifiedHolders(rows, accById, {
+    needByKey,
+    assignedLower,
+  });
+  // An account is sold once per GAME. Reservation covers only the sold set's
+  // own items, so an account whose OTHER bundle of this game is already
+  // reserved, sold or redeemed still holds these items — and is not ours to
+  // deliver again (utils/takenForGame.js). Reused accounts farm one campaign
+  // of a game after another, which is exactly how that happens: WARDOGS "Beta
+  // & Launch" would have delivered two accounts already sold on GGSel with the
+  // game's Early Access bundle.
+  const takenForGame = require("./takenForGame");
+  const taken = await takenForGame.takenFor(
+    holders,
+    takenForGame.gamesOfItems(items),
+  );
+  return taken.size
+    ? holders.filter((a) => !taken.has(String(a.accountId)))
+    : holders;
 }
 
 // Up to `max` VERIFIED delivery accounts for this task's bundle. Every returned

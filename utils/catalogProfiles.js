@@ -235,11 +235,32 @@ async function buildCatalogProfilePlan({
         { id: String(account._id), login: String(account.login).trim() },
       ]),
   );
+  // An account is sold once per game (utils/takenForGame.js). What is LEFT on
+  // an account whose other drops for a game are already reserved, sold or
+  // redeemed is not a bundle: nobody will be handed that account for this game
+  // again. Grouping by free drops alone turned exactly those leftovers into
+  // profiles, so such an account is no profile's stock for that game.
+  const takenForGame = require("./takenForGame");
+  const takenGamesById = new Map(
+    (
+      await takenForGame.attachTakenGames(
+        [...accountById.values()].map((a) => ({ accountId: a.id, login: a.login })),
+      )
+    )
+      .filter((holder) => holder.takenGames)
+      .map((holder) => [holder.accountId, holder.takenGames]),
+  );
   const profilesByGame = new Map();
   for (const row of rows) {
     const game = String(row._id.game || "").trim();
     const account = accountById.get(String(row._id.account));
     if (!game || !account) continue;
+    const takenGames = takenGamesById.get(account.id);
+    if (
+      takenGames &&
+      takenForGame.hitsGame(takenGames, takenForGame.gamesOfItems(row.items))
+    )
+      continue;
     const gameKey = game.toLowerCase();
     const items = (row.items || [])
       .map((item) => {

@@ -214,7 +214,7 @@ async function availableAccountsForSet(set) {
   const rows = await holdingsForKeys(keys, accountIds);
   if (!rows.length) return [];
   const accMap = await sellableAccountMap(rows.map((r) => r._id));
-  const out = [];
+  const holders = [];
   for (const r of rows) {
     const acc = accMap.get(String(r._id));
     if (!acc) continue;
@@ -222,7 +222,7 @@ async function availableAccountsForSet(set) {
       (it) => (it.count || 0) >= (needByKey.get(it.k) || 1),
     );
     if (!enough) continue;
-    out.push({
+    holders.push({
       accountId: r._id,
       login: acc.login,
       hasPassword: acc.hasPassword,
@@ -231,6 +231,18 @@ async function availableAccountsForSet(set) {
       items: r.items,
     });
   }
+  // An account is sold once per GAME. Reservation only covers the sold set's
+  // own items, so an account whose other bundle of this game is already
+  // reserved, sold or redeemed still holds these items "free" — and is not
+  // ours to sell again (utils/takenForGame.js).
+  const takenForGame = require("../utils/takenForGame");
+  const taken = await takenForGame.takenFor(
+    holders,
+    takenForGame.gamesOfItems(set.items),
+  );
+  const out = taken.size
+    ? holders.filter((o) => !taken.has(String(o.accountId)))
+    : holders;
   // Prefer the LEANEST matching account. The buyer is handed full account
   // credentials and can Connect any unconnected drop on it, so shipping a
   // loaded "everything" account for a single-game bundle both gives away far
@@ -277,7 +289,13 @@ function stockForSetFromHoldings(set, holdings) {
   // whose drops are gone on its other record does not count at all
   // (utils/accountTwins.js; stockForSets attaches `goneKeys`).
   const counted = new Set();
+  // Nor does an account already taken for this set's game — it would not be
+  // handed out, so it is not stock (utils/takenForGame.js; the caller attaches
+  // `takenGames`).
+  const takenForGame = require("../utils/takenForGame");
+  const games = takenForGame.gamesOfItems(set.items);
   for (const row of holdings) {
+    if (takenForGame.hitsGame(row.takenGames, games)) continue;
     if (scopeIds.size && !scopeIds.has(String(row.accountId || ""))) {
       continue;
     }
@@ -380,6 +398,9 @@ async function stockForSets(sets) {
     const g = gone.get(twins.loginKey(h.login));
     if (g) h.goneKeys = g;
   }
+  // Accounts already taken for a game are not stock for that game's other
+  // bundles (utils/takenForGame.js).
+  await require("../utils/takenForGame").attachTakenGames(holdings);
   // For each set, count sellable accounts that hold all its keys and remember
   // the one with the most spare copies for the ×N preview.
   for (const set of sets) {

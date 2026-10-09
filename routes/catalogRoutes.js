@@ -317,6 +317,10 @@ async function stockForSetsBatched(
         login: account.login || "",
         counts: byAccount.get(String(account._id)) || new Map(),
       }));
+    // The storefront counts what the Shop would hand out: an account already
+    // taken for a game is not stock for that game's other bundles
+    // (utils/takenForGame.js).
+    await require("../utils/takenForGame").attachTakenGames(holdings);
     for (const set of sets) {
       result.set(String(set._id), stockForSetFromHoldings(set, holdings));
     }

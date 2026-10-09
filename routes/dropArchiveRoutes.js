@@ -2858,6 +2858,22 @@ router.get(
         })
         .sort((a, b) => b.have - a.have || b.minCount - a.minCount);
 
+      // An account is sold once per game: one whose OTHER bundle of this
+      // set's game is already reserved, sold or redeemed is not handed out by
+      // the Shop or any claimer (utils/takenForGame.js), so it is not "in
+      // stock" here either — it reads as held, exactly like an account whose
+      // own drops for this set are reserved.
+      const takenForGame = require("../utils/takenForGame");
+      const takenIds = await takenForGame.takenFor(
+        accounts.filter((a) => a.available),
+        takenForGame.gamesOfItems(set.items),
+      );
+      for (const a of accounts) {
+        if (!takenIds.has(String(a.accountId))) continue;
+        a.available = false;
+        a.sold = a.complete;
+      }
+
       // Per-item stock across all accounts.
       const perItem = await DropLog.aggregate([
         {

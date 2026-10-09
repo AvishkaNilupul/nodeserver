@@ -9,6 +9,11 @@
 // The matching BotAccount.sold* fields are still written as a shadow (for the
 // account-list display and a safe read-side rollback), but they no longer gate
 // stock — that gate is now per drop.
+//
+// What a per-drop gate cannot see is the SAME game's other bundle: with one
+// bundle of a game committed on an account, its drops from that game's other
+// campaigns still read as free. utils/takenForGame.js closes that for every
+// selector, and this module tells it about each reservation and release.
 const BotAccount = require("../models/BotAccount");
 const DropLog = require("../models/DropLog");
 const SaleSignal = require("../models/SaleSignal");
@@ -60,6 +65,10 @@ async function reserveSetOnAccount(accountId, set, opts = {}) {
     );
     return false;
   }
+  // This account is now taken for the set's game: no other bundle of that game
+  // may be offered on it (utils/takenForGame.js keeps a cached index, and
+  // learns of this reservation here rather than at its next rebuild).
+  takenForGame().noteReserved(accountId, set.items);
   // Shadow onto the account (first reservation wins) for display + rollback.
   await BotAccount.updateOne(
     { _id: accountId, soldAt: null },
@@ -122,9 +131,24 @@ function emptyReservation() {
   };
 }
 
+// The cached "taken for a game" index (utils/takenForGame.js), required lazily.
+// Telling it about a write is bookkeeping: it must never be what makes a
+// reservation or a release fail half-way, so a host that somehow lacks the
+// module gets a stand-in — the index expires by itself anyway.
+function takenForGame() {
+  try {
+    return require("./takenForGame");
+  } catch {
+    return { noteReserved() {}, async noteReleased() {} };
+  }
+}
+
 // Clear the account shadow for any of `accountIds` that no longer hold a single
-// reserved drop (so a fully-released account reads as unsold again).
+// reserved drop (so a fully-released account reads as unsold again). Every
+// release ends here, so this is also where the cached "taken for a game" index
+// learns of it: an account just released may be sellable for that game again.
 async function clearEmptyShadows(accountIds) {
+  await takenForGame().noteReleased(accountIds);
   for (const id of accountIds) {
     const still = await DropLog.countDocuments({
       account: id,
