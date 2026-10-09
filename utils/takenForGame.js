@@ -48,10 +48,12 @@
 const CACHE_MS = 30 * 1000;
 
 let cache = { at: 0, idx: null };
+// The fleet read under way, and the write count it started at.
 let pending = null;
 // Bumped by every reservation and release this process makes. A read that was
-// already under way when one landed may have missed it, so its result is given
-// to whoever was waiting and not kept.
+// already under way when one landed may have missed it: its result goes to
+// whoever was already waiting, is not kept, and is not shared with anyone who
+// asks afterwards.
 let writes = 0;
 
 // The game half of an itemKey ("name|game", both lowercased when the key was
@@ -92,26 +94,31 @@ function hitsGame(takenGames, games) {
 // already redeemed by whoever holds the account (connected).
 const TAKEN_DROP = { $or: [{ soldAt: { $ne: null } }, { connected: true }] };
 
+// The game half of a stored key, as gameOfItemKey reads it: what follows the
+// last "|", and nothing for a key that has none. A key that is not a string at
+// all reads as empty — one such row must not make every stock read throw.
+const STORED_KEY = { $cond: [{ $eq: [{ $type: "$itemKey" }, "string"] }, "$itemKey", ""] };
+const STORED_GAME = {
+  $cond: [
+    { $gte: [{ $indexOfCP: [STORED_KEY, "|"] }, 0] },
+    { $arrayElemAt: [{ $split: [STORED_KEY, "|"] }, -1] },
+    "",
+  ],
+};
+
 // Map<account id, Set<game>> read from the archive: the whole fleet, or only
 // `accountIds` (ObjectIds) when given.
 async function readTaken(accountIds = null) {
   const DropLog = require("../models/DropLog");
   const rows = await DropLog.aggregate([
     { $match: accountIds ? { account: { $in: accountIds }, ...TAKEN_DROP } : TAKEN_DROP },
-    {
-      $group: {
-        _id: {
-          a: "$account",
-          // The same game half as gameOfItemKey, taken from the stored key.
-          g: { $arrayElemAt: [{ $split: [{ $ifNull: ["$itemKey", ""] }, "|"] }, -1] },
-        },
-      },
-    },
+    { $group: { _id: { a: "$account", g: STORED_GAME } } },
   ]);
   const idx = new Map();
   for (const r of rows || []) {
-    // A key with no "|" has no game half: it belongs to no game.
-    const g = String((r._id && r._id.g) || "").trim();
+    // Lowercased HERE, by the code gameOfItemKey uses: the archive's own
+    // $toLower only knows ASCII, and a key is not always stored lowercase.
+    const g = String((r._id && r._id.g) || "").trim().toLowerCase();
     if (!g || !String(r._id.a || "")) continue;
     const a = String(r._id.a);
     if (!idx.has(a)) idx.set(a, new Set());
@@ -124,17 +131,20 @@ async function readTaken(accountIds = null) {
 // for. Fleet-wide, cached for CACHE_MS, shared by concurrent callers.
 async function takenIndex({ fresh = false } = {}) {
   if (!fresh && cache.idx && Date.now() - cache.at < CACHE_MS) return cache.idx;
-  if (pending) return pending;
+  // A read under way is shared — unless something was written after it began.
+  // It may have missed that write, and whoever asks NOW must not.
+  if (pending && pending.writes === writes) return pending.promise;
   const writesAtStart = writes;
-  pending = readTaken()
+  const promise = readTaken()
     .then((idx) => {
       if (writes === writesAtStart) cache = { at: Date.now(), idx };
       return idx;
     })
     .finally(() => {
-      pending = null;
+      if (pending && pending.promise === promise) pending = null;
     });
-  return pending;
+  pending = { promise, writes: writesAtStart };
+  return promise;
 }
 
 // The games taken on an account, over every record of its login.
@@ -188,6 +198,49 @@ async function attachTakenGames(holdings) {
     if (games && games.size) h.takenGames = games;
   }
   return list;
+}
+
+/**
+ * The answer a reservation stands on. True when the account — any record of
+ * its login — has a taken drop for one of `items`' games OTHER than the rows
+ * the caller has just stamped (`own`: { soldAt, keys }).
+ *
+ * Read from the archive, never from the cached index, and asked AFTER the
+ * stamp: two claims for two bundles of one game each list their candidates
+ * first and reserve later, and their item keys are disjoint, so nothing else
+ * makes the second one lose. Stamp first and look second, and whichever of the
+ * two looks last sees the other.
+ */
+async function takenElsewhere(accountId, items, own = {}) {
+  if (!guardOn()) return false;
+  const games = gamesOfItems(items);
+  const id = String(accountId || "");
+  if (!games.size || !id) return false;
+  const mongoose = require("mongoose");
+  const twins = require("./accountTwins");
+  let ids = [id];
+  for (const group of (await twins.twinIndex()).values()) {
+    if (group.includes(id)) {
+      ids = group;
+      break;
+    }
+  }
+  const DropLog = require("../models/DropLog");
+  const rows = await DropLog.find(
+    { account: { $in: ids.filter((x) => mongoose.isValidObjectId(x)) }, ...TAKEN_DROP },
+    { account: 1, itemKey: 1, soldAt: 1 },
+  ).lean();
+  const ownAt = own.soldAt ? new Date(own.soldAt).getTime() : NaN;
+  const ownKeys = new Set(own.keys || []);
+  for (const r of rows) {
+    const mine =
+      String(r.account) === id &&
+      r.soldAt &&
+      new Date(r.soldAt).getTime() === ownAt &&
+      ownKeys.has(r.itemKey);
+    if (!mine && games.has(gameOfItemKey(r.itemKey))) return true;
+  }
+  return false;
 }
 
 // Called by the reservation layer when it has just reserved `items` on an
@@ -259,6 +312,7 @@ module.exports = {
   takenFor,
   takenIndex,
   attachTakenGames,
+  takenElsewhere,
   noteReserved,
   noteReleased,
   invalidate,

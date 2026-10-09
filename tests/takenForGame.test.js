@@ -60,7 +60,7 @@ async function clean() {
   takenForGame.__resetCache();
 }
 
-// One BotAccount record holding `drops`: [{ name, game, count?, sold?, connected?, setId?, to? }].
+// One BotAccount record holding `drops`: [{ name, game, itemKey?, count?, sold?, connected?, setId?, to? }].
 async function record(login, drops) {
   seq += 1;
   const a = await BotAccount.create({
@@ -80,7 +80,7 @@ async function record(login, drops) {
       login,
       name: d.name,
       game: d.game,
-      itemKey: key(d.name, d.game),
+      itemKey: d.itemKey || key(d.name, d.game),
       count: d.count || 1,
       connected: !!d.connected,
       soldAt: d.sold ? new Date() : null,
@@ -217,9 +217,121 @@ test("a failed read refuses the sale instead of selling anyway", async () => {
   try {
     await assert.rejects(shop.availableAccountsForSet(wardog), /mongo went away/);
     await assert.rejects(autoLister.verifiedHoldersForItems({ assignedAccounts: ["clean1"] }, [item("WARDOG", WD)]), /mongo went away/);
+    // The counts too: a number nobody could read is not a number to advertise.
+    await assert.rejects(shop.stockForSets([wardog]), /mongo went away/);
+    await assert.rejects(catalog.stockForSetsBatched([wardog]), /mongo went away/);
   } finally {
     DropLog.aggregate = orig;
   }
+});
+
+test("a key stored with capitals in its game half is the same game; a key with no game half is no game; a key that is not a string breaks nothing", async () => {
+  await clean();
+  // As the archive's own ASCII-only lowercasing leaves a Cyrillic game name.
+  const kept = (name) => name.toLowerCase() + "|Мир Танков";
+  const MT = "Мир Танков";
+  await record("clean1", [{ name: "Аватар", game: MT, itemKey: kept("Аватар") }]);
+  await record("soldmt", [{ name: "Аватар", game: MT, itemKey: kept("Аватар") }, { name: "Медаль", game: MT, itemKey: kept("Медаль"), sold: true }]);
+  // Sold drops whose keys carry no game: one of them even reads like a game's name.
+  const odd = await record("oddkeys", [{ name: "Аватар", game: MT, itemKey: kept("Аватар") }, { name: "x", game: "", itemKey: "мир танков", sold: true }]);
+  // Written past the schema: an itemKey that is not a string, on a sold drop.
+  await DropLog.collection.insertOne({ account: odd._id, benefitId: "raw-1", login: "oddkeys", name: "raw", game: "", itemKey: 20261009, count: 1, connected: false, soldAt: new Date(), soldToUsername: "ggsel" });
+  const set = await setOf("Мир танков", [{ itemKey: kept("Аватар"), name: "Аватар", game: MT, qty: 1 }]);
+
+  assert.deepEqual(logins(await shop.availableAccountsForSet(set)), ["clean1", "oddkeys"]);
+  assert.equal(await stockOf(set), 2);
+});
+
+test("the rule is decided where the reservation is made: of two claims that both listed an account, the second is refused", async () => {
+  await clean();
+  const a = await record("acct", [...free(["WARDOG"], WD), ...free(EA, WD)]);
+  const wardog = await setOf("WARDOGS — Beta & Launch", [item("WARDOG", WD)]);
+  const ea = await setOf("WARDOGS — Early Access 0.1", EA.map((n) => item(n, WD)));
+  const freeRows = (set) => DropLog.countDocuments({ account: a._id, itemKey: { $in: set.items.map((i) => i.itemKey) }, soldAt: null });
+
+  // Two claimers list their candidates before either has reserved anything.
+  const [forWardog, forEa] = await Promise.all([shop.availableAccountsForSet(wardog), shop.availableAccountsForSet(ea)]);
+  assert.deepEqual([logins(forWardog), logins(forEa)], [["acct"], ["acct"]]);
+
+  assert.equal(await reserveSetOnAccount(forEa[0].accountId, ea, { soldToUsername: "gameflip", soldSetId: String(ea._id) }), true);
+  // Its keys are all free, so nothing but the game stands in the way.
+  assert.equal(await reserveSetOnAccount(forWardog[0].accountId, wardog, { soldToUsername: "g2g", soldSetId: String(wardog._id) }), false);
+  assert.equal(await freeRows(wardog), 1, "handed back, not left half-stamped");
+  assert.equal(await freeRows(ea), 0, "the reservation that won is untouched");
+
+  // Recording what has already happened is never refused.
+  assert.equal(await reserveSetOnAccount(a._id, wardog, { soldToUsername: "g2g", soldSetId: String(wardog._id), evenIfTaken: true }), true);
+  assert.equal(await freeRows(wardog), 0);
+});
+
+test("the reservation asks the archive, not the cached index: a sale nothing here was told about still refuses it", async () => {
+  await clean();
+  const a = await record("acct", [...free(["WARDOG"], WD), ...free(EA, WD)]);
+  await record("twinacc", free(["WARDOG"], WD));
+  await record("TwinAcc", free(EA, WD));
+  const other = await record("rlsold", [...free(["WARDOG"], WD), ...sold(["Octane Decal"], "Rocket League")]);
+  const wardog = await setOf("WARDOGS", [item("WARDOG", WD)]);
+  const opts = { soldToUsername: "g2g", soldSetId: String(wardog._id) };
+  assert.equal((await shop.availableAccountsForSet(wardog)).length, 3); // the index is cached: nothing taken
+
+  // Another process sells one Early Access drop; a scan marks the twin's redeemed. No hook fires.
+  await DropLog.updateOne({ account: a._id, itemKey: key(EA[0], WD) }, { $set: { soldAt: new Date(), soldToUsername: "some-buyer" } });
+  await DropLog.updateOne({ login: "TwinAcc", itemKey: key(EA[1], WD) }, { $set: { connected: true } });
+  // The selector's copy has not lapsed: it still offers both ...
+  const stale = await shop.availableAccountsForSet(wardog);
+  assert.deepEqual(logins(stale), ["acct", "rlsold", "twinacc"]);
+  // ... and the reservation refuses both, on what the archive says now.
+  for (const login of ["acct", "twinacc"]) {
+    assert.equal(await reserveSetOnAccount(stale.find((c) => c.login === login).accountId, wardog, opts), false, login);
+  }
+  // Sold for another game only: that is still a sale to make.
+  assert.equal(await reserveSetOnAccount(other._id, wardog, opts), true);
+
+  // Switched off, the reservation is what it was.
+  await guardOff(async () => {
+    assert.equal(await reserveSetOnAccount(a._id, wardog, opts), true);
+  });
+});
+
+test("recording what already happened is never refused: a Digiseller line retired, a listing's own account re-reserved", async () => {
+  await clean();
+  const MarketplaceListing = require("../models/MarketplaceListing");
+  const AuditFinding = require("../models/AuditFinding");
+  await Promise.all([MarketplaceListing.deleteMany({}), AuditFinding.deleteMany({})]);
+  const wardog = await setOf("WARDOGS — Beta & Launch", [item("WARDOG", WD)]);
+  const takenRows = (a) => DropLog.find({ account: a._id, itemKey: key("WARDOG", WD) }, { soldAt: 1, soldToUsername: 1 }).lean();
+
+  // Its line is already on a Digiseller product — and its Early Access drops went out elsewhere.
+  const ds = require("../utils/digisellerFulfiller");
+  const manual = await record("manualline", [...free(["WARDOG"], WD), ...sold(EA, WD)]);
+  assert.equal(await ds.retireManualAccounts(["manualline:pw"], wardog), 1);
+  assert.equal((await takenRows(manual))[0].soldToUsername, ds.DS_MANUAL_TAG);
+
+  // A live Gameflip listing carries this account, but its drops are not reserved for it.
+  const listed = await record("onlisting", [...free(["WARDOG"], WD), ...sold(EA, WD)]);
+  const listing = await MarketplaceListing.create({ set: wardog._id, marketplace: "gameflip", externalId: "gf-1", status: "active", accountId: String(listed._id), accountLogin: "onlisting" });
+  const finding = await AuditFinding.create({ type: "claim-mismatch", marketplace: "gameflip", listing: listing._id, accountId: String(listed._id), accountLogin: "onlisting", dedupeKey: "claim-mismatch:gf-1", status: "open" });
+  const fixed = await require("../utils/guardianFixes").fixFinding(String(finding._id));
+  assert.equal(fixed.action, "reserve");
+  assert.equal((await takenRows(listed))[0].soldToUsername, "gameflip");
+});
+
+test("a reservation that cannot be checked is handed back and fails loudly", async () => {
+  await clean();
+  const a = await record("acct", free(["WARDOG"], WD));
+  const wardog = await setOf("WARDOGS", [item("WARDOG", WD)]);
+  const orig = DropLog.find;
+  DropLog.find = function (query, ...rest) {
+    // Only the reservation's own look at the archive fails.
+    if (JSON.stringify(query).includes('"connected":true')) throw new Error("mongo went away");
+    return orig.call(this, query, ...rest);
+  };
+  try {
+    await assert.rejects(reserveSetOnAccount(a._id, wardog, { soldToUsername: "g2g", soldSetId: String(wardog._id) }), /mongo went away/);
+  } finally {
+    DropLog.find = orig;
+  }
+  assert.equal(await DropLog.countDocuments({ account: a._id, soldAt: null }), 1, "nothing left reserved by a claim that never completed");
 });
 
 test("the game is read from the item key, whatever its script and however the name is punctuated", () => {
@@ -350,9 +462,48 @@ test("a write this process did not make is picked up when the cached index lapse
   await DropLog.updateOne({ account: a._id, itemKey: key(EA[0], WD) }, { $set: { connected: true } });
   assert.equal(takenForGame.CACHE_MS, 30000, "the most this can lag by");
   assert.equal(await stockOf(wardog), 1);
-  takenForGame.__resetCache(); // what the lapse of CACHE_MS does
-  assert.equal(await stockOf(wardog), 0);
-  assert.deepEqual(await shop.availableAccountsForSet(wardog), []);
+  // Half a minute later the copy is too old to serve, and the archive is asked again.
+  const realNow = Date.now;
+  Date.now = () => realNow() + takenForGame.CACHE_MS + 1000;
+  try {
+    assert.equal(await stockOf(wardog), 0);
+    assert.deepEqual(await shop.availableAccountsForSet(wardog), []);
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test("whoever asks after a reservation is not handed a read that began before it", async () => {
+  await clean();
+  const a = await record("acct", [...free(["WARDOG"], WD), ...free(EA, WD)]);
+  const wardog = await setOf("WARDOGS — Beta & Launch", [item("WARDOG", WD)]);
+  const ea = await setOf("WARDOGS — Early Access 0.1", EA.map((n) => item(n, WD)));
+  const reads = { fleet: 0, accounts: 0 };
+  const orig = DropLog.aggregate;
+  let letGo;
+  DropLog.aggregate = function (pipeline, ...rest) {
+    const text = JSON.stringify(pipeline);
+    if (!text.includes('"$split"') || text.includes('"account":{"$in"')) return orig.call(this, pipeline, ...rest);
+    reads.fleet += 1;
+    if (reads.fleet > 1) return orig.call(this, pipeline, ...rest);
+    // The first fleet read is slow, and answers with what was true when it began: nothing taken.
+    return new Promise((resolve) => (letGo = () => resolve([])));
+  };
+  try {
+    const early = takenForGame.takenIndex();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(await reserveSetOnAccount(a._id, ea, { soldToUsername: "gameflip", soldSetId: String(ea._id) }), true);
+    // Asked after the reservation completed, with that read still under way.
+    const late = shop.availableAccountsForSet(wardog);
+    const answer = await Promise.race([late, new Promise((resolve) => setTimeout(() => resolve("still waiting on the old read"), 2000))]);
+    letGo();
+    await early;
+    await late;
+    assert.deepEqual(answer, [], "answered by a read of its own, begun after the reservation");
+    assert.equal(reads.fleet, 2);
+  } finally {
+    DropLog.aggregate = orig;
+  }
 });
 
 // ---------------------------------------------------------------------------

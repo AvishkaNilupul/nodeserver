@@ -31,6 +31,8 @@ function setKeys(set) {
 // leaves any of the set's keys unreserved-by-us, the partial reservation is
 // rolled back and this returns false so the caller tries the next account —
 // preserving the "no two buyers get the same drops" guarantee at drop grain.
+// The same answer is given when the account turns out to be taken for the
+// set's game by another bundle (opts.evenIfTaken skips that check).
 // Returns true when the whole set is now reserved on the account.
 async function reserveSetOnAccount(accountId, set, opts = {}) {
   // A no-claim set's stock is the no-claim farm (utils/noclaimStock.js), never
@@ -58,16 +60,42 @@ async function reserveSetOnAccount(accountId, set, opts = {}) {
     soldAt: now,
   });
   const won = keys.every((k) => reserved.includes(k));
-  if (!won) {
-    await DropLog.updateMany(
+  const undo = () =>
+    DropLog.updateMany(
       { account: accountId, itemKey: { $in: keys }, soldAt: now },
       { $set: emptyReservation() },
     );
+  if (!won) {
+    await undo();
     return false;
   }
-  // This account is now taken for the set's game: no other bundle of that game
-  // may be offered on it (utils/takenForGame.js keeps a cached index, and
-  // learns of this reservation here rather than at its next rebuild).
+  // Sold once per GAME — and this is where that is decided. The selectors
+  // already leave out an account taken for the game, but they list candidates
+  // first and reserve later: two claims for two bundles of one game can both
+  // have listed this account, and their keys do not overlap, so neither loses
+  // above. Having stamped, look at the archive: any OTHER taken drop of the
+  // game on this account means it is someone else's, and this reservation is
+  // handed back like a lost race. A caller that is recording what has already
+  // happened (a delivered unit, a code already on a platform) says so with
+  // opts.evenIfTaken — refusing would leave those drops unreserved.
+  if (!opts.evenIfTaken) {
+    let elsewhere;
+    try {
+      elsewhere = await takenForGame().takenElsewhere(accountId, set.items, {
+        soldAt: now,
+        keys,
+      });
+    } catch (err) {
+      await undo().catch(() => {});
+      throw err;
+    }
+    if (elsewhere) {
+      await undo();
+      return false;
+    }
+  }
+  // The account is now taken for the set's game; the cached index learns it
+  // here rather than at its next rebuild.
   takenForGame().noteReserved(accountId, set.items);
   // Shadow onto the account (first reservation wins) for display + rollback.
   await BotAccount.updateOne(
@@ -139,7 +167,13 @@ function takenForGame() {
   try {
     return require("./takenForGame");
   } catch {
-    return { noteReserved() {}, async noteReleased() {} };
+    return {
+      noteReserved() {},
+      async noteReleased() {},
+      async takenElsewhere() {
+        return false;
+      },
+    };
   }
 }
 

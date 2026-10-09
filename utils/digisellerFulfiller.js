@@ -114,6 +114,9 @@ async function retireManualAccounts(accountLines, set) {
     const ok = await reserveSetOnAccount(a._id, set, {
       soldToUsername: DS_MANUAL_TAG,
       soldSetId: String(set._id),
+      // The line is already on the platform: retire its drops whatever else
+      // the account is committed to for the game (utils/takenForGame.js).
+      evenIfTaken: true,
     });
     if (ok) n++;
   }

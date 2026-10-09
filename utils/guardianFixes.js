@@ -295,6 +295,9 @@ async function fixReserve(f, listing) {
   const ok = await reserveSetOnAccount(f.accountId, set, {
     soldToUsername: tag,
     soldSetId: String(set._id),
+    // The listing already carries this account: this records that, whatever
+    // else the account is committed to for the game (utils/takenForGame.js).
+    evenIfTaken: true,
   });
   if (ok) {
     return (

@@ -1131,10 +1131,16 @@ async function deliveredAfterRelease(offer, e, orderId, at, opts, out) {
       result = "NOT re-reserved: its DropSet is missing";
     } else {
       try {
+        // The buyer already has it: this records the sale, whatever else the
+        // account is committed to for the game (utils/takenForGame.js).
         rereserved = !!(await deps.dropReservation.reserveSetOnAccount(
           id,
           set,
-          { soldToUsername: offer.market, soldSetId: String(set._id) },
+          {
+            soldToUsername: offer.market,
+            soldSetId: String(set._id),
+            evenIfTaken: true,
+          },
         ));
         result = rereserved
           ? "re-reserved for this set"

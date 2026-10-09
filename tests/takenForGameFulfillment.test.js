@@ -21,6 +21,7 @@ const BotAccount = require("../models/BotAccount");
 const DropLog = require("../models/DropLog");
 const DropSet = require("../models/DropSet");
 const takenForGame = require("../utils/takenForGame");
+const settings = require("../utils/settings");
 const dropArchiveRoutes = require("../routes/dropArchiveRoutes");
 const shop = require("../routes/shopRoutes");
 
@@ -102,4 +103,16 @@ test("an account taken for the set's game is held, not in stock — the same num
   // The Shop's own count, and what a claim would actually be offered.
   assert.equal((await shop.stockForSets([set.toObject()])).get(String(set._id)).stock, body.bundlesAvailable);
   assert.equal((await shop.availableAccountsForSet(set.toObject())).length, body.bundlesAvailable);
+
+  // Switched off, the page reads as it did before — and still agrees with the Shop.
+  const orig = settings.getAutoFarm;
+  settings.getAutoFarm = () => ({ ...orig(), sameGameSaleGuard: false });
+  try {
+    const off = await (await fetch(baseUrl + "/drops-archive/sets/" + set._id + "/fulfillment", { headers: { cookie } })).json();
+    assert.equal(off.bundlesAvailable, 3);
+    assert.equal(off.bundlesHeld, 0);
+    assert.equal((await shop.stockForSets([set.toObject()])).get(String(set._id)).stock, 3);
+  } finally {
+    settings.getAutoFarm = orig;
+  }
 });
