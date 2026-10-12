@@ -749,14 +749,22 @@
       // tab's heading — switching to "Rent-farm buffer" while the API was down
       // showed the Sold rows, labelled as the buffer. Wrong data under a
       // confident heading is worse than no data.
-      if (reset && list) list.innerHTML = '<div class="empty">Loading…</div>';
+      // The count goes with the rows. Left for a successful load to zero, it
+      // still counted the PREVIOUS tab's rows when a tab switch failed, so the
+      // failure was not said in the list (below) and this card stayed up.
+      if (reset && list) {
+        list.innerHTML = '<div class="empty">Loading…</div>';
+        state.count = 0;
+      }
       try {
         var url = "/api/market-console/" + encodeURIComponent(state.market) + "/" +
           encodeURIComponent(state.tab) + "?limit=25" +
           (state.cursor ? "&cursor=" + encodeURIComponent(state.cursor) : "");
         var j = await api(url);
-        // Already cleared before the fetch on a reset — see below.
-        if (reset) { state.count = 0; }
+        // No row is on the screen yet: what the list holds is the "Loading…"
+        // card from above, or the error a failed first page left. Take it
+        // away — appended to, it sat above the first row of every tab.
+        if (!state.count) list.innerHTML = "";
         var bb = document.getElementById("basisbar");
         if (bb && j.basis) bb.textContent = j.basis;
         var html = j.items.map(RENDER[state.tab]).join("");
