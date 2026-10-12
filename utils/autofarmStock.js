@@ -1280,6 +1280,118 @@ async function writeSaleSignal(d, ledger, bot) {
   }
 }
 
+// A sale of an auto-farm account that was REFUNDED after it was booked. Its
+// ledger has been taken off the books as a sale already (utils/noclaimStock
+// .refundSale: `reason`, a refund's, is its note now); nothing here releases
+// anything. What retirePending writes about a sale is put right:
+//   - WHO SPEAKS is decided by its once-only marker (writeSaleSignal), in one
+//     write each way, so the owner hears of it exactly once whoever gets there
+//     first. No marker yet: nothing was announced — it is written here, as a
+//     refund's, the owner is told "RETIRED, not sold", and retirePending then
+//     finds it and says nothing. A marker written for the SALE (the "SOLD"
+//     message went out with it): it is turned into a refund's, once, and the
+//     owner is told that sale was refunded.
+//     Either way the marker ends up counted nowhere and at no price.
+//   - the pool note retirePending left says the refund's words.
+// Returns { told: "" | "retired" | "refunded", pool }. Never throws.
+const REFUND_MARK = "refunded";
+async function correctRefundedSale(ledger, reason, { was = {}, deps } = {}) {
+  const d = deps || defaultDeps();
+  const out = { told: "", pool: false };
+  if (!ledger || ledger.farm !== FARM || !/login was seen/i.test(str(reason))) return out;
+  const login = str(ledger.login);
+  const game = str(ledger.game).trim();
+  const market = str(was.market || ledger.soldMarket || ledger.market);
+  const price = Math.max(0, Number(was.priceUsd) || 0);
+  try {
+    // No game, no marker: retirePending announces nothing for such a ledger
+    // either (writeSaleSignal).
+    if (game) {
+      const key = "afstock:" + String(ledger._id);
+      const made = await d.SaleSignal.updateOne(
+        { dedupeKey: key },
+        {
+          $setOnInsert: {
+            game,
+            gameKey: game.toLowerCase(),
+            itemKey: "",
+            name: REFUND_MARK,
+            login,
+            account: null,
+            source: "drop_reserved",
+            marketplace: market,
+            priceUsd: 0,
+            bulk: false,
+            at: new Date(),
+          },
+        },
+        { upsert: true },
+      );
+      if (made && (made.upsertedCount || made.upsertedId)) {
+        out.told = "retired";
+      } else {
+        const turned = await d.SaleSignal.updateOne(
+          { dedupeKey: key, name: { $ne: REFUND_MARK } },
+          { $set: { name: REFUND_MARK, source: "drop_reserved", priceUsd: 0 } },
+        );
+        if (turned && (turned.modifiedCount || turned.nModified)) out.told = "refunded";
+      }
+    }
+  } catch (e) {
+    console.error("autofarmStock: marker of a refunded sale (" + login + ") not corrected:", e && e.message);
+  }
+  try {
+    const pool = ledger.poolAccountId
+      ? await d.AvailableAccount.findById(ledger.poolAccountId, { status: 1, claimedNote: 1 }).lean()
+      : null;
+    const note = str(pool && pool.claimedNote);
+    const mine = "spent — " + SPENT_LABEL + " (";
+    if (pool && pool.status === "claimed" && note.startsWith(mine) && !/login was seen/i.test(note)) {
+      const r = await d.AvailableAccount.updateOne(
+        { _id: pool._id, status: "claimed", claimedNote: note },
+        { $set: { claimedNote: (mine + str(reason) + ")").slice(0, 200) } },
+      );
+      out.pool = !!(r && (r.modifiedCount || r.nModified));
+    }
+  } catch (e) {
+    console.error("autofarmStock: pool note of a refunded sale (" + login + ") not corrected:", e && e.message);
+  }
+  if (!out.told) return out;
+  try {
+    Promise.resolve(
+      d.sendTelegram(
+        out.told === "retired"
+          ? "⚠️ RETIRED, not sold (auto-farm unclaimed stock)\n\n" + (login || "?") +
+              "\nGame: " + (game || "?") +
+              "\nMarket: " + (market || "?") +
+              "\nReason: " + str(reason)
+          : "↩️ REFUNDED — not a sale after all (auto-farm unclaimed stock)\n\n" + (login || "?") +
+              "\nGame: " + (game || "?") +
+              "\nMarket: " + (market || "?") +
+              "\nIt was booked as SOLD (" + (str(was.note) || "a sale") + (price ? ", $" + price.toFixed(2) : "") +
+              "). That sale was refunded: it is off the books as a sale.\nThe account stays retired — its " +
+              "login was seen — and is never sold again.\nReason: " + str(reason),
+      ),
+    ).catch((e) => console.error("autofarmStock: refund notify error:", e && e.message));
+  } catch (e) {
+    console.error("autofarmStock: refund notify error:", e && e.message);
+  }
+  await Promise.resolve(
+    d.logEvent({
+      category: "noclaim_shop",
+      action: "autofarm_sale_refunded",
+      actor: "autofarmStock",
+      severity: "warn",
+      subject: login,
+      game,
+      detail:
+        "auto-farm account's sale (" + (str(was.note) || "a sale") + (price ? ", $" + price.toFixed(2) : "") +
+        ") was refunded — off the books as a sale, retired instead: " + str(reason),
+    }),
+  ).catch(() => {});
+  return out;
+}
+
 // ---------------------------------------------------------------------------
 // THE UNCLAIMED ERA — which accounts the auto-farm farms, and how many
 // (docs/UNCLAIMED-SELLING-PLAN.md, Stage 3; switch autoFarm.unclaimedEra,
@@ -1517,6 +1629,7 @@ module.exports = {
   releaseLeftovers,
   releaseForPool,
   retirePending,
+  correctRefundedSale,
   PENDING_NOTE,
   // vault markets
   VAULT_MARKETS,

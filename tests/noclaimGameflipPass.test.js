@@ -70,6 +70,9 @@ const FLEET_DIR = "/home/ubuntu/twitchbot-noclaim/bots";
 const fleetPath = (id) => FLEET_DIR + "/" + id + "/Configuration/config.json";
 const fleetId = (file) => String(file).slice(FLEET_DIR.length + 1).split("/")[0];
 const fleetWrites = [];
+// Run once, in the middle of the next config write: whatever lands while a
+// clean-up is at work on the bot host.
+let onFleetWrite = null;
 function fleetAdd(botId, user, game = "Overwatch") {
   if (!fleet.has(botId)) fleet.set(botId, { FavouriteGames: [game], TwitchSettings: { TwitchUsers: [] } });
   fleet.get(botId).TwitchSettings.TwitchUsers.push(user);
@@ -98,8 +101,15 @@ const real = {
   guardedWriteScript: hosts.guardedWriteScript,
   attachListing: ncs.attachListing,
   markSold: ncs.markSold,
+  refundSale: ncs.refundSale,
   inventoryForCandidate: ual.inventoryForCandidate,
+  gameflipRefundedOrders: mp.gameflipRefundedOrders,
 };
+
+// Gameflip's REFUNDED orders ("rescinded"), by listing id: what the refund
+// watch reads. `refundRead` counts the reads and can make one fail.
+const refunded = [];
+const refundRead = { n: 0, fails: null, found: null };
 
 function http(status, message) {
   const e = new Error(message);
@@ -135,6 +145,14 @@ test.before(async () => {
     if (st && typeof st === "object") return st;
     return { status: st, expiration: null, expired: st === "expired" };
   };
+  mp.gameflipRefundedOrders = async () => {
+    refundRead.n++;
+    if (refundRead.fails) throw refundRead.fails;
+    return {
+      orders: refunded.map((listingId) => ({ listingId, settled: new Date().toISOString(), updated: new Date().toISOString(), priceUsd: 0 })),
+      found: refundRead.found == null ? refunded.length : refundRead.found,
+    };
+  };
   // The pass with nothing but its Gameflip steps doing work: no live Twitch
   // re-checks, no top-up, the lister off — and no bot host is ever read (the
   // park and the sold clean-up have their own tests; the real park is run
@@ -152,6 +170,11 @@ test.before(async () => {
     if (s.startsWith("WRITE ")) {
       fleet.set(fleetId(s.slice(6)), JSON.parse(input));
       fleetWrites.push(fleetId(s.slice(6)));
+      if (onFleetWrite) {
+        const landing = onFleetWrite;
+        onFleetWrite = null;
+        await landing();
+      }
       return { stdout: "" };
     }
     if (s.startsWith("ls -1d ")) return { stdout: [...fleet.keys()].map(fleetPath).join("\n") };
@@ -173,6 +196,7 @@ test.after(async () => {
   mp.gameflipEndListing = real.gameflipEndListing;
   mp.gameflipListingIdsByStatus = real.gameflipListingIdsByStatus;
   mp.gameflipListingState = real.gameflipListingState;
+  mp.gameflipRefundedOrders = real.gameflipRefundedOrders;
   settings.getNoclaimShopSettings = real.getNoclaimShopSettings;
   settings.getAutoFarm = real.getAutoFarm;
   afs.parkHeld = real.parkHeld;
@@ -184,6 +208,7 @@ test.after(async () => {
   hosts.guardedWriteScript = real.guardedWriteScript;
   ncs.attachListing = real.attachListing;
   ncs.markSold = real.markSold;
+  ncs.refundSale = real.refundSale;
   ual.inventoryForCandidate = real.inventoryForCandidate;
   telegram.sendTelegram = realSendTelegram;
   // logEvent writes are not awaited by the modules; let them land.
@@ -199,6 +224,10 @@ test.beforeEach(async () => {
   endMode = "ok";
   fleet.clear();
   fleetWrites.length = 0;
+  onFleetWrite = null;
+  refunded.length = 0;
+  Object.assign(refundRead, { n: 0, fails: null, found: null });
+  nl.resetClocks(); // the pass's in-memory clocks (refund watch, spent listings)
   told.length = 0;
   gf.resetRenewalAlert(); // the watcher's "said once" latches
   await Promise.all([
@@ -1872,4 +1901,1420 @@ test("fleet, FAILED PUBLISH: a refund the pass finds on the leftover listing is 
   assert.equal(row.status, "removed", "the row is not called sold");
   assert.ok(row.units[0].deliveredAt);
   assert.equal(await SaleSignal.countDocuments({ login: u.login }), 0, "a refund is not demand");
+});
+
+// ---------------------------------------------------------------------------
+// What Gameflip really does (read 2026-10-12 from its own order records and
+// from production's rows — utils/marketplaces.gameflipRefundedOrders has it):
+//   - an order settles 60 seconds after it is placed, and the listing reads
+//     "sold" from then on, for good;
+//   - a REFUND shows on the ORDER ("rescinded"), never on the listing;
+//   - a listing that reads "cancelled" has never been seen.
+// The sections below are what follows from that.
+// ---------------------------------------------------------------------------
+
+const SOLD_WHY = "buyer claimed a listed drop";
+const minutesAgo = (n) => new Date(Date.now() - n * 60 * 1000);
+
+// One lifecycle pass with the health step on. The live read of each login in
+// `claimed` finds the listed drop CLAIMED (whoever holds the login used it);
+// every other account still holds its bundle.
+async function passWithHealth(claimed) {
+  const quiet = settings.getNoclaimShopSettings;
+  settings.getNoclaimShopSettings = () => ({ ...quiet(), healthPerPass: 20 });
+  ual.inventoryForCandidate = async (cand) => {
+    const used = claimed.includes(cand.login);
+    return {
+      login: cand.login,
+      sellable: used ? [] : [{ name: "A", game: cand.game, itemKey: "a|" + String(cand.game).toLowerCase() }],
+      inv: { inProgress: [{ name: "A", game: cand.game, claimed: used, percent: 100 }], drops: [] },
+    };
+  };
+  try {
+    return await nl.runPass();
+  } finally {
+    settings.getNoclaimShopSettings = quiet;
+    ual.inventoryForCandidate = real.inventoryForCandidate;
+  }
+}
+
+// The settings the refund watch reads, with the fleet's game named for the
+// demand model. `watch: false` = the switch as it ships.
+async function withWatch(fn, { watch = true, ...extra } = {}) {
+  const quiet = settings.getAutoFarm;
+  settings.getAutoFarm = () => ({ noClaimGames: ["overwatch"], ...(watch ? { gameflipRefundWatch: true } : {}), ...extra });
+  try {
+    return await fn();
+  } finally {
+    settings.getAutoFarm = quiet;
+  }
+}
+
+// The chain's next unit, counted (the file's stub publishes nothing).
+async function countingSuccessors(fn) {
+  const quiet = gf.relistNoclaimSuccessor;
+  const asked = [];
+  gf.relistNoclaimSuccessor = async (row) => {
+    asked.push(String(row.externalId));
+    return null;
+  };
+  try {
+    return await fn(asked);
+  } finally {
+    gf.relistNoclaimSuccessor = quiet;
+  }
+}
+
+const about = (u) => told.filter((m) => m.includes(u.login));
+const said = (u, prefix) => about(u).filter((m) => m.startsWith(prefix));
+const fleetCand = (u) => [{ source: "noclaim", clientSecret: u.secret, login: u.login, twitchId: "", game: "Overwatch", botId: "7" }];
+const overwatchSales = async () => {
+  const ev = await farmDemand.saleEvidenceByBucket({ days: 30 });
+  return { units: [...(ev.units.get("overwatch") || new Map()).keys()].sort(), undated: ev.undated.get("overwatch") || 0 };
+};
+const overwatchLine = async () =>
+  (await require("../routes/unclaimedAutoRoutes").gamesSummary()).games.find((g) => g.game === "overwatch");
+// A row's last write, moved back: the lifecycle pass leaves a row alone for a
+// few minutes after its unit closed (the sale watcher settles most of them).
+const settled = (u, minutes = 5) =>
+  MarketplaceListing.collection.updateOne({ _id: u.listing._id }, { $set: { updatedAt: minutesAgo(minutes) } });
+
+// ---------------------------------------------------------------------------
+// A listed drop claimed BEFORE the Gameflip listing sold
+// ---------------------------------------------------------------------------
+
+test("the task's own sequence — a buyer on the listing, a listed drop claimed, then Gameflip calls it cancelled: at no point a sale; retired, said once and as what it is", async () => {
+  await withNoClaimGames(["overwatch"], async () => {
+    const u = await fleetUnit();
+    // The control: a unit that really sold, through the very same paths.
+    const bought = await fleetUnit();
+    gameflip.set(bought.ext, "sold");
+    await gf.syncOnce();
+    assert.equal(await ncs.spendPending({ limit: 10 }), 1);
+    told.length = 0;
+
+    gameflip.set(u.ext, "sale_pending"); // a buyer is on it
+    await gf.syncOnce();
+    assert.equal((await rowNow(u)).status, "active", "not sold yet: the row stays on sale in our books");
+    // The health step finds its listed drop claimed. It used to book a sale at
+    // the listing's price here; now Gameflip is asked, and a buyer in the
+    // middle of paying is left to become a sale (the watcher's) or not.
+    let out = await passWithHealth([u.login]);
+    assert.deepEqual(out.errors, []);
+    assert.equal(out.health.sold, 0);
+    assert.ok(calls.status.includes(u.ext), "Gameflip was asked");
+    assert.equal((await ledgerNow(u)).status, "manual");
+    assert.equal((await rowNow(u)).units[0].orderId, "");
+    assert.equal((await rowNow(u)).units[0].deliveredAt, null);
+    assert.deepEqual(calls.end, [], "a listing a buyer is paying for is never deleted");
+    assert.deepEqual(await overwatchSales(), { units: [bought.login], undated: 0 });
+    assert.deepEqual(about(u), []);
+
+    gameflip.set(u.ext, "cancelled"); // …and refunded
+    await gf.syncOnce();
+    let led = await ledgerNow(u);
+    assert.ok(led, "never released");
+    assert.equal(led.status, "sold", "the status no claim can take an account from");
+    assert.equal(led.note, nl.BURNED_REASON);
+    assert.equal(led.soldPriceUsd, 0);
+    assert.equal(ual.archiveStatus(led), "retired");
+    const row = await rowNow(u);
+    assert.equal(row.status, "removed", "nobody bought it: the row is not called sold");
+    assert.equal(row.units[0].orderId, "gameflip-cancelled");
+    assert.ok(row.units[0].deliveredAt);
+    assert.equal(await ncs.releaseClaim([u.led._id], { reason: "released by hand", listingGone: true }), 0);
+
+    // Its farm's post-sale pass: out of its bot, and said as what it is.
+    out = await nl.runPass();
+    assert.deepEqual(out.errors, []);
+    assert.equal(out.spend, 1);
+    assert.ok(!fleetLogins("7").includes(u.login));
+    assert.deepEqual(about(u), [
+      "⚠️ RETIRED, not sold (manual no-claim listing)\n\n" + u.login + "\nGame: Overwatch\nSource: noclaim\nReason: " + nl.BURNED_REASON,
+    ]);
+    const view = await spentViewOf(u);
+    assert.equal(view.sold, false);
+    assert.equal(view.soldWhy, "retired, not sold — manual no-claim listing: " + nl.BURNED_REASON);
+
+    // Nothing counts it: the demand model, the owner's counters.
+    assert.deepEqual(await overwatchSales(), { units: [bought.login], undated: 0 });
+    assert.equal((await farmDemand.timeToSaleByBucket({ days: 90 })).get("overwatch").n, 1);
+    const line = await overwatchLine();
+    assert.deepEqual(line.sold30, { n: 1, usd: 1.49 });
+    assert.deepEqual(line.sold7, { n: 1, usd: 1.49 });
+    assert.equal((await require("../utils/marketResearch").unclaimedStats("Overwatch")).overwatch.sold, 1);
+    assert.equal(await SaleSignal.countDocuments({ login: u.login }), 0);
+    led = await ledgerNow(u);
+    assert.equal(led.note, nl.BURNED_REASON);
+  });
+});
+
+test("fleet, a listed drop claimed while the Gameflip listing is still ON SALE: somebody else has the login — the account is retired, the listing comes down, and it is never a sale", async () => {
+  await withNoClaimGames(["overwatch"], () =>
+    countingSuccessors(async (successors) => {
+      const u = await fleetUnit({ row: { qtyRemaining: 4 } });
+      const healthy = await fleetUnit(); // an ordinary unit: untouched
+      const out = await passWithHealth([u.login]);
+      assert.deepEqual(out.errors, []);
+      assert.equal(out.health.sold, 0, "not a sale");
+      assert.equal(out.health.used, 1);
+      assert.equal(out.health.takenDown, 1);
+      assert.equal(out.health.ok, 1);
+
+      // The ledger: closed like a sale, at no price, in the words of a retirement.
+      let led = await ledgerNow(u);
+      assert.ok(led, "never released");
+      assert.equal(led.status, "sold");
+      assert.equal(led.note, nl.USED_REASON);
+      assert.match(nl.USED_REASON, /login was seen/, "what every reader of a sold ledger tells 'not a sale' by");
+      assert.equal(led.soldPriceUsd, 0);
+      assert.equal(led.soldMarket, "gameflip");
+      assert.ok(led.manualDeliveredAt, "what hands it to its farm's post-sale pass");
+      assert.equal(ual.archiveStatus(led), "retired");
+      // The listing: taken down for real, and its row says why.
+      const row = await rowNow(u);
+      assert.equal(row.status, "delisted");
+      assert.equal(row.lastError, nl.USED_STAMP);
+      assert.equal(row.units[0].orderId, "gameflip-cancelled", "no delivery, no revenue");
+      assert.ok(row.units[0].deliveredAt);
+      assert.deepEqual(calls.end, [[u.ext, "onsale"]]);
+      assert.equal(gameflip.has(u.ext), false, "Gameflip no longer has it");
+      assert.deepEqual(successors, [u.ext], "the chain lists its next unit: this one never sold");
+      assert.equal(await ncs.releaseClaim([u.led._id], { reason: "released by hand", listingGone: true }), 0);
+      assert.equal(await SaleSignal.countDocuments({}), 0);
+      assert.deepEqual(told, [], "the pass that found it announces nothing — least of all a sale");
+      // The activity log says what it was — not "a sale was cancelled".
+      await new Promise((r) => setTimeout(r, 150)); // logEvent writes are not awaited
+      const found = await SystemEvent.findOne({ action: "used_before_sold", subject: u.login }).lean();
+      assert.ok(found && found.detail.includes("was still unsold (onsale)"));
+      const retiredAs = await SystemEvent.findOne({ action: "unit_burned", subject: u.login }).lean();
+      assert.match(retiredAs.detail, /^a listed drop was claimed before its Gameflip listing \S+ sold — somebody has the login/);
+      assert.equal(await SystemEvent.countDocuments({ action: "buyer_claimed" }), 0);
+
+      // Its farm's post-sale pass, next: out of its bot, said as what it is.
+      const next = await nl.runPass();
+      assert.deepEqual(next.errors, []);
+      assert.equal(next.spend, 1);
+      assert.deepEqual(fleetLogins("7"), [healthy.login]);
+      assert.deepEqual(told, [
+        "⚠️ RETIRED, not sold (manual no-claim listing)\n\n" + u.login + "\nGame: Overwatch\nSource: noclaim\nReason: " + nl.USED_REASON,
+      ]);
+      const view = await spentViewOf(u);
+      assert.equal(view.sold, false);
+      assert.equal(view.soldWhy, "retired, not sold — manual no-claim listing: " + nl.USED_REASON);
+      const pool = await poolNow(u);
+      assert.equal(pool.claimedNote, "spent — manual no-claim listing (" + nl.USED_REASON + ")");
+      assert.equal(ncs.poolBlockReason(pool, ["overwatch"]), "sold for this game", "never stock again");
+      // Nobody counts it.
+      assert.deepEqual(await overwatchSales(), { units: [], undated: 0 });
+      assert.deepEqual((await overwatchLine()).sold30, { n: 0, usd: 0 });
+      // The healthy unit is what it was.
+      assert.equal((await ledgerNow(healthy)).status, "manual");
+      assert.equal((await rowNow(healthy)).status, "active");
+      led = await ledgerNow(u);
+      assert.ok(led.manualSpentAt);
+      // Once.
+      told.length = 0;
+      await gf.syncOnce();
+      await nl.runPass();
+      assert.deepEqual(told, []);
+      assert.deepEqual(calls.end, [[u.ext, "onsale"]]);
+    }),
+  );
+});
+
+test("fleet, a listed drop claimed: Gameflip's own answer decides — SOLD is the watcher's sale at its price, a buyer still paying is waited for, no answer books nothing", async () => {
+  await withNoClaimGames(["overwatch"], async () => {
+    // 1. It sold there and the watcher has not looked yet: this listing's buyer after all.
+    const bought = await fleetUnit();
+    gameflip.set(bought.ext, "sold");
+    let out = await passWithHealth([bought.login]);
+    assert.deepEqual(out.errors, []);
+    assert.equal(out.health.used || 0, 0);
+    assert.equal((await ledgerNow(bought)).status, "manual", "nothing booked by the health step");
+    assert.equal((await rowNow(bought)).units[0].orderId, "");
+    assert.deepEqual(calls.end, []);
+    await gf.syncOnce();
+    let led = await ledgerNow(bought);
+    assert.equal(led.status, "sold");
+    assert.equal(led.note, "gameflip sale");
+    assert.equal(led.soldPriceUsd, 1.49, "a real sale, at its price");
+    assert.equal((await rowNow(bought)).status, "sold");
+    assert.deepEqual((await overwatchSales()).units, [bought.login]);
+
+    // 2. A buyer is paying this minute: nothing is touched…
+    const paying = await fleetUnit();
+    gameflip.set(paying.ext, "sale_pending");
+    out = await passWithHealth([paying.login]);
+    assert.deepEqual(out.errors, []);
+    assert.equal((await ledgerNow(paying)).status, "manual");
+    assert.deepEqual(calls.end, []);
+    // …the payment fails, Gameflip puts the listing back on sale, and the next pass takes it down.
+    gameflip.set(paying.ext, "onsale");
+    out = await passWithHealth([paying.login]);
+    assert.equal(out.health.used, 1);
+    assert.equal((await ledgerNow(paying)).note, nl.USED_REASON);
+    assert.equal((await rowNow(paying)).status, "delisted");
+    assert.deepEqual(calls.end, [[paying.ext, "onsale"]]);
+
+    // 3. Gameflip will not say (its limiter): nothing booked, nothing touched — and it is said.
+    const unread = await fleetUnit();
+    gameflip.set(unread.ext, http(429, "Gameflip listing status: Too many attempts - Retry later"));
+    out = await passWithHealth([unread.login]);
+    assert.deepEqual(out.errors, [
+      "claimed " + unread.login + ": a listed drop was claimed, but Gameflip would not say whether its listing sold — nothing booked, asked again next pass",
+    ]);
+    assert.equal((await ledgerNow(unread)).status, "manual");
+    assert.equal((await rowNow(unread)).status, "active");
+    assert.equal((await rowNow(unread)).units[0].orderId, "");
+    // It answers again: handled on that pass.
+    gameflip.set(unread.ext, "onsale");
+    out = await passWithHealth([unread.login]);
+    assert.deepEqual(out.errors, []);
+    assert.equal((await ledgerNow(unread)).note, nl.USED_REASON);
+    assert.equal((await rowNow(unread)).status, "delisted");
+  });
+});
+
+test("fleet: a drop of the listed NAME is claimed but the account still holds the whole bundle unclaimed — nothing on sale was used, so nothing is retired and Gameflip is not asked", async () => {
+  const u = await fleetUnit();
+  const quiet = settings.getNoclaimShopSettings;
+  settings.getNoclaimShopSettings = () => ({ ...quiet(), healthPerPass: 20 });
+  ual.inventoryForCandidate = async (cand) => ({
+    login: cand.login,
+    sellable: [{ name: "A", game: cand.game, itemKey: "a|overwatch" }],
+    // An older drop of the same name, claimed long ago, beside the one on sale.
+    inv: { inProgress: [{ name: "A", game: cand.game, claimed: true, percent: 100 }, { name: "A", game: cand.game, claimed: false, percent: 100 }], drops: [] },
+  });
+  let out;
+  try {
+    out = await nl.runPass();
+  } finally {
+    settings.getNoclaimShopSettings = quiet;
+    ual.inventoryForCandidate = real.inventoryForCandidate;
+  }
+  assert.deepEqual(out.errors, []);
+  assert.equal(out.health.ok, 1);
+  assert.equal(out.health.used || 0, 0);
+  assert.deepEqual(calls.status, []);
+  assert.deepEqual(calls.end, []);
+  assert.equal((await ledgerNow(u)).status, "manual");
+  assert.equal((await rowNow(u)).status, "active");
+  assert.equal((await rowNow(u)).units[0].orderId, "");
+});
+
+test("fleet, claimed before it sold and the take-down will not take: the account is retired at once, the listing is tried again every pass, and one that stays up is said out loud — once", async () => {
+  await countingSuccessors(async (successors) => {
+    const u = await fleetUnit();
+    endMode = "swallow"; // Gameflip answers and changes nothing
+    let out = await passWithHealth([u.login]);
+    assert.deepEqual(out.errors, ["claimed " + u.login + ": gameflip listing is onsale after the take-down — tried again next pass"]);
+    let led = await ledgerNow(u);
+    assert.equal(led.status, "sold", "retired whatever becomes of the listing");
+    assert.equal(led.note, nl.USED_REASON);
+    let row = await rowNow(u);
+    assert.equal(row.status, "active", "still up, and our books say so");
+    assert.equal(row.units[0].orderId, "gameflip-cancelled");
+    assert.equal(row.lastError, nl.USED_STAMP);
+    assert.deepEqual(successors, [], "no successor while the listing is still up");
+    assert.equal(gameflip.get(u.ext), "onsale");
+
+    // The next passes: the health step has nothing to read (the ledger is
+    // closed); the row has nothing left to sell, so its listing is tried again.
+    await settled(u);
+    const realNow = Date.now;
+    const t0 = realNow();
+    try {
+      out = await nl.runPass();
+      assert.deepEqual(out.spent, { due: 1, removed: 0 });
+      assert.deepEqual(out.errors, ["spent " + u.ext + ": gameflip listing is onsale after the take-down — tried again next pass"]);
+      assert.equal(said(u, "⚠️ A Gameflip listing with nothing left to sell").length, 0, "not yet: it may still clear by itself");
+      Date.now = () => t0 + 31 * 60 * 1000;
+      await nl.runPass();
+      await nl.runPass();
+      const up = said(u, "⚠️ A Gameflip listing with nothing left to sell is still UP");
+      assert.equal(up.length, 1, "once");
+      assert.ok(up[0].includes(u.login + ": listing " + u.ext));
+      assert.ok(up[0].includes("A buyer can still pay for it."));
+    } finally {
+      Date.now = realNow;
+    }
+    assert.equal((await rowNow(u)).status, "active");
+    // The limiter lets go.
+    endMode = "ok";
+    out = await nl.runPass();
+    assert.deepEqual(out.spent, { due: 1, removed: 1 });
+    assert.deepEqual(out.errors, []);
+    row = await rowNow(u);
+    assert.equal(row.status, "delisted");
+    assert.equal(row.lastError, nl.USED_STAMP);
+    assert.equal(gameflip.has(u.ext), false);
+    assert.deepEqual(successors, [u.ext]);
+    led = await ledgerNow(u);
+    assert.equal(led.note, nl.USED_REASON);
+    out = await nl.runPass();
+    assert.deepEqual(out.spent, { due: 0, removed: 0 });
+  });
+});
+
+test("fleet, claimed before it sold and its ledger will not close: on record on the row at once — never released, whoever asks — said after half an hour, and closed in the right words the pass the write lands", async () => {
+  const u = await fleetUnit();
+  ncs.markSold = async () => 0;
+  let out;
+  const realNow = Date.now;
+  const t0 = realNow();
+  try {
+    out = await passWithHealth([u.login]);
+    out = await nl.runPass(); // the pass finds it waiting
+    assert.deepEqual(out.refunds, { booked: 0, waiting: 1 });
+    assert.deepEqual(told, [], "one failed pass is not worth a message");
+    // Still failing half an hour on: said once, as what it is — not "a refunded sale".
+    Date.now = () => t0 + 31 * 60 * 1000;
+    await nl.runPass();
+    await nl.runPass();
+    assert.equal(told.length, 1);
+    assert.ok(told[0].startsWith("⚠️ A used account is still not booked as retired\n\n" + u.login + " (Overwatch): a listed drop of it was claimed before its Gameflip listing " + u.ext + " sold — somebody has its login — but for "));
+    assert.ok(told[0].includes("(its ledger could not be written)"));
+    told.length = 0;
+  } finally {
+    Date.now = realNow;
+    ncs.markSold = real.markSold;
+  }
+  let row = await rowNow(u);
+  assert.equal(row.units[0].orderId, "gameflip-cancelled", "on record: seen…");
+  assert.equal(row.units[0].deliveredAt, null, "…and still to be booked");
+  assert.equal(row.lastError, nl.USED_STAMP);
+  assert.equal(row.status, "delisted", "the listing came down all the same");
+  assert.equal(gameflip.has(u.ext), false);
+  assert.equal((await ledgerNow(u)).status, "manual");
+  // The listing is gone on Gameflip, which is what hands an account back — and it is not handed back.
+  assert.equal(await ncs.releaseClaim([u.led._id], { reason: "listing delisted", listingGone: true }), 0);
+  assert.equal(await ncs.refundSeenFor(await ledgerNow(u)), true);
+  assert.equal((await ledgerNow(u)).status, "manual");
+  // The write lands: closed by the pass, as what it is — nobody bought it, so not "sale cancelled".
+  out = await nl.runPass();
+  assert.deepEqual(out.refunds, { booked: 1, waiting: 0 });
+  const led = await ledgerNow(u);
+  assert.equal(led.status, "sold");
+  assert.equal(led.note, nl.USED_REASON);
+  assert.equal(led.soldPriceUsd, 0);
+  row = await rowNow(u);
+  assert.ok(row.units[0].deliveredAt);
+  assert.equal(out.spend, 1, "and the same pass takes it out of its bot");
+  assert.match(about(u)[0], /^⚠️ RETIRED, not sold \(manual no-claim listing\)/);
+  assert.ok(about(u)[0].endsWith("Reason: " + nl.USED_REASON));
+});
+
+test("auto-farm, a listed drop claimed while its Gameflip unit is still on sale: retired by its own clean-up's words, never back in stock, the listing down", async () => {
+  await countingSuccessors(async (successors) => {
+    const u = await heldUnit({ goneInHours: 100 });
+    const out = await passWithHealth([u.login]);
+    assert.deepEqual(out.errors, []);
+    assert.equal(out.health.used, 1);
+    let led = await ledgerNow(u);
+    assert.equal(led.status, "sold");
+    assert.equal(led.note, nl.USED_REASON);
+    assert.equal(led.soldPriceUsd, 0);
+    assert.equal((await rowNow(u)).status, "delisted");
+    assert.deepEqual(calls.end, [[u.ext, "onsale"]]);
+    assert.deepEqual(successors, [u.ext]);
+    await assertNotStock(u);
+    assert.deepEqual(told, []);
+    // The auto-farm's own post-sale pass.
+    const r = await farmCleanup();
+    assert.deepEqual(r.errors, []);
+    assert.equal(r.retired, 1);
+    assert.deepEqual(told, [
+      "⚠️ RETIRED, not sold (auto-farm unclaimed stock)\n\n" + u.login + "\nGame: Brawlhalla\nMarket: gameflip\nReason: " + nl.USED_REASON,
+    ]);
+    assert.equal((await poolNow(u)).claimedNote, "spent — auto-farm unclaimed sale (" + nl.USED_REASON + ")");
+    assert.equal((await markerOf(u)).source, "drop_reserved", "counted by nothing");
+    assert.equal(await SaleSignal.countDocuments({ source: "listing_sold" }), 0);
+    led = await ledgerNow(u);
+    assert.ok(led.manualSpentAt);
+    await assertNotStock(u);
+  });
+});
+
+// The auto-farm's own post-sale pass, for real, over a fleet with no host to
+// read (the account is in no config: proved out at once).
+const farmCleanup = () =>
+  real.retirePending({
+    deps: {
+      AvailableAccount, BotAccount, DropLog, AutoFarmTask, UnclaimedAccount, SaleSignal, MarketplaceListing, RenterBotStack,
+      hosts: { listHosts: () => [], resolveHost: () => null, readdir: async () => [], readFiles: async () => ({}) },
+      recordPoolUsage: async () => {},
+      logEvent: async () => {},
+      sendTelegram: async (text) => {
+        told.push(String(text));
+      },
+      removeAccountFromConfig: async () => 0,
+      reloadConfig: async () => ({ done: true }),
+      containerForFile: () => "",
+      listingStatus: async () => "onsale",
+    },
+  });
+const markerOf = (u) => SaleSignal.findOne({ dedupeKey: "afstock:" + String(u.led._id) }).lean();
+// A held auto-farm account that is retired or sold keeps the stamps of its
+// hold: it is never back in the archive as unsold, never a farming note again.
+async function assertNotStock(u) {
+  assert.equal((await botNow(u)).soldToUsername, TAG);
+  assert.equal((await dropNow(u)).soldToUsername, TAG);
+  assert.doesNotMatch((await poolNow(u)).claimedNote, /^auto-farm|^unclaimed stock/);
+  assert.equal((await ledgerNow(u)).status, "sold");
+}
+
+test("a Gameflip listing with nothing left to sell comes down by itself: the unit the old rule booked 'buyer claimed' and left on sale — never a row closed a moment ago, never one whose refund is the watcher's", async () => {
+  await countingSuccessors(async (successors) => {
+    // As two production units stood for 1 and 7 days: the unit booked as a
+    // sale by the health step, the row still on sale, the listing still up.
+    const stale = await fleetUnit({ row: { qtyRemaining: 2 } });
+    await ncs.markSold([stale.led._id], { market: "gameflip", priceUsd: 1.49, reason: SOLD_WHY });
+    await MarketplaceListing.updateOne({ _id: stale.listing._id }, { $set: { "units.0.deliveredAt": new Date(), "units.0.orderId": "buyer-claimed" } });
+    // Closed just now: the sale watcher settles most of these within a look or two.
+    const fresh = await fleetUnit();
+    await ncs.markSold([fresh.led._id], { market: "gameflip", priceUsd: 1.49, reason: SOLD_WHY });
+    await MarketplaceListing.updateOne({ _id: fresh.listing._id }, { $set: { "units.0.deliveredAt": new Date(), "units.0.orderId": "buyer-claimed" } });
+    // A refund seen on a listing Gameflip calls cancelled, its booking failing: the watcher's row.
+    const refunding = await fleetUnit();
+    gameflip.set(refunding.ext, "cancelled");
+    ncs.markSold = async () => 0;
+    try {
+      await gf.syncOnce();
+    } finally {
+      ncs.markSold = real.markSold;
+    }
+    assert.equal((await rowNow(refunding)).status, "active");
+    // An ordinary unit on sale.
+    const selling = await fleetUnit();
+    await settled(stale);
+    await settled(refunding);
+    await settled(selling);
+    calls.status.length = 0;
+
+    ncs.markSold = async () => 0; // the refund's booking keeps failing
+    let out;
+    try {
+      out = await nl.runPass();
+    } finally {
+      ncs.markSold = real.markSold;
+    }
+    assert.deepEqual(out.spent, { due: 1, removed: 1 });
+    assert.deepEqual(calls.status, [stale.ext], "only the one with nothing left to sell is asked about");
+    assert.deepEqual(calls.end, [[stale.ext, "onsale"]]);
+    const row = await rowNow(stale);
+    assert.equal(row.status, "delisted");
+    assert.equal(row.lastError, "nothing left to sell on it — taken down");
+    assert.deepEqual(successors, [stale.ext], "the chain lists its next unit");
+    assert.equal((await ledgerNow(stale)).note, SOLD_WHY, "its ledger is not this step's to touch");
+    assert.equal((await ledgerNow(stale)).soldPriceUsd, 1.49);
+    for (const u of [fresh, refunding, selling]) assert.equal((await rowNow(u)).status, "active");
+    assert.equal(gameflip.get(selling.ext), "onsale");
+
+    // Gameflip says the stale one SOLD after all: the watcher's, never deleted here.
+    await settled(fresh);
+    gameflip.set(fresh.ext, "sold");
+    out = await nl.runPass();
+    assert.deepEqual(out.spent, { due: 1, removed: 0 });
+    assert.deepEqual(out.errors.filter((e) => e.startsWith("spent ")), []);
+    assert.deepEqual(calls.end, [[stale.ext, "onsale"]]);
+    assert.equal((await rowNow(fresh)).status, "active");
+    // …or a buyer is on it this minute: not a listing that "will not come
+    // down" either — no error line, and nobody is told it is still up.
+    gameflip.set(fresh.ext, "sale_pending");
+    const realNow = Date.now;
+    const t0 = realNow();
+    try {
+      out = await nl.runPass();
+      assert.deepEqual(out.spent, { due: 1, removed: 0 });
+      assert.deepEqual(out.errors.filter((e) => e.startsWith("spent ")), []);
+      Date.now = () => t0 + 40 * 60 * 1000;
+      await nl.runPass();
+      await nl.runPass();
+    } finally {
+      Date.now = realNow;
+    }
+    assert.equal(told.filter((m) => m.includes("still UP")).length, 0);
+    assert.deepEqual(calls.end, [[stale.ext, "onsale"]]);
+  });
+});
+
+test("left as it is, on purpose (owner, 2026-10-12): a listing seen with a buyer on it and gone on a later look is handed back by the old rule", async () => {
+  // Item 2 of the review: "sale_pending on one look, 404 on a later one —
+  // released, though a buyer may have seen the login". Gameflip's own records
+  // say that buyer has not: a login is delivered when the order SETTLES (60
+  // seconds after it is placed), and from then on the listing reads "sold" for
+  // good — never 404. A listing that goes from "sale_pending" to gone had its
+  // payment fail (Gameflip puts it back on sale) and was deleted afterwards.
+  // So the 404 rule is unchanged, and no "buyer seen" mark is kept.
+  const u = await fleetUnit();
+  gameflip.set(u.ext, "sale_pending");
+  await gf.syncOnce();
+  let row = await rowNow(u);
+  assert.equal(row.status, "active");
+  assert.equal(row.units[0].orderId, "", "nothing is recorded about the buyer");
+  gameflip.delete(u.ext); // Gameflip's own 404
+  await gf.syncOnce();
+  row = await rowNow(u);
+  assert.equal(row.status, "removed");
+  assert.equal(await ledgerNow(u), null, "released");
+  assert.equal(ncs.poolBlockReason({ ...(await poolNow(u)), password: "x" }, ["overwatch"]), "", "stock again");
+  assert.deepEqual(told, []);
+  // The one that DID settle reads sold, and is a sale: never released.
+  const paid = await fleetUnit();
+  gameflip.set(paid.ext, "sale_pending");
+  await gf.syncOnce();
+  gameflip.set(paid.ext, "sold");
+  await gf.syncOnce();
+  assert.equal((await ledgerNow(paid)).status, "sold");
+  assert.equal(await ncs.releaseClaim([paid.led._id], { reason: "released by hand", listingGone: true }), 0);
+});
+
+// ---------------------------------------------------------------------------
+// A REFUND, where Gameflip records it: the order reads "rescinded"
+// ---------------------------------------------------------------------------
+//
+// The listing of a refunded sale stays "sold" for good, so its row is "sold",
+// the sale watcher has stopped reading it, and nothing ever saw the refund: the
+// ledger, the owner's phone, the spent view and the demand model that sizes
+// the fleet all kept a full-price sale for an account whose buyer got the
+// money back. The refund watch reads Gameflip's refunded orders (about once an
+// hour, behind autoFarm.gameflipRefundWatch) and takes such a sale off the books.
+
+const SOLD_ON_GAMEFLIP = "💰 SOLD on Gameflip";
+const SOLD_BY_FARM = "💰 SOLD (manual no-claim listing)";
+const REFUNDED = "↩️ REFUNDED — not a sale after all";
+
+// A unit that really sold on Gameflip, booked by the sale watcher.
+async function soldOnGameflip(u, price) {
+  gameflip.set(u.ext, "sold");
+  await gf.syncOnce();
+  assert.equal((await rowNow(u)).status, "sold");
+  assert.equal((await rowNow(u)).units[0].orderId, "gameflip-sale");
+  const led = await ledgerNow(u);
+  assert.equal(led.status, "sold");
+  assert.equal(led.note, "gameflip sale");
+  assert.equal(led.soldPriceUsd, price);
+  return led;
+}
+const cleanedUp = (u, minutes) => UnclaimedAccount.updateOne({ _id: u.led._id }, { $set: { manualSpentAt: minutesAgo(minutes) } });
+
+test("fleet, a sale refunded on Gameflip (its order reads rescinded, its listing still sold): seen by the refund watch, taken off the books — retired, one correction, counted nowhere", async () => {
+  await withWatch(async () => {
+    const u = await fleetUnit();
+    const bought = await fleetUnit(); // the control: sold, and not refunded
+    await soldOnGameflip(u, 1.49);
+    await soldOnGameflip(bought, 1.49);
+    // The sales' own clean-up: out of the bot, announced.
+    let out = await nl.runPass();
+    assert.deepEqual(out.errors, []);
+    assert.equal(out.spend, 2);
+    assert.deepEqual(out.refundWatch, { asked: true, orders: 0, seen: 0 });
+    assert.equal(said(u, SOLD_ON_GAMEFLIP).length, 1);
+    assert.equal(said(u, SOLD_BY_FARM).length, 1);
+    assert.equal((await spentViewOf(u)).sold, true);
+    assert.equal((await poolNow(u)).claimedNote, "spent — manual no-claim listing (gameflip sale)");
+    assert.equal(await SaleSignal.countDocuments({ source: "listing_sold", login: u.login }), 1);
+    assert.deepEqual((await overwatchSales()).units, [bought.login, u.login].sort());
+    assert.deepEqual((await overwatchLine()).sold7, { n: 2, usd: 2.98 });
+
+    // An hour later Gameflip refunds the buyer. Nothing on the listing changes.
+    refunded.push(u.ext);
+    await cleanedUp(u, 70);
+    await cleanedUp(bought, 70);
+    nl.resetClocks();
+    told.length = 0;
+    out = await nl.runPass();
+    assert.deepEqual(out.errors, []);
+    assert.deepEqual(out.refundWatch, { asked: true, orders: 1, seen: 1 });
+    assert.deepEqual(out.refunds, { booked: 1, waiting: 0 });
+
+    // The ledger: still closed — never released — and no longer a sale.
+    const led = await ledgerNow(u);
+    assert.ok(led, "never released");
+    assert.equal(led.status, "sold");
+    assert.equal(led.note, nl.BURNED_REASON);
+    assert.equal(led.soldPriceUsd, 0);
+    assert.equal(ual.archiveStatus(led), "retired");
+    assert.equal(await ncs.releaseClaim([u.led._id], { reason: "released by hand", listingGone: true }), 0);
+    // Its unit: no delivery. Its row is what Gameflip still calls it.
+    const row = await rowNow(u);
+    assert.equal(row.status, "sold");
+    assert.equal(row.units[0].orderId, "gameflip-cancelled");
+    assert.ok(row.units[0].deliveredAt);
+    // What had been written and said about the sale.
+    assert.deepEqual(told, [
+      REFUNDED + " (manual no-claim listing)\n\n" + u.login +
+        "\nGame: Overwatch\nSource: noclaim\nIt was booked as SOLD (gameflip sale, $1.49). That sale was refunded: " +
+        "it is off the books as a sale.\nThe account stays retired — its login was seen — and is never sold again.\n" +
+        "Reason: " + nl.BURNED_REASON,
+    ]);
+    const view = await spentViewOf(u);
+    assert.equal(view.sold, false);
+    assert.equal(view.soldWhy, "retired, not sold — manual no-claim listing: " + nl.BURNED_REASON);
+    assert.equal((await poolNow(u)).claimedNote, "spent — manual no-claim listing (" + nl.BURNED_REASON + ")");
+    assert.equal(ncs.poolBlockReason(await poolNow(u), ["overwatch"]), "sold for this game", "never stock again");
+    // Nobody counts it: the demand model, the owner's counters, the price evidence.
+    assert.deepEqual(await overwatchSales(), { units: [bought.login], undated: 0 });
+    const line = await overwatchLine();
+    assert.deepEqual(line.sold30, { n: 1, usd: 1.49 });
+    assert.deepEqual(line.sold7, { n: 1, usd: 1.49 });
+    assert.equal((await farmDemand.timeToSaleByBucket({ days: 90 })).get("overwatch").n, 1);
+    assert.equal(await SaleSignal.countDocuments({ source: "listing_sold", login: u.login }), 0, "the watcher's own record of the sale");
+    assert.equal(await SaleSignal.countDocuments({ source: "listing_sold", login: bought.login }), 1);
+    // The real sale beside it is what it was.
+    assert.equal((await ledgerNow(bought)).note, "gameflip sale");
+    assert.equal((await ledgerNow(bought)).soldPriceUsd, 1.49);
+    assert.equal((await spentViewOf(bought)).sold, true);
+
+    // ONCE: the same refund read again an hour later changes and says nothing.
+    told.length = 0;
+    nl.resetClocks();
+    out = await nl.runPass();
+    assert.deepEqual(out.refundWatch, { asked: true, orders: 1, seen: 0 });
+    assert.deepEqual(out.refunds, { booked: 0, waiting: 0 });
+    assert.equal(out.spend, 0);
+    assert.deepEqual(told, []);
+
+    // The console: the refunded sale is nowhere on Gameflip's card — not a
+    // delivered unit, not a sale signal, not the row's own sale counter. What
+    // is left is the ONE real sale, exactly as the card shows a no-claim
+    // Gameflip sale (its delivered unit and its sale signal, each once).
+    require("../routes/marketplaceConsoleRoutes").resetRollupCache();
+    await withApp(["../routes/marketplaceConsoleRoutes"], async (call) => {
+      const card = (await call("GET", "/api/market-console/summary")).markets.find((m) => m.market === "gameflip");
+      assert.deepEqual(
+        { units: card.deliveredUnits, unitsUsd: card.deliveredRevenueUsd, signals: card.salesSignals, signalsUsd: card.signalRevenueUsd, counter: card.unitsSold },
+        { units: 1, unitsUsd: 1.49, signals: 1, signalsUsd: 1.49, counter: 1 },
+      );
+      const delivered = (await call("GET", "/api/market-console/gameflip/deliveries")).items.flatMap((r) => r.deliveries.map((d) => d.login));
+      assert.deepEqual(delivered, [bought.login]);
+    });
+
+    // The activity log, in its own words.
+    await new Promise((r) => setTimeout(r, 150)); // logEvent writes are not awaited
+    const events = (await SystemEvent.find({ subject: u.login }).lean()).map((e) => e.category + "/" + e.action);
+    assert.ok(events.includes("noclaim_shop/sale_refunded"));
+    assert.ok(events.includes("unclaimed/retired"));
+    const off = await SystemEvent.findOne({ category: "noclaim_shop", action: "retired", detail: /taken off the books as sold/ }).lean();
+    assert.ok(off && off.detail.includes(u.login + ", was \"gameflip sale\" at $1.49"));
+  });
+});
+
+test("the refund watch is OFF until switched on, asks Gameflip once an hour and never sooner — not even after a read that failed — and says so when there are more refunds than it read", async () => {
+  const u = await fleetUnit();
+  await soldOnGameflip(u, 1.49);
+  await cleanedUp(u, 70);
+  refunded.push(u.ext);
+
+  // As it ships: nothing is read, nothing changes.
+  let out = await withWatch(() => nl.runPass(), { watch: false });
+  assert.deepEqual(out.refundWatch, { asked: false, orders: 0, seen: 0 });
+  assert.equal(refundRead.n, 0);
+  assert.equal((await ledgerNow(u)).note, "gameflip sale");
+  // "true" as a word is not the switch.
+  out = await withWatch(() => nl.runPass(), { watch: false, gameflipRefundWatch: "true" });
+  assert.equal(refundRead.n, 0);
+
+  const realNow = Date.now;
+  const t0 = realNow();
+  try {
+    await withWatch(async () => {
+      // Switched on, and Gameflip's limiter answers: said, nothing changed…
+      refundRead.fails = http(429, "Gameflip refunded orders: Too many attempts - Retry later");
+      out = await nl.runPass();
+      assert.equal(refundRead.n, 1);
+      assert.deepEqual(out.errors, ["gameflip-refund-watch: Gameflip refunded orders: Too many attempts - Retry later"]);
+      assert.equal((await ledgerNow(u)).note, "gameflip sale");
+      // …and NOT asked again by the passes of the next hour.
+      refundRead.fails = null;
+      Date.now = () => t0 + 50 * 60 * 1000;
+      out = await nl.runPass();
+      assert.equal(refundRead.n, 1);
+      assert.deepEqual(out.refundWatch, { asked: false, orders: 0, seen: 0 });
+      assert.equal((await ledgerNow(u)).note, "gameflip sale");
+      // The hour is up.
+      Date.now = () => t0 + 61 * 60 * 1000;
+      refundRead.found = 340; // …of which a page or three were read
+      out = await nl.runPass();
+      assert.equal(refundRead.n, 2);
+      assert.deepEqual(out.refundWatch, { asked: true, orders: 1, seen: 1 });
+      assert.deepEqual(out.errors, ["gameflip refund watch: Gameflip has 340 refunded orders, 1 were read — the rest were not looked at"]);
+      assert.equal((await ledgerNow(u)).note, nl.BURNED_REASON);
+    });
+    // A slower pace, as set: not before its own interval.
+    nl.resetClocks();
+    await withWatch(
+      async () => {
+        Date.now = () => t0 + 200 * 60 * 1000;
+        await nl.runPass();
+        assert.equal(refundRead.n, 3);
+        Date.now = () => t0 + (200 + 61) * 60 * 1000;
+        await nl.runPass();
+        assert.equal(refundRead.n, 3, "an hour is not three");
+        Date.now = () => t0 + (200 + 181) * 60 * 1000;
+        await nl.runPass();
+        assert.equal(refundRead.n, 4);
+      },
+      { gameflipRefundWatchMinutes: 180 },
+    );
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test("the refund watch touches only a unit BOOKED as that listing's sale on a no-claim row: not another lane's row, not a unit still waiting, not a listing it does not know", async () => {
+  await withWatch(async () => {
+    // Still on sale in our books (the watcher has not seen it sold yet).
+    const waiting = await fleetUnit();
+    // A sale of another lane, on a row that is not no-claim stock.
+    const other = await MarketplaceListing.create({
+      set: new mongoose.Types.ObjectId(),
+      marketplace: "gameflip", externalId: "gf-archive-lane", title: "archive chain", price: 1.25, status: "sold", origin: "auto",
+      noclaimStock: false, autoDeliver: true, accountId: "", accountLogin: "someone",
+      units: [{ contentId: "", accountId: "", login: "someone", addedAt: new Date(), deliveredAt: new Date(), orderId: "gameflip-sale" }],
+    });
+    refunded.push(waiting.ext, "gf-archive-lane", "gf-never-ours");
+    const out = await nl.runPass();
+    assert.deepEqual(out.errors, []);
+    assert.deepEqual(out.refundWatch, { asked: true, orders: 3, seen: 0 });
+    assert.deepEqual(out.refunds, { booked: 0, waiting: 0 });
+    assert.equal((await rowNow(waiting)).units[0].orderId, "");
+    assert.equal((await ledgerNow(waiting)).status, "manual");
+    const untouched = await MarketplaceListing.findById(other._id).lean();
+    assert.equal(untouched.units[0].orderId, "gameflip-sale");
+    assert.ok(untouched.units[0].deliveredAt);
+    assert.deepEqual(told, []);
+    // The watcher books that sale; the next read, an hour on, finds it refunded.
+    await soldOnGameflip(waiting, 1.49);
+    nl.resetClocks();
+    const next = await nl.runPass();
+    assert.deepEqual(next.refundWatch, { asked: true, orders: 3, seen: 1 });
+    assert.equal(next.refunds.booked, 1);
+    assert.equal((await ledgerNow(waiting)).note, nl.BURNED_REASON);
+  });
+});
+
+test("fleet, refunded the very hour its sale was cleaned up: the refund is on record at once and waits for that clean-up — then it is booked without Gameflip being asked again", async () => {
+  await withWatch(async () => {
+    const u = await fleetUnit();
+    await soldOnGameflip(u, 1.49);
+    let out = await nl.runPass(); // the sale's clean-up, this minute
+    assert.equal(out.spend, 1);
+    refunded.push(u.ext);
+    nl.resetClocks();
+    told.length = 0;
+    out = await nl.runPass();
+    assert.deepEqual(out.refundWatch, { asked: true, orders: 1, seen: 1 });
+    assert.deepEqual(out.refunds, { booked: 0, waiting: 1 });
+    assert.deepEqual(out.errors, ["refund " + u.login + ": its sale's own clean-up may still be running — tried again in a few minutes"]);
+    let row = await rowNow(u);
+    assert.equal(row.units[0].orderId, "gameflip-cancelled", "on record: seen…");
+    assert.equal(row.units[0].deliveredAt, null, "…and still to be booked");
+    assert.equal((await ledgerNow(u)).note, "gameflip sale");
+    assert.deepEqual(told, []);
+    // Five minutes on: booked by the pass. The watch is not due for an hour.
+    await cleanedUp(u, 6);
+    const reads = refundRead.n;
+    out = await nl.runPass();
+    assert.deepEqual(out.refundWatch, { asked: false, orders: 0, seen: 0 });
+    assert.deepEqual(out.refunds, { booked: 1, waiting: 0 });
+    assert.equal(refundRead.n, reads, "Gameflip was not asked again");
+    assert.equal((await ledgerNow(u)).note, nl.BURNED_REASON);
+    row = await rowNow(u);
+    assert.ok(row.units[0].deliveredAt);
+    assert.equal(said(u, REFUNDED).length, 1);
+    assert.equal(told.length, 1, JSON.stringify(told));
+  });
+});
+
+test("fleet, refunded before its sale was cleaned up at all: no correction is owed — its own pass announces it as retired, once", async () => {
+  await withWatch(async () => {
+    const u = await fleetUnit();
+    await soldOnGameflip(u, 1.49);
+    refunded.push(u.ext);
+    told.length = 0;
+    const out = await nl.runPass(); // the watch and the booking come first, the clean-up after
+    assert.deepEqual(out.refunds, { booked: 1, waiting: 0 });
+    assert.equal(out.spend, 1);
+    assert.deepEqual(told, [
+      "⚠️ RETIRED, not sold (manual no-claim listing)\n\n" + u.login + "\nGame: Overwatch\nSource: noclaim\nReason: " + nl.BURNED_REASON,
+    ]);
+    assert.equal((await spentViewOf(u)).sold, false);
+    assert.equal((await poolNow(u)).claimedNote, "spent — manual no-claim listing (" + nl.BURNED_REASON + ")");
+    assert.deepEqual(await overwatchSales(), { units: [], undated: 0 });
+  });
+});
+
+test("fleet, refunded after the NET had taken the sold account out of its bot (its ledger re-worded by then): found by its listing, not by its words — and the net's own notes are corrected", async () => {
+  await withWatch(async () => {
+    const u = await fleetUnit();
+    await soldOnGameflip(u, 1.49);
+    // The net under every sale gets there before the pass does (it runs after
+    // each scan, half an hour after the delivery was recorded).
+    await UnclaimedAccount.updateOne({ _id: u.led._id }, { $set: { manualDeliveredAt: minutesAgo(40) } });
+    const net = await ual.retireSoldFromBots(fleetCand(u), new Map([[u.secret, await poolNow(u)]]));
+    assert.deepEqual(net.errors, []);
+    assert.equal(net.retired, 1);
+    let led = await ledgerNow(u);
+    assert.equal(led.note, "sold — taken out of its no-claim bot, handed to the recycler");
+    assert.equal(led.soldPriceUsd, 1.49);
+    assert.ok(led.manualSpentAt);
+    assert.equal((await spentViewOf(u)).sold, true);
+    assert.equal((await poolNow(u)).claimedNote, "spent — gameflip sale (taken out of no-claim bot 7)");
+
+    await cleanedUp(u, 70);
+    refunded.push(u.ext);
+    told.length = 0;
+    const out = await nl.runPass();
+    assert.deepEqual(out.refunds, { booked: 1, waiting: 0 });
+    led = await ledgerNow(u);
+    assert.equal(led.note, nl.BURNED_REASON);
+    assert.equal(led.soldPriceUsd, 0);
+    const view = await spentViewOf(u);
+    assert.equal(view.sold, false);
+    assert.equal(view.soldWhy, "retired, not sold — manual no-claim listing: " + nl.BURNED_REASON);
+    assert.equal((await poolNow(u)).claimedNote, "spent — " + nl.BURNED_REASON + " (taken out of no-claim bot 7)");
+    assert.equal(told.length, 1);
+    assert.ok(told[0].startsWith(REFUNDED + " (manual no-claim listing)"));
+    assert.ok(told[0].includes("It was booked as SOLD (sold — taken out of its no-claim bot, handed to the recycler, $1.49)."));
+    assert.deepEqual(await overwatchSales(), { units: [], undated: 0 });
+  });
+});
+
+test("fleet: a sale taken off the books while the net is editing the bot config is not written over by the sale the net had read — the ledger stays the refund's and its own pass finishes it", async () => {
+  await withNoClaimGames(["overwatch"], async () => {
+    const u = await fleetUnit();
+    await soldOnGameflip(u, 1.49);
+    await UnclaimedAccount.updateOne({ _id: u.led._id }, { $set: { manualDeliveredAt: minutesAgo(40) } });
+    told.length = 0;
+    // The net has read the ledger — a sale — and is taking the account out of
+    // bot 7 when the sale is taken off the books.
+    onFleetWrite = async () => {
+      assert.equal((await ncs.refundSale([u.led._id], { reason: nl.BURNED_REASON, listingId: String(u.listing._id) })).length, 1);
+    };
+    const net = await ual.retireSoldFromBots(fleetCand(u), new Map([[u.secret, await poolNow(u)]]));
+    assert.equal(onFleetWrite, null, "it did land in the middle of it");
+    assert.equal(net.retired, 1);
+    let led = await ledgerNow(u);
+    assert.equal(led.note, nl.BURNED_REASON, "NOT re-worded as a sale by the net's stale copy");
+    assert.equal(led.soldPriceUsd, 0);
+    assert.equal(led.manualSpentAt, null, "so its own post-sale pass still owes it a look");
+    // That pass puts right whatever the net wrote from its stale copy.
+    assert.equal(await ncs.spendPending({ limit: 10 }), 1);
+    const view = await spentViewOf(u);
+    assert.equal(view.sold, false);
+    assert.equal(view.soldWhy, "retired, not sold — manual no-claim listing: " + nl.BURNED_REASON);
+    assert.equal((await poolNow(u)).claimedNote, "spent — manual no-claim listing (" + nl.BURNED_REASON + ")");
+    assert.deepEqual(told, [
+      "⚠️ RETIRED, not sold (manual no-claim listing)\n\n" + u.login + "\nGame: Overwatch\nSource: noclaim\nReason: " + nl.BURNED_REASON,
+    ]);
+    led = await ledgerNow(u);
+    assert.equal(led.note, nl.BURNED_REASON);
+    assert.ok(led.manualSpentAt);
+  });
+});
+
+test("fleet: the post-sale pass spends each account as its ledger reads when its turn comes — a sale refunded while the one before it was being taken out of its bot is announced as retired, never as sold", async () => {
+  await withNoClaimGames(["overwatch"], async () => {
+    const first = await fleetUnit();
+    const second = await fleetUnit();
+    await soldOnGameflip(first, 1.49);
+    await soldOnGameflip(second, 1.49);
+    // Oldest sale first.
+    await UnclaimedAccount.updateOne({ _id: first.led._id }, { $set: { soldAt: minutesAgo(20) } });
+    await UnclaimedAccount.updateOne({ _id: second.led._id }, { $set: { soldAt: minutesAgo(10) } });
+    told.length = 0;
+    onFleetWrite = async () => {
+      // `first` is leaving bot 7; `second`'s sale is taken off the books meanwhile.
+      assert.equal((await ncs.refundSale([second.led._id], { reason: nl.BURNED_REASON, listingId: String(second.listing._id) })).length, 1);
+    };
+    assert.equal(await ncs.spendPending({ limit: 10 }), 2);
+    assert.equal(onFleetWrite, null);
+    assert.deepEqual(about(first), [SOLD_BY_FARM + "\n\n" + first.login + "\nGame: Overwatch\nSource: noclaim\nReason: gameflip sale"]);
+    assert.deepEqual(about(second), [
+      "⚠️ RETIRED, not sold (manual no-claim listing)\n\n" + second.login + "\nGame: Overwatch\nSource: noclaim\nReason: " + nl.BURNED_REASON,
+    ]);
+    assert.equal((await spentViewOf(second)).sold, false);
+    assert.equal((await spentViewOf(first)).sold, true);
+  });
+});
+
+test("auto-farm, a sale refunded on Gameflip AFTER it was announced: one correction, its marker turned into a refund's, its pool note re-worded, the watcher's sale signal withdrawn", async () => {
+  await withWatch(async () => {
+    const u = await heldUnit({ goneInHours: 100 });
+    await soldOnGameflip(u, 1.09);
+    const r = await farmCleanup();
+    assert.deepEqual(r.errors, []);
+    assert.equal(r.retired, 1);
+    assert.deepEqual(said(u, "💰 SOLD (auto-farm unclaimed stock)"), [
+      "💰 SOLD (auto-farm unclaimed stock)\n\n" + u.login + "\nGame: Brawlhalla\nMarket: gameflip — $1.09\nReason: gameflip sale",
+    ]);
+    assert.equal((await poolNow(u)).claimedNote, "spent — auto-farm unclaimed sale (gameflip sale)");
+    assert.equal((await markerOf(u)).priceUsd, 1.09);
+    assert.equal(await SaleSignal.countDocuments({ source: "listing_sold", marketplace: "gameflip" }), 1);
+
+    refunded.push(u.ext);
+    told.length = 0;
+    const out = await nl.runPass();
+    assert.deepEqual(out.errors, []);
+    assert.deepEqual(out.refunds, { booked: 1, waiting: 0 });
+    const led = await ledgerNow(u);
+    assert.equal(led.status, "sold");
+    assert.equal(led.note, nl.BURNED_REASON);
+    assert.equal(led.soldPriceUsd, 0);
+    assert.deepEqual(told, [
+      REFUNDED + " (auto-farm unclaimed stock)\n\n" + u.login +
+        "\nGame: Brawlhalla\nMarket: gameflip\nIt was booked as SOLD (gameflip sale, $1.09). That sale was refunded: " +
+        "it is off the books as a sale.\nThe account stays retired — its login was seen — and is never sold again.\n" +
+        "Reason: " + nl.BURNED_REASON,
+    ]);
+    const marker = await markerOf(u);
+    assert.equal(marker.source, "drop_reserved");
+    assert.equal(marker.priceUsd, 0);
+    assert.equal(marker.name, "refunded");
+    assert.equal((await poolNow(u)).claimedNote, "spent — auto-farm unclaimed sale (" + nl.BURNED_REASON + ")");
+    assert.equal(await SaleSignal.countDocuments({ source: "listing_sold" }), 0, "a refund is not demand");
+    await assertNotStock(u);
+    // ONE: another read, another pass and another clean-up say nothing.
+    nl.resetClocks();
+    await nl.runPass();
+    await farmCleanup();
+    assert.equal(told.length, 1);
+    // Asked again directly — as a retried booking would — the correction is a no-op.
+    assert.deepEqual(await afs.correctRefundedSale(led, nl.BURNED_REASON, {}), { told: "", pool: false });
+    assert.equal(told.length, 1);
+  });
+});
+
+test("auto-farm, refunded BEFORE its clean-up ran: said once, as retired — its own pass then finds the marker and says nothing; and a look by that clean-up begun a moment ago is let finish first", async () => {
+  await withWatch(async () => {
+    const u = await heldUnit({ goneInHours: 100 });
+    await soldOnGameflip(u, 1.09);
+    assert.equal(await markerOf(u), null, "its clean-up has not run: nothing announced by it");
+    // retirePending stamps the look first and the "spent" last: one is under way.
+    await UnclaimedAccount.updateOne({ _id: u.led._id }, { $set: { lastCheckedAt: new Date() } });
+    refunded.push(u.ext);
+    told.length = 0;
+    let out = await nl.runPass();
+    assert.deepEqual(out.refunds, { booked: 0, waiting: 1 });
+    assert.equal((await ledgerNow(u)).note, "gameflip sale");
+    assert.deepEqual(told, []);
+    await UnclaimedAccount.updateOne({ _id: u.led._id }, { $set: { lastCheckedAt: minutesAgo(6) } });
+    out = await nl.runPass();
+    assert.deepEqual(out.refunds, { booked: 1, waiting: 0 });
+    assert.equal((await ledgerNow(u)).note, nl.BURNED_REASON);
+    assert.deepEqual(told, [
+      "⚠️ RETIRED, not sold (auto-farm unclaimed stock)\n\n" + u.login + "\nGame: Brawlhalla\nMarket: gameflip\nReason: " + nl.BURNED_REASON,
+    ]);
+    let marker = await markerOf(u);
+    assert.equal(marker.source, "drop_reserved", "counted by nothing");
+    assert.equal(marker.priceUsd, 0);
+    // Its own pass: out of farming, the pool row spent in the refund's words — and no second message.
+    const r = await farmCleanup();
+    assert.deepEqual(r.errors, []);
+    assert.equal(r.retired, 1);
+    assert.equal(told.length, 1);
+    assert.equal((await poolNow(u)).claimedNote, "spent — auto-farm unclaimed sale (" + nl.BURNED_REASON + ")");
+    marker = await markerOf(u);
+    assert.equal(marker.source, "drop_reserved");
+    assert.equal(await SaleSignal.countDocuments({ source: "listing_sold" }), 0);
+  });
+});
+
+test("a refunded sale whose account is no longer that sale's — its ledger back in stock, or the owner's own hand sale — is not re-worded: stock is said out loud, a hand sale is left to the owner", async () => {
+  await withWatch(async () => {
+    // The ledger has been reused since (the account recycled and found sellable again).
+    const reused = await fleetUnit();
+    await soldOnGameflip(reused, 1.49);
+    await UnclaimedAccount.updateOne({ _id: reused.led._id }, { $set: { status: "skipped", note: "held for manual sale" } });
+    // The owner's own hand sale of a held auto-farm account.
+    const byHand = await heldUnit({ goneInHours: 100 });
+    await soldOnGameflip(byHand, 1.09);
+    await UnclaimedAccount.updateOne({ _id: byHand.led._id }, { $set: { note: "sold by hand", soldPriceUsd: 0 } });
+    refunded.push(reused.ext, byHand.ext);
+    told.length = 0;
+    const out = await nl.runPass();
+    assert.deepEqual(out.refundWatch, { asked: true, orders: 2, seen: 2 });
+    assert.deepEqual(out.refunds, { booked: 0, waiting: 0 });
+    assert.equal((await ledgerNow(reused)).status, "skipped");
+    assert.equal((await ledgerNow(byHand)).note, "sold by hand");
+    for (const u of [reused, byHand]) {
+      const unit = (await rowNow(u)).units[0];
+      assert.equal(unit.orderId, "gameflip-cancelled", "the LISTING was refunded: its unit is no delivery");
+      assert.ok(unit.deliveredAt);
+    }
+    // The one that is stock again while a refunded buyer has its login: said, once.
+    assert.equal(told.length, 1);
+    assert.match(told[0], /^⚠️ A refunded Gameflip sale left an account that could not be retired/);
+    assert.ok(told[0].includes(reused.login + ": its Gameflip listing " + reused.ext));
+    assert.ok(told[0].includes("its ledger says \"skipped\", which is stock"));
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The same un-booking when it is the LISTING that reads cancelled
+// ---------------------------------------------------------------------------
+//
+// Before the rule above, the health step booked a claimed drop on a Gameflip
+// row as a sale and left the row on sale ("buyer-claimed"). Such a unit can
+// still be standing (two were, in production's history), and Gameflip's docs
+// do list "cancelled" as a listing status: should a listing with a unit
+// already booked as its sale ever read cancelled, that sale is taken off the
+// books by the very same booking.
+
+// A unit as the old health step left it: booked as a sale, its row still on sale.
+async function claimedSale(u, price) {
+  assert.equal(await ncs.markSold([u.led._id], { market: "gameflip", priceUsd: price, reason: SOLD_WHY }), 1);
+  await MarketplaceListing.updateOne({ _id: u.listing._id }, { $set: { "units.0.deliveredAt": new Date(), "units.0.orderId": "buyer-claimed" } });
+  const led = await ledgerNow(u);
+  assert.equal(led.status, "sold");
+  assert.equal(led.note, SOLD_WHY);
+  assert.equal(led.soldPriceUsd, price);
+  assert.equal((await rowNow(u)).status, "active");
+  return led;
+}
+
+test("fleet, a unit booked 'buyer claimed' whose listing then reads CANCELLED: the sale is taken off the books by the watcher's own look — and corrected once when it had been announced", async () => {
+  await withNoClaimGames(["overwatch"], async () => {
+    // 1. Refunded before its clean-up ran: nothing to correct.
+    const early = await fleetUnit();
+    await claimedSale(early, 1.49);
+    assert.deepEqual((await overwatchSales()).units, [early.login]);
+    gameflip.set(early.ext, "cancelled");
+    await gf.syncOnce();
+    let led = await ledgerNow(early);
+    assert.equal(led.status, "sold");
+    assert.equal(led.note, nl.BURNED_REASON);
+    assert.equal(led.soldPriceUsd, 0);
+    let row = await rowNow(early);
+    assert.equal(row.status, "removed", "nobody bought it: the row is not called sold");
+    assert.equal(row.lastError, "gameflip reports \"cancelled\" — retired by the watcher");
+    assert.equal(row.units[0].orderId, "gameflip-cancelled");
+    assert.ok(row.units[0].deliveredAt);
+    assert.deepEqual(calls.end, [], "a listing a buyer paid for is never deleted by us");
+    assert.deepEqual(told, []);
+    assert.equal(await ncs.spendPending({ limit: 10 }), 1);
+    assert.deepEqual(about(early), [
+      "⚠️ RETIRED, not sold (manual no-claim listing)\n\n" + early.login + "\nGame: Overwatch\nSource: noclaim\nReason: " + nl.BURNED_REASON,
+    ]);
+    assert.deepEqual(await overwatchSales(), { units: [], undated: 0 });
+
+    // 2. Refunded after it was announced: one correction.
+    const late = await fleetUnit();
+    await claimedSale(late, 1.49);
+    assert.equal(await ncs.spendPending({ limit: 10 }), 1);
+    assert.equal(said(late, SOLD_BY_FARM).length, 1);
+    await cleanedUp(late, 6);
+    gameflip.set(late.ext, "cancelled");
+    await gf.syncOnce();
+    led = await ledgerNow(late);
+    assert.equal(led.note, nl.BURNED_REASON);
+    assert.equal(led.soldPriceUsd, 0);
+    row = await rowNow(late);
+    assert.equal(row.status, "removed");
+    assert.deepEqual(said(late, REFUNDED), [
+      REFUNDED + " (manual no-claim listing)\n\n" + late.login +
+        "\nGame: Overwatch\nSource: noclaim\nIt was booked as SOLD (" + SOLD_WHY + ", $1.49). That sale was refunded: " +
+        "it is off the books as a sale.\nThe account stays retired — its login was seen — and is never sold again.\n" +
+        "Reason: " + nl.BURNED_REASON,
+    ]);
+    assert.equal((await spentViewOf(late)).sold, false);
+    assert.equal((await poolNow(late)).claimedNote, "spent — manual no-claim listing (" + nl.BURNED_REASON + ")");
+    assert.deepEqual(await overwatchSales(), { units: [], undated: 0 });
+    assert.deepEqual((await overwatchLine()).sold30, { n: 0, usd: 0 });
+    // Once.
+    told.length = 0;
+    await gf.syncOnce();
+    await nl.runPass();
+    assert.deepEqual(told, []);
+  });
+});
+
+test("fleet: a sale is taken off the books even when its refund cannot be marked on the row — and the unit is no delivery all the same", async () => {
+  const u = await fleetUnit();
+  await claimedSale(u, 1.49);
+  gameflip.set(u.ext, "cancelled");
+  const realUpdateOne = MarketplaceListing.updateOne;
+  let refused = 0;
+  MarketplaceListing.updateOne = function (filter, update, ...rest) {
+    const set = (update && update.$set) || {};
+    // The mark that takes a sale's stamp off its unit.
+    if (set["units.$.orderId"] === "gameflip-cancelled" && set["units.$.deliveredAt"] === null) {
+      refused++;
+      throw new Error("MongoNetworkTimeoutError: connection timed out");
+    }
+    return realUpdateOne.call(this, filter, update, ...rest);
+  };
+  try {
+    await gf.syncOnce();
+  } finally {
+    MarketplaceListing.updateOne = realUpdateOne;
+  }
+  assert.equal(refused, 1);
+  const led = await ledgerNow(u);
+  assert.equal(led.note, nl.BURNED_REASON, "booked without its mark: the ledger is what every counter reads");
+  assert.equal(led.soldPriceUsd, 0);
+  const row = await rowNow(u);
+  assert.equal(row.status, "removed");
+  assert.equal(row.units[0].orderId, "gameflip-cancelled");
+  assert.ok(row.units[0].deliveredAt);
+});
+
+test("a hand sale booked for a held account is not undone by a refund of its listing; a write that will not land leaves the row on sale in our books, is said after half an hour, and is tried again", async () => {
+  // 1. The owner had sold the held account by hand: the owner's word stands.
+  const byHand = await heldUnit({ goneInHours: 100 });
+  await claimedSale(byHand, 1.09);
+  await UnclaimedAccount.updateOne({ _id: byHand.led._id }, { $set: { note: "sold by hand", soldPriceUsd: 0 } });
+  gameflip.set(byHand.ext, "cancelled");
+  await gf.syncOnce();
+  assert.equal((await ledgerNow(byHand)).note, "sold by hand");
+  assert.equal((await rowNow(byHand)).status, "removed");
+  assert.equal((await rowNow(byHand)).units[0].orderId, "gameflip-cancelled", "the LISTING was refunded: its unit is no delivery");
+  assert.deepEqual(told, []);
+
+  // 2. The claim layer's write does not land.
+  const u = await fleetUnit();
+  await claimedSale(u, 1.49);
+  gameflip.set(u.ext, "cancelled");
+  ncs.refundSale = async () => [];
+  const realNow = Date.now;
+  const t0 = realNow();
+  try {
+    await gf.syncOnce();
+    assert.equal((await rowNow(u)).status, "active", "not retired before its refund is booked");
+    assert.equal((await rowNow(u)).units[0].orderId, "gameflip-cancelled");
+    assert.equal((await rowNow(u)).units[0].deliveredAt, null);
+    assert.equal((await ledgerNow(u)).note, SOLD_WHY);
+    const out = await nl.runPass();
+    assert.deepEqual(out.refunds, { booked: 0, waiting: 1 });
+    assert.ok(out.errors.includes("refund " + u.login + ": its sale could not be taken off the books"));
+    // Still failing half an hour on: said, once, with what is wrong.
+    Date.now = () => t0 + 31 * 60 * 1000;
+    await gf.syncOnce();
+    await gf.syncOnce();
+    const waiting = told.filter((m) => m.startsWith("⚠️ A refunded Gameflip sale is still not booked"));
+    assert.equal(waiting.length, 1);
+    assert.ok(waiting[0].includes(u.login + " (Overwatch): its Gameflip listing " + u.ext));
+    assert.ok(waiting[0].includes("could not be booked as retired (its sale could not be taken off the books)"));
+  } finally {
+    Date.now = realNow;
+    ncs.refundSale = real.refundSale;
+  }
+  // Until it is off the books it is a sale, and that pass cleaned up after it as one.
+  assert.equal(said(u, SOLD_BY_FARM).length, 1);
+  assert.equal(said(u, REFUNDED).length, 0);
+  // The write lands (the clean-up long done by then): booked by the pass, and corrected — once.
+  await cleanedUp(u, 6);
+  const out = await nl.runPass();
+  assert.deepEqual(out.refunds, { booked: 1, waiting: 0 });
+  assert.equal((await ledgerNow(u)).note, nl.BURNED_REASON);
+  assert.equal((await ledgerNow(u)).soldPriceUsd, 0);
+  assert.equal(said(u, REFUNDED).length, 1);
+  assert.equal((await spentViewOf(u)).sold, false);
+  // The row is still the watcher's to retire, and it does on its next look.
+  assert.equal((await rowNow(u)).status, "active");
+  await gf.syncOnce();
+  assert.equal((await rowNow(u)).status, "removed");
+  assert.equal(said(u, REFUNDED).length, 1);
+  assert.equal(said(u, SOLD_BY_FARM).length, 1);
+});
+
+test("a unit booked as a sale whose account was sold SOMEWHERE ELSE is closed with its refunded listing — that other sale is nobody's to undo here, and nothing waits on it", async () => {
+  // The account's ledger is the sale of another listing…
+  const elsewhere = await fleetUnit();
+  await claimedSale(elsewhere, 1.49);
+  await UnclaimedAccount.updateOne({ _id: elsewhere.led._id }, { $set: { manualListing: String(new mongoose.Types.ObjectId()) } });
+  // …or of another market altogether.
+  const otherMarket = await fleetUnit();
+  await claimedSale(otherMarket, 1.49);
+  await UnclaimedAccount.updateOne({ _id: otherMarket.led._id }, { $set: { soldMarket: "eldorado", note: "eldorado order 1" } });
+  gameflip.set(elsewhere.ext, "cancelled");
+  gameflip.set(otherMarket.ext, "cancelled");
+  await gf.syncOnce();
+  for (const u of [elsewhere, otherMarket]) {
+    const row = await rowNow(u);
+    assert.equal(row.status, "removed", "retired at once: nothing of it is waiting");
+    assert.equal(row.units[0].orderId, "gameflip-cancelled");
+    assert.ok(row.units[0].deliveredAt);
+    assert.equal((await ledgerNow(u)).soldPriceUsd, 1.49, "left as the sale it is");
+  }
+  assert.equal((await ledgerNow(elsewhere)).note, SOLD_WHY);
+  assert.equal((await ledgerNow(otherMarket)).note, "eldorado order 1");
+  assert.deepEqual(told, [], "nothing to say: no sale of these listings was taken back");
+  const out = await nl.runPass();
+  assert.deepEqual(out.refunds, { booked: 0, waiting: 0 });
+  assert.equal(told.filter((m) => /RETIRED|REFUNDED/.test(m)).length, 0);
+});
+
+test("the claim layer's own rule: only a SALE of that listing is taken off the books — never released, never a hand sale, never twice, and only in a refund's words", async () => {
+  const sale = await fleetUnit();
+  const before = await soldOnGameflip(sale, 1.49);
+  const listingId = String(sale.listing._id);
+
+  // The reason is what every reader tells a refund by: one without those words is refused outright.
+  await assert.rejects(() => ncs.refundSale([sale.led._id], { reason: "gameflip sale cancelled", listingId }), /must be a refund's/);
+  await assert.rejects(() => ncs.refundSale([sale.led._id], { listingId }), /must be a refund's/);
+  // Another listing's unit is not this one's to undo.
+  assert.deepEqual(await ncs.refundSale([sale.led._id], { reason: nl.BURNED_REASON, listingId: String(new mongoose.Types.ObjectId()) }), []);
+  assert.equal((await ledgerNow(sale)).note, "gameflip sale");
+
+  // Two callers at once: one of them converts it.
+  const both = await Promise.all([
+    ncs.refundSale([sale.led._id], { reason: nl.BURNED_REASON, listingId }),
+    ncs.refundSale([sale.led._id], { reason: nl.BURNED_REASON, listingId }),
+  ]);
+  assert.equal(both[0].length + both[1].length, 1);
+  const mine = both[0][0] || both[1][0];
+  assert.deepEqual(mine, {
+    id: String(sale.led._id),
+    login: sale.login,
+    game: "Overwatch",
+    farm: "",
+    was: { note: "gameflip sale", priceUsd: 1.49, market: "gameflip", spentAt: null },
+  });
+  const after = await ledgerNow(sale);
+  assert.equal(after.status, "sold");
+  assert.equal(after.note, nl.BURNED_REASON);
+  assert.equal(after.soldPriceUsd, 0);
+  assert.equal(String(after.soldAt), String(before.soldAt), "when it left stock is what it was");
+  assert.equal(after.soldMarket, "gameflip");
+  assert.equal(String(after.manualDeliveredAt), String(before.manualDeliveredAt));
+  // Again: nothing — and markSold still cannot turn it back into a sale.
+  assert.deepEqual(await ncs.refundSale([sale.led._id], { reason: nl.BURNED_REASON, listingId }), []);
+  assert.equal(await ncs.markSold([sale.led._id], { market: "gameflip", priceUsd: 1.49, reason: "gameflip sale" }), 0);
+  assert.equal((await ledgerNow(sale)).soldPriceUsd, 0);
+
+  // Booked "sold by hand" between its read and its write: the owner's word wins.
+  const raced = await heldUnit({ goneInHours: 100 });
+  await soldOnGameflip(raced, 1.09);
+  const realUpdateOne = UnclaimedAccount.updateOne;
+  let sneaked = 0;
+  UnclaimedAccount.updateOne = function (filter, update, ...rest) {
+    if (update && update.$set && update.$set.note === nl.BURNED_REASON && !sneaked++) {
+      return UnclaimedAccount.collection
+        .updateOne({ _id: raced.led._id }, { $set: { note: "sold by hand" } })
+        .then(() => realUpdateOne.call(this, filter, update, ...rest));
+    }
+    return realUpdateOne.call(this, filter, update, ...rest);
+  };
+  try {
+    assert.deepEqual(await ncs.refundSale([raced.led._id], { reason: nl.BURNED_REASON, listingId: String(raced.listing._id) }), []);
+  } finally {
+    UnclaimedAccount.updateOne = realUpdateOne;
+  }
+  assert.equal(sneaked, 1);
+  assert.equal((await ledgerNow(raced)).note, "sold by hand");
+  assert.equal((await ledgerNow(raced)).soldPriceUsd, 1.09);
+
+  // A held claim is not a sale: nothing to take off the books (and nothing released).
+  const held = await fleetUnit();
+  assert.deepEqual(await ncs.refundSale([held.led._id], { reason: nl.BURNED_REASON }), []);
+  assert.equal((await ledgerNow(held)).status, "manual");
+  // The owner's own hand sale is the owner's word.
+  const byHand = await heldUnit({ goneInHours: 100, ledger: { status: "sold", note: "sold by hand", soldAt: new Date(), manualDeliveredAt: new Date(), soldMarket: "gameflip" } });
+  assert.deepEqual(await ncs.refundSale([byHand.led._id], { reason: nl.BURNED_REASON, listingId: String(byHand.listing._id) }), []);
+  assert.equal((await ledgerNow(byHand)).note, "sold by hand");
+  // The auto-lister's own sale (never this layer's row) is never touched.
+  const auto = await UnclaimedAccount.create({
+    source: "noclaim", login: "autolisted", loginLower: "autolisted", game: "Overwatch", status: "sold",
+    market: "gameflip", soldMarket: "gameflip", soldPriceUsd: 2, soldAt: new Date(), note: "gameflip sale",
+  });
+  assert.deepEqual(await ncs.refundSale([auto._id], { reason: nl.BURNED_REASON }), []);
+  assert.equal((await UnclaimedAccount.findById(auto._id).lean()).soldPriceUsd, 2);
+});
+
+// ---------------------------------------------------------------------------
+// Smaller, same area
+// ---------------------------------------------------------------------------
+
+test("switched off, the pass still books a refund that was seen — and does nothing else", async () => {
+  // Seen cancelled, the booking failing; then the listing is gone and its row retired.
+  const u = await fleetUnit();
+  const other = await fleetUnit(); // an ordinary unit on sale: untouched while switched off
+  gameflip.set(u.ext, "cancelled");
+  ncs.markSold = async () => 0;
+  try {
+    await gf.syncOnce();
+    gameflip.delete(u.ext);
+    await gf.syncOnce();
+  } finally {
+    ncs.markSold = real.markSold;
+  }
+  assert.equal((await rowNow(u)).status, "removed");
+  assert.equal((await ledgerNow(u)).status, "manual", "seen, not booked, not released");
+  refunded.push("gf-anything"); // …and the refund watch is switched on
+
+  const quiet = settings.getNoclaimShopSettings;
+  settings.getNoclaimShopSettings = () => ({ ...quiet(), enabled: false });
+  try {
+    await withWatch(async () => {
+      // Still failing: it waits, and says so.
+      ncs.markSold = async () => 0;
+      let out;
+      try {
+        out = await nl.runPass();
+      } finally {
+        ncs.markSold = real.markSold;
+      }
+      assert.equal(out.skipped, "disabled");
+      assert.deepEqual(out.refunds, { booked: 0, waiting: 1 });
+      assert.equal((await ledgerNow(u)).status, "manual");
+      // The write lands: booked, with the switch still off.
+      out = await nl.runPass();
+      assert.deepEqual(out, { skipped: "disabled", refunds: { booked: 1, waiting: 0 }, errors: [] });
+      const led = await ledgerNow(u);
+      assert.equal(led.status, "sold");
+      assert.equal(led.note, nl.BURNED_REASON);
+      assert.ok((await rowNow(u)).units[0].deliveredAt);
+      // Nothing else of the pass ran: the account is still in its bot (its
+      // clean-up is the switched-off pass's), and no market was read — not a
+      // listing, not Gameflip's refunded orders.
+      assert.deepEqual(fleetLogins("7"), [u.login, other.login]);
+      assert.equal((await ledgerNow(other)).status, "manual");
+      assert.deepEqual(calls.status, []);
+      assert.deepEqual(calls.end, []);
+      assert.equal(refundRead.n, 0);
+      assert.deepEqual(told, []);
+      // With nothing to book the answer is what it always was.
+      assert.deepEqual(await nl.runPass(), { skipped: "disabled" });
+    });
+  } finally {
+    settings.getNoclaimShopSettings = quiet;
+  }
+  // Back on: the clean-up it owed runs.
+  const out = await nl.runPass();
+  assert.equal(out.spend, 1);
+  assert.deepEqual(fleetLogins("7"), [other.login]);
+});
+
+test("left as it is, on purpose: an account ticked Sold while its refund could not be booked is the owner's hand sale — never stock, and not re-worded behind the owner's back", async () => {
+  const u = await fleetUnit();
+  gameflip.set(u.ext, "cancelled");
+  ncs.markSold = async () => 0;
+  let out;
+  try {
+    await gf.syncOnce();
+    assert.equal((await ledgerNow(u)).status, "manual");
+    // The owner ticks it Sold on the No-claim page.
+    await AvailableAccount.updateOne({ _id: u.pool._id }, { $set: { manualSold: true } });
+    out = await nl.runPass();
+  } finally {
+    ncs.markSold = real.markSold;
+  }
+  assert.equal(out.manualSold.ledgers, 1);
+  let led = await ledgerNow(u);
+  assert.equal(led.status, "removed", "the status of an account sold by hand");
+  assert.equal(led.note, "manual sold — removed from manual listing");
+  assert.ok(!ncs.FREE_STATUSES.includes(led.status), "committed: no claim can take it");
+  // The booking works again: the refund's unit is closed, the owner's record is left as the owner made it.
+  out = await nl.runPass();
+  assert.deepEqual(out.refunds, { booked: 0, waiting: 0 });
+  await gf.syncOnce();
+  assert.equal((await rowNow(u)).status, "removed");
+  assert.ok((await rowNow(u)).units[0].deliveredAt);
+  led = await ledgerNow(u);
+  assert.equal(led.status, "removed");
+  assert.equal(await ncs.releaseClaim([u.led._id], { reason: "released by hand", listingGone: true }), 0);
+  assert.equal(told.filter((m) => /RETIRED|REFUNDED/.test(m)).length, 0);
 });

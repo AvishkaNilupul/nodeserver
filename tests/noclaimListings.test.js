@@ -3413,12 +3413,15 @@ test("runPass health: a unit whose refund was seen is neither re-checked nor sol
   assert.strictEqual(t.db.Listing.get("G1").units[0].orderId, "gameflip-cancelled");
   assert.ok(!t.events.some((e) => e.action === "buyer_claimed"));
 
-  // A claimed drop whose sale could not be booked this time is not announced as counted.
+  // On a QUANTITY market a claimed drop whose sale could not be booked this
+  // time is not announced as counted…
+  const ggRow = () => row({ marketplace: "ggsel", externalId: "gg-1", lastStock: 1, units: [unit("acc1", 1)] });
   t = load({
-    rows: [gameflipRow()],
-    ledgers: [ledger(1, { manualListing: "G1" })],
+    rows: [ggRow()],
+    ledgers: [ledger(1, { manualListing: "R1" })],
     pool: [{ _id: poolId(1), clientSecret: "cs1" }],
     inventory: { acc1: claimed },
+    ggStock: 1,
     settings: { topUp: false },
     ncs: { markSold: () => 0 },
   });
@@ -3426,18 +3429,198 @@ test("runPass health: a unit whose refund was seen is neither re-checked nor sol
   assert.strictEqual(out.health.sold, 0);
   assert.ok(!t.events.some((e) => e.action === "buyer_claimed"));
 
-  // Without a refund the rule is the one it was: a claimed drop is a sale.
+  // …and without a refund the rule there is the one it was: a claimed drop is
+  // a sale. (On Gameflip it no longer is: see the next test.)
   t = load({
-    rows: [gameflipRow()],
-    ledgers: [ledger(1, { manualListing: "G1" })],
+    rows: [ggRow()],
+    ledgers: [ledger(1, { manualListing: "R1" })],
     pool: [{ _id: poolId(1), clientSecret: "cs1" }],
     inventory: { acc1: claimed },
+    ggStock: 1,
     settings: { topUp: false },
   });
   out = await t.mod.runPass();
   assert.strictEqual(out.health.sold, 1);
-  assert.strictEqual(t.db.Listing.get("G1").units[0].orderId, "buyer-claimed");
+  assert.strictEqual(t.db.Listing.get("R1").units[0].orderId, "buyer-claimed");
   assert.ok(t.events.some((e) => e.action === "buyer_claimed" && e.subject === "acc1"));
+});
+
+test("runPass health, GAMEFLIP: a drop claimed before the listing sold is no sale — Gameflip is asked, and unless it says sold the account is retired and the listing taken down", async () => {
+  const claimed = { login: "acc1", sellable: [], inv: { inProgress: [{ name: "Alpha Pack", claimed: true }] } };
+  const world = (mp, extra = {}) =>
+    load({
+      rows: [gameflipRow({ price: 12, qtyRemaining: 3 })],
+      ledgers: [ledger(1, { manualListing: "G1" })],
+      pool: [{ _id: poolId(1), clientSecret: "cs1" }],
+      inventory: { acc1: claimed },
+      settings: { topUp: false },
+      mp,
+      ...extra,
+    });
+
+  // Still on sale there: nobody bought it, and somebody has the login.
+  let t = world();
+  let out = await t.mod.runPass();
+  assert.deepStrictEqual(out.errors, []);
+  assert.strictEqual(out.health.sold, 0, "not a sale");
+  assert.strictEqual(out.health.used, 1);
+  assert.strictEqual(out.health.takenDown, 1);
+  assert.deepStrictEqual(
+    t.called("markSold").map((c) => c.args),
+    [[["L1"], { market: "gameflip", priceUsd: 0, reason: t.mod.USED_REASON }]],
+    "closed like a sale, at no price, in the words of a retirement",
+  );
+  assert.match(t.mod.USED_REASON, /login was seen/, "the words every reader of a sold ledger tells 'not a sale' by");
+  let g = t.db.Listing.get("G1");
+  assert.strictEqual(g.units[0].orderId, "gameflip-cancelled", "no delivery, no revenue");
+  assert.ok(g.units[0].deliveredAt);
+  assert.strictEqual(g.status, "delisted");
+  assert.strictEqual(g.lastError, t.mod.USED_STAMP);
+  assert.deepStrictEqual(t.called("gameflipEndListing").map((c) => c.args), [["gf-1", { status: "onsale" }]]);
+  assert.strictEqual(t.called("relistNoclaimSuccessor").length, 1, "the chain lists its next unit: this one never sold");
+  assert.strictEqual(t.called("releaseClaim").length, 0, "never handed back");
+  assert.ok(!t.events.some((e) => e.action === "buyer_claimed"));
+  assert.ok(t.events.some((e) => e.action === "used_before_sold" && e.subject === "acc1"));
+
+  // Gameflip says it SOLD: this listing's buyer after all — the sale watcher's to book.
+  for (const st of ["sold", "sale_pending", "cancelled"]) {
+    t = world({ gameflipListingStatus: () => st });
+    out = await t.mod.runPass();
+    assert.deepStrictEqual(out.errors, [], st);
+    assert.strictEqual(t.called("markSold").length, 0, st);
+    assert.strictEqual(t.called("gameflipEndListing").length, 0, st);
+    g = t.db.Listing.get("G1");
+    assert.strictEqual(g.status, "active", st);
+    assert.strictEqual(g.units[0].orderId, "", st);
+    assert.strictEqual(g.units[0].deliveredAt, null, st);
+    assert.strictEqual(t.db.Ledger.get("L1").status, "manual", st);
+  }
+
+  // Gameflip will not say: nothing is booked, nothing is touched, and it is said.
+  t = world({
+    gameflipListingStatus: () => {
+      const e = new Error("Gameflip listing status: Too many attempts - Retry later");
+      e.status = 429;
+      throw e;
+    },
+  });
+  out = await t.mod.runPass();
+  assert.deepStrictEqual(out.errors, [
+    "claimed acc1: a listed drop was claimed, but Gameflip would not say whether its listing sold — nothing booked, asked again next pass",
+  ]);
+  assert.strictEqual(t.called("markSold").length, 0);
+  assert.strictEqual(t.db.Listing.get("G1").units[0].orderId, "");
+  assert.strictEqual(t.db.Ledger.get("L1").status, "manual");
+
+  // A status this has never read: no account is retired on it, and it is said.
+  t = world({ gameflipListingStatus: () => "under_review" });
+  out = await t.mod.runPass();
+  assert.deepStrictEqual(out.errors, [
+    "claimed acc1: a listed drop was claimed, and Gameflip calls its listing \"under_review\" — nothing booked, asked again next pass",
+  ]);
+  assert.strictEqual(t.called("markSold").length, 0);
+  assert.strictEqual(t.called("gameflipEndListing").length, 0);
+  assert.strictEqual(t.db.Listing.get("G1").units[0].orderId, "");
+  assert.strictEqual(t.db.Ledger.get("L1").status, "manual");
+
+  // A drop of that NAME is claimed, but the account still holds the whole
+  // bundle unclaimed: nothing that is on sale was used (the match is by name;
+  // a same-named drop it claimed long ago is not this one). Simply still good.
+  const stillWhole = {
+    login: "acc1",
+    sellable: [{ itemKey: "alpha pack|rainbow six siege", name: "Alpha Pack", game: "Rainbow Six Siege" }],
+    inv: { inProgress: [{ name: "Alpha Pack", claimed: true }, { name: "Alpha Pack", claimed: false }] },
+  };
+  t = world(undefined, { inventory: { acc1: stillWhole } });
+  out = await t.mod.runPass();
+  assert.deepStrictEqual(out.errors, []);
+  assert.deepStrictEqual(out.health, { checked: 1, ok: 1, sold: 0, strikes: 0, expired: 0, failed: 0 });
+  assert.strictEqual(t.called("gameflipListingStatus").length, 0, "Gameflip is not even asked");
+  assert.strictEqual(t.called("markSold").length, 0);
+  assert.strictEqual(t.db.Listing.get("G1").status, "active");
+  assert.strictEqual(t.db.Ledger.get("L1").status, "manual");
+
+  // Already gone there (deleted by hand, the watcher has not looked yet): retired all the same, never released.
+  t = world({ gameflipListingStatus: () => { throw gone404(); } });
+  out = await t.mod.runPass();
+  assert.deepStrictEqual(out.errors, []);
+  assert.strictEqual(t.db.Ledger.get("L1").status, "sold");
+  assert.strictEqual(t.db.Listing.get("G1").status, "delisted");
+  assert.strictEqual(t.called("gameflipEndListing").length, 0, "nothing left to delete");
+  assert.strictEqual(t.called("releaseClaim").length, 0);
+
+  // The take-down does not take (the limiter): the account is retired and on
+  // record all the same, the row stays up in our books — and the pass comes back.
+  t = world({
+    gameflipEndListing: () => {
+      throw stillThere("onsale");
+    },
+  });
+  out = await t.mod.runPass();
+  assert.strictEqual(t.db.Ledger.get("L1").status, "sold");
+  g = t.db.Listing.get("G1");
+  assert.strictEqual(g.status, "active");
+  assert.strictEqual(g.units[0].orderId, "gameflip-cancelled");
+  assert.strictEqual(g.lastError, t.mod.USED_STAMP);
+  assert.ok(out.errors.some((e) => /^claimed acc1: gameflip listing is onsale after the take-down/.test(e)), JSON.stringify(out.errors));
+  assert.strictEqual(t.called("relistNoclaimSuccessor").length, 0, "no successor while the listing is still up");
+  // The next pass: the health step has nothing to read (the ledger is closed);
+  // the row has nothing left to sell, so its listing is tried again.
+  out = await t.mod.runPass();
+  assert.deepStrictEqual(out.spent, { due: 1, removed: 0 });
+  assert.ok(out.errors.some((e) => /^spent gf-1: gameflip listing is onsale after the take-down/.test(e)), JSON.stringify(out.errors));
+  assert.strictEqual(t.called("inventoryForCandidate").length, 1, "read once, by the pass that found the claim");
+
+  // The ledger write does not land: on record on the row (the refund's own
+  // mark, and why), so nothing releases it — and the next pass closes it in
+  // the right words.
+  let fail = true;
+  t = world(undefined, {
+    ncs: {
+      markSold: (ids, opts) => {
+        if (fail) return 0;
+        t.db.Ledger.get(ids[0]).status = "sold";
+        t.db.Ledger.get(ids[0]).note = opts.reason;
+        return 1;
+      },
+    },
+  });
+  out = await t.mod.runPass();
+  g = t.db.Listing.get("G1");
+  assert.strictEqual(g.units[0].orderId, "gameflip-cancelled");
+  assert.strictEqual(g.units[0].deliveredAt, null, "seen, still to be booked");
+  assert.strictEqual(g.status, "delisted", "the listing came down all the same");
+  assert.strictEqual(t.db.Ledger.get("L1").status, "manual");
+  assert.strictEqual(t.called("releaseClaim").length, 0);
+  fail = false;
+  out = await t.mod.runPass();
+  assert.deepStrictEqual(out.refunds, { booked: 1, waiting: 0 });
+  assert.strictEqual(t.db.Ledger.get("L1").note, t.mod.USED_REASON, "not the words of a cancelled sale: nobody bought it");
+  assert.ok(t.db.Listing.get("G1").units[0].deliveredAt);
+
+  // NEITHER lands — the ledger will not close and the take-down does not take.
+  // Its unit is only marked, like a refund the sale watcher settles; but the
+  // row says why, so its listing — still on sale — is tried again all the same.
+  t = world(
+    {
+      gameflipEndListing: () => {
+        throw stillThere("onsale");
+      },
+    },
+    { ncs: { markSold: () => 0 } },
+  );
+  out = await t.mod.runPass();
+  g = t.db.Listing.get("G1");
+  assert.strictEqual(g.status, "active");
+  assert.strictEqual(g.units[0].orderId, "gameflip-cancelled");
+  assert.strictEqual(g.units[0].deliveredAt, null);
+  assert.strictEqual(g.lastError, t.mod.USED_STAMP);
+  assert.strictEqual(t.called("releaseClaim").length, 0);
+  const tries = t.called("gameflipEndListing").length;
+  out = await t.mod.runPass();
+  assert.deepStrictEqual(out.spent, { due: 1, removed: 0 });
+  assert.strictEqual(t.called("gameflipEndListing").length, tries + 1, "tried again");
+  assert.strictEqual(t.called("releaseClaim").length, 0);
 });
 
 test("runPass expiry: a held unit STILL on sale with its drops about to leave is said out loud — once", async () => {
@@ -3552,8 +3735,8 @@ test("runPass conflicts: a foreign unit leaves via a GGSel rebuild; stale pointe
   assert.strictEqual(t.called("releaseClaim").length, 0);
 });
 
-test("runPass health: a claimed drop is a sale; two short reads 20+ min apart expire", async () => {
-  const g1 = gameflipRow({ price: 12 });
+test("runPass health: on a quantity market a claimed drop is a sale; two short reads 20+ min apart expire", async () => {
+  const g1 = row({ _id: "G1", marketplace: "ggsel", externalId: "gg-1", price: 12, lastStock: 1, units: [unit("acc1", 1)] });
   const ds = row({ lastStock: 1, units: [unit("acc2", 2)] });
   const claimedDrop = {
     name: "Alpha Pack",
@@ -3576,6 +3759,7 @@ test("runPass health: a claimed drop is a sale; two short reads 20+ min apart ex
       acc2: { inv: { inProgress: [] }, sellable: [], login: "acc2" },
     },
     dsStock: 1,
+    ggStock: 1,
     settings: { topUp: false },
   });
   const out = await t.mod.runPass();
@@ -3592,7 +3776,7 @@ test("runPass health: a claimed drop is a sale; two short reads 20+ min apart ex
   assert.strictEqual(t.db.Ledger.get("L1").status, "sold");
   const sale = t.called("markSold").find((c) => c.args[0][0] === "L1");
   assert.deepStrictEqual(sale.args[1], {
-    market: "gameflip",
+    market: "ggsel",
     priceUsd: 12,
     reason: "buyer claimed a listed drop",
   });

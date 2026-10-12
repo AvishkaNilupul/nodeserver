@@ -593,6 +593,62 @@ async function gameflipListingIdsByStatus(status) {
   return ids;
 }
 
+// Our orders ("exchanges") that Gameflip REFUNDED after the buyer had the
+// goods: exchange status "rescinded". This — and nothing on the listing — is
+// where Gameflip records a refund. Read 2026-10-12 against this seller's own
+// records (15 rescinded orders since July, every one of them settled first):
+//   - an order settles almost exactly 60 seconds after it is placed, and its
+//     listing reads "sold" from then on;
+//   - a refund turns the ORDER to "rescinded" and leaves the LISTING "sold" for
+//     good (one was read back four days after its refund). No listing of ours
+//     has ever read "cancelled" — 0 of 1,278 rows — though Gameflip's own docs
+//     list that as a listing status;
+//   - an order cancelled before it settles (the payment failed: status
+//     "cancelled", `settled` never set) puts its listing back on sale.
+// One GET per page of 100, `maxPages` at most. The CALLER paces it (the
+// no-claim lifecycle pass asks about once an hour): Gameflip's limiter is
+// shared with the sale watcher, and a handful of calls in a minute earns 429
+// for minutes. Returns { orders: [{ listingId, settled, updated, priceUsd }],
+// found } — `found` is Gameflip's own count, so a caller can tell when there
+// are more than were read. Throws like every other read here.
+async function gameflipRefundedOrders({ limit = 100, maxPages = 3 } = {}) {
+  const keys = requireKeys("gameflip");
+  const per = Math.max(1, Math.min(100, Math.floor(Number(limit)) || 100));
+  const pages = Math.max(1, Math.min(10, Math.floor(Number(maxPages)) || 3));
+  const orders = [];
+  let found = 0;
+  let read = 0;
+  try {
+    for (let page = 0; page < pages; page++) {
+      const r = await axios.get(GF_API + "/exchange", {
+        headers: gfHeaders(keys),
+        params: { role: "seller", status: "rescinded", limit: per, start: page * per },
+        timeout: 25000,
+      });
+      const d = (r.data && r.data.data) || {};
+      const list = Array.isArray(d.exchanges) ? d.exchanges : Array.isArray(d) ? d : [];
+      read += list.length;
+      found = Math.max(found, Number(d.found) || 0, read);
+      for (const x of list) {
+        // Asked for by status, and checked here all the same: every caller
+        // takes a SALE off the books on this answer, and a filter Gameflip one
+        // day ignores must not turn each order we ever had into a refund.
+        if (!x || String(x.status || "") !== "rescinded" || !x.listing_id) continue;
+        orders.push({
+          listingId: String(x.listing_id),
+          settled: x.settled || null,
+          updated: x.updated || null,
+          priceUsd: Math.max(0, Number(x.price) || 0) / 100,
+        });
+      }
+      if (list.length < per) break;
+    }
+  } catch (e) {
+    throw apiError("Gameflip refunded orders", e);
+  }
+  return { orders, found };
+}
+
 // Gameflip's status patches cannot be trusted on the way DOWN either. The
 // restore below already documents the lie — under the rate limiter Gameflip
 // answers 200 to a status patch and leaves the listing where it was — but the
@@ -6682,6 +6738,7 @@ module.exports = {
   gameflipReplaceCover,
   gameflipDeleteNonCoverPhotos,
   gameflipListingIdsByStatus,
+  gameflipRefundedOrders,
   digisellerTest,
   digisellerCategories,
   digisellerCategoryAttributes,
