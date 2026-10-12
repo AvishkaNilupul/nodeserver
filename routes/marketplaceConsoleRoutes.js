@@ -551,6 +551,131 @@ router.get(
   },
 );
 
+// Everything known about ONE order, oldest first. The view the whole page exists
+// for: a buyer says "I got nothing", and this answers what we did and when.
+//
+// It is registered BEFORE /:market/:category and has to stay there. Express
+// takes routes in the order they are registered, and that route matches any
+// two segments — "order" as the market included — then answers 400 "unknown
+// marketplace" without passing the request on. This one sat below it from the
+// day the console shipped (2026-09-09) and was never reached, which went
+// unseen until 2026-10-12: every order id on the page opened "Could not load:
+// unknown marketplace". tests/marketConsoleOrderTrail.test.js asks over HTTP,
+// the only way to see it.
+//
+// Known gap, for whoever changes the trail next: units[].orderId is not always
+// an order id. Where no marketplace order exists, utils/noclaimListings.js
+// writes a LABEL there that many units share — "gameflip-sale", "qty-sale",
+// "buyer-claimed" — and one of them is not a delivery at all:
+// "gameflip-cancelled" is a Gameflip sale that was paid for and then cancelled
+// (bookGameflipSale, `burned`: the buyer saw the login, so the account left
+// the shelf, and the money went back). Asked for one of those, the loop below
+// says "delivery confirmed … ($price)" for every unit carrying it, and reads
+// up to ten listings that share the label as one order.
+router.get(
+  "/api/market-console/order/:orderId",
+  requireSuperadmin,
+  enforce2fa,
+  async (req, res) => {
+    try {
+      const id = String(req.params.orderId || "").trim().slice(0, 80);
+      if (!id) return res.status(400).json({ success: false, message: "no order id" });
+      const esc = id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const rx = new RegExp(esc, "i");
+
+      const trail = [];
+
+      const listings = await MarketplaceListing.find(
+        { "units.orderId": id },
+        { marketplace: 1, title: 1, externalId: 1, price: 1, units: 1 },
+      )
+        .limit(10)
+        .lean();
+      for (const l of listings) {
+        for (const u of l.units || []) {
+          if (String(u.orderId || "") !== id) continue;
+          if (u.addedAt) {
+            trail.push({
+              at: u.addedAt,
+              kind: "reserved",
+              market: l.marketplace,
+              detail: "account " + u.login + " reserved onto " + l.externalId,
+            });
+          }
+          if (u.messagedAt) {
+            trail.push({
+              at: u.messagedAt,
+              kind: "message_sent",
+              market: l.marketplace,
+              detail: "credentials for " + u.login + " sent to the buyer",
+            });
+          }
+          if (u.deliveredAt) {
+            trail.push({
+              at: u.deliveredAt,
+              kind: "delivered",
+              market: l.marketplace,
+              detail:
+                "delivery confirmed for " + u.login +
+                " ($" + (Number(l.price) || 0).toFixed(2) + ")",
+            });
+          }
+        }
+      }
+
+      const farm = await FarmServiceOrder.findOne({
+        $or: [{ orderId: id }, { orderId: rx }],
+      }).lean();
+      if (farm) {
+        const add = (at, kind, detail) => at && trail.push({ at, kind, market: farm.market, detail });
+        add(farm.createdAt, "order_seen", "rent-farm order claimed: " + farm.game + " / " + farm.days + "d x" + farm.quantity);
+        add(farm.provisionedAt, "provisioned", (farm.accounts || []).map((a) => a.login).join(", ") || "no accounts");
+        add(farm.messageSentAt, "message_sent", "credentials sent to the buyer");
+        add(farm.deliveredAt, "delivered", "order marked delivered");
+        if (farm.state === "failed" || farm.state === "cancelled") {
+          add(farm.updatedAt, farm.state, farm.lastError || "");
+        }
+      }
+
+      const events = await SystemEvent.find(
+        { $or: [{ subject: rx }, { detail: rx }] },
+        { at: 1, category: 1, action: 1, actor: 1, severity: 1, detail: 1 },
+      )
+        .sort({ at: -1 })
+        .limit(50)
+        .lean();
+      for (const e of events) {
+        trail.push({
+          at: e.at,
+          kind: e.action || e.category,
+          severity: e.severity,
+          actor: e.actor,
+          detail: e.detail,
+        });
+      }
+
+      trail.sort((a, b) => new Date(a.at) - new Date(b.at));
+      res.json({
+        success: true,
+        orderId: id,
+        trail: trail.slice(0, 200),
+        listings: listings.map((l) => ({
+          marketplace: l.marketplace,
+          title: l.title,
+          externalId: l.externalId,
+          priceUsd: Number(l.price) || 0,
+        })),
+        farmOrder: farm || null,
+      });
+    } catch (e) {
+      res.status(500).json({ success: false, message: e.message });
+    }
+  },
+);
+
+// One tab of one marketplace. It matches ANY two segments and always answers,
+// so a two-segment route registered below it is never reached. The order trail
+// was registered below it for a month.
 router.get(
   "/api/market-console/:market/:category",
   requireSuperadmin,
@@ -1012,109 +1137,6 @@ router.get(
         basis:
           "SystemEvent rows mentioning this marketplace. The delivery paths " +
           "write very few of these today — that gap is why this console exists.",
-      });
-    } catch (e) {
-      res.status(500).json({ success: false, message: e.message });
-    }
-  },
-);
-
-// Everything known about ONE order, oldest first. The view the whole page exists
-// for: a buyer says "I got nothing", and this answers what we did and when.
-router.get(
-  "/api/market-console/order/:orderId",
-  requireSuperadmin,
-  enforce2fa,
-  async (req, res) => {
-    try {
-      const id = String(req.params.orderId || "").trim().slice(0, 80);
-      if (!id) return res.status(400).json({ success: false, message: "no order id" });
-      const esc = id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      const rx = new RegExp(esc, "i");
-
-      const trail = [];
-
-      const listings = await MarketplaceListing.find(
-        { "units.orderId": id },
-        { marketplace: 1, title: 1, externalId: 1, price: 1, units: 1 },
-      )
-        .limit(10)
-        .lean();
-      for (const l of listings) {
-        for (const u of l.units || []) {
-          if (String(u.orderId || "") !== id) continue;
-          if (u.addedAt) {
-            trail.push({
-              at: u.addedAt,
-              kind: "reserved",
-              market: l.marketplace,
-              detail: "account " + u.login + " reserved onto " + l.externalId,
-            });
-          }
-          if (u.messagedAt) {
-            trail.push({
-              at: u.messagedAt,
-              kind: "message_sent",
-              market: l.marketplace,
-              detail: "credentials for " + u.login + " sent to the buyer",
-            });
-          }
-          if (u.deliveredAt) {
-            trail.push({
-              at: u.deliveredAt,
-              kind: "delivered",
-              market: l.marketplace,
-              detail:
-                "delivery confirmed for " + u.login +
-                " ($" + (Number(l.price) || 0).toFixed(2) + ")",
-            });
-          }
-        }
-      }
-
-      const farm = await FarmServiceOrder.findOne({
-        $or: [{ orderId: id }, { orderId: rx }],
-      }).lean();
-      if (farm) {
-        const add = (at, kind, detail) => at && trail.push({ at, kind, market: farm.market, detail });
-        add(farm.createdAt, "order_seen", "rent-farm order claimed: " + farm.game + " / " + farm.days + "d x" + farm.quantity);
-        add(farm.provisionedAt, "provisioned", (farm.accounts || []).map((a) => a.login).join(", ") || "no accounts");
-        add(farm.messageSentAt, "message_sent", "credentials sent to the buyer");
-        add(farm.deliveredAt, "delivered", "order marked delivered");
-        if (farm.state === "failed" || farm.state === "cancelled") {
-          add(farm.updatedAt, farm.state, farm.lastError || "");
-        }
-      }
-
-      const events = await SystemEvent.find(
-        { $or: [{ subject: rx }, { detail: rx }] },
-        { at: 1, category: 1, action: 1, actor: 1, severity: 1, detail: 1 },
-      )
-        .sort({ at: -1 })
-        .limit(50)
-        .lean();
-      for (const e of events) {
-        trail.push({
-          at: e.at,
-          kind: e.action || e.category,
-          severity: e.severity,
-          actor: e.actor,
-          detail: e.detail,
-        });
-      }
-
-      trail.sort((a, b) => new Date(a.at) - new Date(b.at));
-      res.json({
-        success: true,
-        orderId: id,
-        trail: trail.slice(0, 200),
-        listings: listings.map((l) => ({
-          marketplace: l.marketplace,
-          title: l.title,
-          externalId: l.externalId,
-          priceUsd: Number(l.price) || 0,
-        })),
-        farmOrder: farm || null,
       });
     } catch (e) {
       res.status(500).json({ success: false, message: e.message });
