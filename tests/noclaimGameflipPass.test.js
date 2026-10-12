@@ -109,7 +109,7 @@ const real = {
 // Gameflip's REFUNDED orders ("rescinded"), by listing id: what the refund
 // watch reads. `refundRead` counts the reads and can make one fail.
 const refunded = [];
-const refundRead = { n: 0, fails: null, found: null };
+const refundRead = { n: 0, fails: null, found: null, read: null };
 
 function http(status, message) {
   const e = new Error(message);
@@ -151,6 +151,7 @@ test.before(async () => {
     return {
       orders: refunded.map((listingId) => ({ listingId, settled: new Date().toISOString(), updated: new Date().toISOString(), priceUsd: 0 })),
       found: refundRead.found == null ? refunded.length : refundRead.found,
+      ...(refundRead.read == null ? {} : { read: refundRead.read }),
     };
   };
   // The pass with nothing but its Gameflip steps doing work: no live Twitch
@@ -226,7 +227,7 @@ test.beforeEach(async () => {
   fleetWrites.length = 0;
   onFleetWrite = null;
   refunded.length = 0;
-  Object.assign(refundRead, { n: 0, fails: null, found: null });
+  Object.assign(refundRead, { n: 0, fails: null, found: null, read: null });
   nl.resetClocks(); // the pass's in-memory clocks (refund watch, spent listings)
   told.length = 0;
   gf.resetRenewalAlert(); // the watcher's "said once" latches
@@ -2770,20 +2771,31 @@ test("the refund watch is OFF until switched on, asks Gameflip once an hour and 
       assert.deepEqual(out.refundWatch, { asked: true, orders: 1, seen: 1 });
       assert.deepEqual(out.errors, ["gameflip refund watch: Gameflip has 340 refunded orders, 1 were read — the rest were not looked at"]);
       assert.equal((await ledgerNow(u)).note, nl.BURNED_REASON);
+      // All of them looked at, some of them not refunds after delivery (and so
+      // not kept): nothing was missed, and nothing is said.
+      nl.resetClocks();
+      refundRead.found = 5;
+      refundRead.read = 5;
+      out = await nl.runPass();
+      assert.deepEqual(out.refundWatch, { asked: true, orders: 1, seen: 0 });
+      assert.deepEqual(out.errors, []);
+      refundRead.found = null;
+      refundRead.read = null;
     });
     // A slower pace, as set: not before its own interval.
     nl.resetClocks();
+    const reads = refundRead.n;
     await withWatch(
       async () => {
         Date.now = () => t0 + 200 * 60 * 1000;
         await nl.runPass();
-        assert.equal(refundRead.n, 3);
+        assert.equal(refundRead.n, reads + 1);
         Date.now = () => t0 + (200 + 61) * 60 * 1000;
         await nl.runPass();
-        assert.equal(refundRead.n, 3, "an hour is not three");
+        assert.equal(refundRead.n, reads + 1, "an hour is not three");
         Date.now = () => t0 + (200 + 181) * 60 * 1000;
         await nl.runPass();
-        assert.equal(refundRead.n, 4);
+        assert.equal(refundRead.n, reads + 2);
       },
       { gameflipRefundWatchMinutes: 180 },
     );

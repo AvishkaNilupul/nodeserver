@@ -102,11 +102,18 @@ const FAILED_PUBLISH_ROW = / — publish failed(?: |$)/;
 // a sale, at no price, and nothing was sold — the same words every reader of a
 // "sold" ledger tells by (RETIRED_UNSOLD): whoever claimed that drop has the login.
 const USED_REASON = "a listed drop was claimed before its gameflip listing sold — its login was seen";
-// What such a row says from the moment that is put on record, and for good. It
-// is what a booking finished later (finishRefunds) reads to close the ledger in
-// the right words, and what tells the owner why the listing came down.
+// What such a row carries from the moment that is put on record, and for good:
+// a mark at the end of its NOTE. It is what a booking finished later
+// (finishRefunds) reads to close the ledger in the right words, and what keeps
+// its listing coming down (spentRowsStep). In the note, as the failed-publish
+// mark is, and for the same reason: nothing rewrites a row's note, while the
+// sale watcher writes over `lastError` on its next look at a listing that is
+// half down — and a mark lost there retired the account in a refund's words.
+const USED_ROW_MARK = " — a listed drop was claimed before it sold";
+const USED_ROW = / — a listed drop was claimed before it sold(?: |$)/;
+// …and the reason the row shows for it (lastError): for the owner's eyes only,
+// nothing decides on it.
 const USED_STAMP = "a listed drop was claimed before this listing sold — taken down, its account retired";
-const USED_STAMP_RE = /^a listed drop was claimed before this listing sold/;
 // How many accounts may be retired in 24 hours because a listed drop was found
 // claimed before the listing sold. It has happened twice in a month. A read
 // that is wrong for EVERY account — Twitch changing what it answers has broken
@@ -122,9 +129,23 @@ const USED_MAX_PER_DAY = 2;
 // Should that listing turn out refunded afterwards, the sale is taken off the
 // books again (unbookGameflipSale).
 const SALE_ORDERS = ["gameflip-sale", "buyer-claimed"];
+// The ledger note of a sale of a Gameflip listing that HAD been booked and was
+// then taken off the books (unbookGameflipSale) — a refund's words like the
+// others (RETIRED_UNSOLD), and its own: a ledger that says this was a sale
+// once, so what its farm wrote and said about that sale may still say "sale"
+// and is put right until it does not (correctUnbooked), whichever pass, or
+// process, gets to finish it. An account retired before any sale was booked
+// (BURNED_REASON) has no such records.
+const UNBOOKED_REASON = "gameflip sale refunded after it was booked — its login was seen";
 // The owner's own hand sale of a held account (removeForPoolAccount books it
 // with these words): the owner's word, never undone by anything here.
 const HAND_SALE = /^sold by hand\b/i;
+// A sold Gameflip row that still owes its chain a relist: the watcher's retry
+// lane finds it by these words on a row that reads "sold"
+// (utils/gameflipFulfiller.noteRelistFailure), so such a row keeps that status.
+const RELIST_FAILED = /^auto-relist failed/;
+// What the row of a refunded sale shows once it no longer reads "sold".
+const REFUNDED_ROW_NOTE = "its sale was refunded on Gameflip — not a sale; the account stays retired";
 // A sale's own clean-up — its farm's post-sale pass — writes what it knows of
 // the sale into the pool row, the spent view and the owner's phone, and takes
 // seconds over it (it edits bot configs). A sale un-booked under it would have
@@ -331,6 +352,12 @@ function failedPublishRow(row) {
     !!row.externalId &&
     FAILED_PUBLISH_ROW.test(String(row.note || ""))
   );
+}
+
+// A row whose unit was retired because a listed drop of its account was found
+// claimed before the listing sold (usedBeforeSold; USED_ROW_MARK).
+function usedRow(row) {
+  return USED_ROW.test(String((row && row.note) || ""));
 }
 
 // Pin claims whose credentials went into an offer no row of ours records, so
@@ -1245,11 +1272,16 @@ async function markSalesRefunded(cur) {
 //     other listing: settled, and not this one's to undo;
 //   - as THIS listing's sale, it is the sale Gameflip has refunded, and it is
 //     taken off the books (unbookGameflipSale): never released, only no
-//     longer a sale.
+//     longer a sale. And then — in the same pass or, whatever stopped it, in
+//     any later one — everything else that was written about that sale is put
+//     right (correctUnbooked). The unit is closed only when all of it is: until
+//     then it stays "refund seen, still to be booked" and is found again.
 // Returns { burned, stuck }: `burned` counts the ledgers closed as retired or
 // turned from a sale into that; `stuck` are the units STILL to book, because
-// their ledger write did not land (it is still "manual", or still a sale) or
-// its sale's own clean-up may be in the middle of writing (`why` says which).
+// their ledger write did not land (it is still "manual", or still a sale), its
+// sale's own clean-up may be in the middle of writing, or a record of the sale
+// could not be corrected (`why` says which; `booked` = the account itself is
+// closed already, only its sale is still on some book).
 // `unmarked`: the caller has Gameflip's own "cancelled" for this row right now,
 // so every unit still waiting for a buyer — and every unit booked as a sale of
 // it — is a refund's, marked or not.
@@ -1262,6 +1294,7 @@ async function bookRefunds(row, { unmarked = false } = {}) {
   for (const u of pending) {
     const ledger = ledgers.get(lower(u.login)) || null;
     let stray = "";
+    let unbooked = null; // { ledger, was }: a sale taken off the books, every record of it right
     if (!ledger) {
       stray = "no ledger of ours records it";
     } else if (ledger.status === "manual") {
@@ -1301,43 +1334,76 @@ async function bookRefunds(row, { unmarked = false } = {}) {
         }
       }
     } else if (ledger.status === "sold") {
-      if (saleOfRow(ledger, rowId)) {
-        if (cleanupMayBeRunning(ledger)) {
-          out.stuck.push({ unit: u, ledger, why: "its sale's own clean-up may still be running — tried again in a few minutes" });
+      const wait = (led, why) => out.stuck.push({ unit: u, ledger: led, why, booked: true });
+      const running = "its sale's own clean-up may still be running — tried again in a few minutes";
+      let led = ledger;
+      let was = null;
+      if (saleOfRow(led, rowId)) {
+        if (cleanupMayBeRunning(led)) {
+          wait(led, running);
           continue;
         }
-        const r = await unbookGameflipSale(row, ledger);
+        const r = await unbookGameflipSale(row, led);
         if (!r.settled) {
-          out.stuck.push({ unit: u, ledger, why: "its sale could not be taken off the books" });
+          wait(led, "its sale could not be taken off the books");
           continue;
         }
         if (r.converted) out.burned += 1;
+        was = r.was;
+        led = r.ledger;
+      }
+      if (unbookedSaleOfRow(led, rowId)) {
+        // Read again since the write above: a clean-up that began in that
+        // instant writes the sale's words AFTER anything corrected here.
+        if (cleanupMayBeRunning(led)) {
+          wait(led, running);
+          continue;
+        }
+        const why = await correctUnbooked(row, led, was);
+        if (why) {
+          wait(led, why);
+          continue;
+        }
+        unbooked = { ledger: led, was };
       }
     } else if (ledger.status !== "removed") {
       stray = "its ledger says \"" + ledger.status + "\", which is stock";
     }
-    await MarketplaceListing.updateOne(
-      { _id: row._id, units: { $elemMatch: { login: u.login, deliveredAt: null, orderId: REFUNDED_ORDER } } },
-      { $set: { "units.$.deliveredAt": new Date() } },
-    ).catch(() => {});
-    // A sale unit settled without its mark (the mark could not be written):
-    // the listing was refunded all the same, so the unit is no delivery.
-    if (u.deliveredAt && SALE_ORDERS.includes(u.orderId)) {
-      await MarketplaceListing.updateOne(
-        { _id: row._id, units: { $elemMatch: { login: u.login, orderId: u.orderId } } },
-        { $set: { "units.$.orderId": REFUNDED_ORDER } },
-      ).catch(() => {});
-    }
+    const closed = await closeRefundUnit(row, u);
+    // Said by whoever closes the unit, so once — and only after every record
+    // of the sale is right.
+    if (unbooked && closed) noteUnbooked(row, unbooked.ledger, unbooked.was);
     if (stray) noteRefundStray(row, u, ledger, stray);
   }
   return out;
 }
 
+// Close a unit whose refund is booked: it reads "refunded", and delivered to
+// nobody. Returns true for the call whose write closed it (of two, one).
+async function closeRefundUnit(row, u) {
+  let closed = false;
+  const a = await MarketplaceListing.updateOne(
+    { _id: row._id, units: { $elemMatch: { login: u.login, deliveredAt: null, orderId: REFUNDED_ORDER } } },
+    { $set: { "units.$.deliveredAt": new Date() } },
+  ).catch(() => null);
+  if (a && a.modifiedCount) closed = true;
+  // A sale unit settled without its mark (the mark could not be written):
+  // the listing was refunded all the same, so the unit is no delivery.
+  if (u.deliveredAt && SALE_ORDERS.includes(u.orderId)) {
+    const b = await MarketplaceListing.updateOne(
+      { _id: row._id, units: { $elemMatch: { login: u.login, orderId: u.orderId } } },
+      { $set: { "units.$.orderId": REFUNDED_ORDER } },
+    ).catch(() => null);
+    if (b && b.modifiedCount) closed = true;
+  }
+  return closed;
+}
+
 // The words a marked unit's account is retired with: a listing Gameflip called
 // cancelled (the refund), unless the row says its unit was marked because a
-// listed drop was claimed before the listing sold (USED_STAMP).
+// listed drop was claimed before the listing sold (usedRow).
 function retireReasonFor(row) {
-  return USED_STAMP_RE.test(String((row && row.lastError) || "")) ? USED_REASON : BURNED_REASON;
+  return usedRow(row) ? USED_REASON : BURNED_REASON;
 }
 
 // Is this "sold" ledger the sale of THIS row's Gameflip listing — and one that
@@ -1367,51 +1433,124 @@ function cleanupMayBeRunning(ledger, now = Date.now()) {
   return fresh(ledger && ledger.manualSpentAt);
 }
 
+// Was this "sold" ledger a sale of THIS row's listing that has been taken off
+// the books (UNBOOKED_REASON)? Then what was written about that sale elsewhere
+// may still be owed its correction (correctUnbooked).
+function unbookedSaleOfRow(ledger, rowId) {
+  return (
+    !!ledger &&
+    ledger.status === "sold" &&
+    String(ledger.manualListing || "") === String(rowId) &&
+    String(ledger.note || "") === UNBOOKED_REASON
+  );
+}
+
 // A sale of this row's listing that was booked — and then Gameflip refunded
 // its buyer. The account is where a sold one is and stays there (that buyer
-// has seen the login); only the SALE comes off the books:
-//   1. the ledger, by the claim layer's own write (noclaimStock.refundSale):
-//      the refund's words in its note, no price. From that moment no counter,
-//      list or demand model reads it as a sale;
-//   2. what its farm's clean-up had already written and said about the sale —
-//      that farm's own correction: a no-claim bot's spent view, pool note and
-//      message (unclaimedAutoList.correctRefundedSale; the owner is told only
-//      when that clean-up had run, i.e. the sale had been announced), an
-//      auto-farm account's marker, pool note and message
-//      (autofarmStock.correctRefundedSale).
-// Returns { settled, converted }: `settled` false = the ledger still reads as
-// a sale (the write did not land) and the caller comes back; `converted` =
-// this very call took it off the books (of two callers, one).
+// has seen the login); only the SALE comes off the books, and this is the
+// first and the deciding step of it: the ledger, by the claim layer's own
+// write (noclaimStock.refundSale) — a refund's words in its note
+// (UNBOOKED_REASON), no price. From that moment no counter, list or demand
+// model that reads the ledger takes it for a sale. Everything else that was
+// written about the sale follows it (correctUnbooked).
+// Returns { settled, converted, was, ledger }: `settled` false = the ledger
+// still reads as a sale (the write did not land) and the caller comes back;
+// `converted` = this very call took it off the books (of two callers, one),
+// with what it had said (`was`); `ledger` = as it reads now.
 async function unbookGameflipSale(row, ledger) {
-  const [mine] = await ncs.refundSale([ledger._id], { reason: BURNED_REASON, listingId: String(row._id) });
-  if (!mine) {
-    const now = await UnclaimedAccount.findById(ledger._id, { status: 1, note: 1 }).lean();
-    return { settled: !!(now && now.status === "sold" && RETIRED_UNSOLD.test(String(now.note || ""))), converted: false };
-  }
-  const login = ledger.login || ledger.loginLower || "";
+  const [mine] = await ncs.refundSale([ledger._id], { reason: UNBOOKED_REASON, listingId: String(row._id) });
+  // Whatever that call reported — a write can land and its answer be lost —
+  // the ledger itself says whether the sale is off the books.
+  const now = await UnclaimedAccount.findById(ledger._id).lean();
+  if (!now) return { settled: true, converted: false, was: null, ledger: null }; // no ledger: nothing left to un-book
+  return {
+    settled: now.status === "sold" && RETIRED_UNSOLD.test(String(now.note || "")),
+    converted: !!mine,
+    was: mine ? mine.was : null,
+    ledger: now,
+  };
+}
+
+// Everything BESIDE the ledger that says "sale" of a sale taken off the books,
+// put right. Each part corrects only what still says so, so this is simply
+// called again — by the next pass, or by another process after a restart —
+// until none of it does:
+//   1. what its farm's clean-up wrote and said: a no-claim bot's spent view
+//      and pool note (unclaimedAutoList.correctRefundedSale), an auto-farm
+//      account's once-only marker, its message and its pool note
+//      (autofarmStock.correctRefundedSale);
+//   2. what the sale watcher recorded for the demand models and the price
+//      evidence, and the row that still reads "sold" (withdrawRowSale).
+// Returns "" when every record is right, else why not — and the caller keeps
+// the unit open. A build whose other files cannot do their part (deployed
+// half-way) is one of those reasons, and is said like the others: a sale that
+// is off one book and still on the next is never called finished.
+async function correctUnbooked(row, ledger, was) {
+  const said = was || { note: "", priceUsd: Math.max(0, Number(row.price) || 0), market: "gameflip" };
   try {
-    if (String(ledger.farm || "") === "autofarm") {
-      await require("./autofarmStock").correctRefundedSale(ledger, BURNED_REASON, { was: mine.was });
+    let r;
+    if (isAutofarm(ledger)) {
+      const afs = require("./autofarmStock");
+      if (typeof afs.correctRefundedSale !== "function") return "this build's auto-farm clean-up cannot correct a refunded sale";
+      r = await afs.correctRefundedSale(ledger, UNBOOKED_REASON, { was: said });
     } else {
-      await ual().correctRefundedSale(ledger, BURNED_REASON, {
-        label: "manual no-claim listing",
-        was: mine.was,
-        announce: !!mine.was.spentAt,
-      });
+      if (typeof ual().correctRefundedSale !== "function") return "this build's no-claim clean-up cannot correct a refunded sale";
+      r = await ual().correctRefundedSale(ledger, UNBOOKED_REASON, { label: "manual no-claim listing" });
     }
+    // An answer without its list of what failed is an older build's: it logs a
+    // failed write and reports nothing, so nothing here could know.
+    if (!r || !Array.isArray(r.errors)) return "this build's clean-up does not say whether its records were corrected";
+    if (r.errors.length) return "a record of its sale could not be corrected (" + String(r.errors[0]).slice(0, 160) + ")";
+    await withdrawRowSale(row);
   } catch (e) {
-    // The ledger is right, which is what every counter reads; what was written
-    // beside it is not, and that is said rather than swallowed.
-    console.error("noclaimListings: the records of " + login + "'s refunded sale could not be corrected:", e && e.message);
+    return "a record of its sale could not be corrected (" + String((e && e.message) || e).slice(0, 160) + ")";
   }
-  // What the sale watcher recorded of this sale for the demand models and the
-  // price evidence (saleLearning.recordListingSale) is no sale any more.
-  try {
-    const learning = require("./saleLearning");
-    if (typeof learning.forgetListingSale === "function") await learning.forgetListingSale(row);
-  } catch (e) {
-    console.error("noclaimListings: the sale signal of " + login + "'s refunded sale could not be withdrawn:", e && e.message);
+  return "";
+}
+
+// What the sale watcher wrote when it booked a sale of this row's listing —
+// besides the ledger — for a sale that Gameflip has refunded:
+//   - the sale signal the demand models and the price evidence count
+//     (saleLearning.recordListingSale) is counted nowhere any more;
+//   - the row no longer reads "sold". Everything that reads a sold ROW as a
+//     sale — the price evidence, the price tracker's ledger and through it the
+//     demand model, the health page, the auto-farm's "the last unit of this
+//     bundle sold, list another" — would otherwise count it once its signal is
+//     gone, and date it to this write. It reads "removed", as the row of a
+//     listing Gameflip calls cancelled does. NOT while the row still owes its
+//     chain a relist the watcher is retrying (RELIST_FAILED: that lane reads
+//     "sold" rows only): it is left as it is, and whoever calls this next
+//     finds it once the relist has landed or was given up.
+// Both only change what still says "sale", so it is called as often as a
+// caller likes. THROWS when a write fails or this build cannot do it.
+async function withdrawRowSale(row) {
+  const learning = require("./saleLearning");
+  if (typeof learning.forgetListingSale !== "function") {
+    throw new Error("this build's sale learning cannot withdraw a sale signal");
   }
+  await learning.forgetListingSale(row);
+  // With the reason, when the row has nothing else to say; else only the status
+  // (why a chain was stopped is not written over).
+  const a = await MarketplaceListing.updateOne(
+    { _id: row._id, status: "sold", lastError: { $in: ["", null] } },
+    { $set: { status: "removed", lastError: REFUNDED_ROW_NOTE } },
+  );
+  if (a && a.modifiedCount) return;
+  await MarketplaceListing.updateOne(
+    { _id: row._id, status: "sold", $nor: [{ qtyRemaining: { $gt: 0 }, lastError: RELIST_FAILED }] },
+    { $set: { status: "removed" } },
+  );
+}
+
+// A booked sale is off the books, every record of it right, and its unit has
+// just been closed: on record, and — for a no-claim bot's account whose sale
+// its clean-up had announced (manualSpentAt: the lease that clean-up takes) —
+// said to the owner, once. (An auto-farm account's own correction has said it,
+// by its once-only marker. A sale no clean-up had got to is said by that
+// clean-up when it comes, as "RETIRED, not sold".)
+function noteUnbooked(row, ledger, was) {
+  const login = ledger.login || ledger.loginLower || "";
+  const said = was || { note: "", priceUsd: Math.max(0, Number(row.price) || 0) };
   logEvent({
     category: "noclaim_shop",
     action: "sale_refunded",
@@ -1421,11 +1560,16 @@ async function unbookGameflipSale(row, ledger) {
     game: ledger.game || "",
     count: 1,
     detail:
-      "its Gameflip listing " + String(row.externalId || "?") + " had been booked as a sale (" + mine.was.note +
-      (mine.was.priceUsd ? ", $" + mine.was.priceUsd.toFixed(2) : "") + "); Gameflip has since refunded its buyer: " +
+      "its Gameflip listing " + String(row.externalId || "?") + " had been booked as a sale (" + (said.note || "a sale") +
+      (said.priceUsd ? ", $" + Number(said.priceUsd).toFixed(2) : "") + "); Gameflip has since refunded its buyer: " +
       "the sale is off the books, the account stays retired",
   });
-  return { settled: true, converted: true };
+  if (isAutofarm(ledger) || !ledger.manualSpentAt) return;
+  try {
+    ual().sayRefundedSale(ledger, UNBOOKED_REASON, { label: "manual no-claim listing", was: said });
+  } catch (e) {
+    console.error("noclaimListings: the refund of " + login + "'s sale could not be said:", e && e.message);
+  }
 }
 
 // An account whose login a refunded buyer has seen, and which bookRefunds
@@ -1465,7 +1609,7 @@ function noteRefundStray(row, unit, ledger, why) {
 // be farming a login somebody has seen.
 const REFUND_TELL_AFTER_MS = 30 * 60 * 1000;
 const refundWaiting = new Map(); // row id -> { since, told }
-function noteRefundWaiting(row, { login = "", game = "", farm = null, why = "" } = {}) {
+function noteRefundWaiting(row, { login = "", game = "", farm = null, why = "", booked = false } = {}) {
   const id = String(row._id);
   const w = refundWaiting.get(id) || { since: Date.now(), told: false };
   refundWaiting.set(id, w);
@@ -1473,11 +1617,37 @@ function noteRefundWaiting(row, { login = "", game = "", farm = null, why = "" }
   w.told = true;
   const who = login || row.accountLogin || "its account";
   const reason = String(why || "").slice(0, 160);
+  const ext = String(row.externalId || "?");
+  // A sale that was BOOKED and then refunded: its account is closed already
+  // and can be sold nowhere — what waits is the sale coming off the books, or
+  // off a record beside them. A different thing to look at, said differently.
+  if (booked) {
+    logEvent({
+      category: "noclaim_shop",
+      action: "refund_not_booked",
+      actor: "noclaimListings",
+      severity: "error",
+      subject: who,
+      game,
+      count: 1,
+      detail:
+        "the sale of its Gameflip listing " + ext + " was refunded, but it is still on the books as a sale — the " +
+        "account itself is closed, never sold again" + (reason ? ": " + reason : ""),
+    });
+    tellOwner(
+      "⚠️ A refunded Gameflip sale is still on the books as a sale\n\n" + who + (game ? " (" + game + ")" : "") +
+        ": the sale of its Gameflip listing " + ext + " was refunded, but for " +
+        Math.round((Date.now() - w.since) / 60000) + " min it could not be taken off the books" +
+        (reason ? " (" + reason + ")" : "") + ".\nThe account itself is safe — it is closed and never sold again — " +
+        "but until this clears it still counts as a sale somewhere. It is tried again by itself; if this does " +
+        "not clear, it needs a look. Said once.",
+    );
+    return;
+  }
   // The same mark, and the same wait, for an account retired because a listed
   // drop of it was claimed before its listing sold (usedBeforeSold): said as
   // what it is.
-  const used = USED_STAMP_RE.test(String(row.lastError || ""));
-  const ext = String(row.externalId || "?");
+  const used = usedRow(row);
   logEvent({
     category: "noclaim_shop",
     action: "refund_not_booked",
@@ -1561,6 +1731,7 @@ function waitingOf(stuck) {
     game: ledger.game || "",
     farm: String(ledger.farm || ""),
     why: (stuck && stuck.why) || "its ledger could not be written",
+    booked: !!(stuck && stuck.booked),
   };
 }
 
@@ -2440,12 +2611,11 @@ async function checkUnitHealth(ledger, row, set, tally, errors) {
     // On Gameflip a claimed drop is not a sale to book here (usedBeforeSold):
     // the listing comes down, and only Gameflip's own "sold" makes it a sale.
     // And since that takes an account out of stock for good, the claim has to
-    // be of what is ON SALE: the match above is by name, the wide net, and an
-    // account that still holds the whole bundle unclaimed has had nothing of
-    // it used (a same-named drop it claimed long ago is not this one) — that
-    // one is simply still good, below.
+    // be of what is ON SALE — the match above is by name, the wide net; this
+    // one asks more (usedItems). What it does not accept is left to the two
+    // ordinary answers below: still good, or a strike toward expiry.
     if (row.marketplace === "gameflip") {
-      if (!ncs.covers(ncs.heldCounts(res.sellable || []), ncs.requiredFromSet(set))) {
+      if (usedItems(set, res, ledger).length) {
         await usedBeforeSold(ledger, latest || row, unit, tally, errors);
         return;
       }
@@ -2488,6 +2658,46 @@ async function checkUnitHealth(ledger, row, set, tally, errors) {
     count: 1,
     detail: "no longer holds the bundle — taken off " + marketLabel(row.marketplace) + " and released",
   });
+}
+
+// Which items of the bundle on sale somebody has CLAIMED on this account since
+// it was committed to its listing — the reading a retirement asks for
+// (usedBeforeSold takes an account out of stock for good, on one read). Pure.
+// `res` is the live read (inventoryForCandidate: { inv: { inProgress, drops },
+// sellable }). An item counts only when all of this holds:
+//   - fewer copies of it are still held unclaimed than the bundle promises. An
+//     account that holds every copy has had nothing of it used: item names
+//     recur across campaigns, and a same-named drop claimed in another one is
+//     not this one (seen on prod 2026-09-11);
+//   - a drop of that name shows as claimed in a campaign still in progress;
+//   - and that claim is not PROVEN older than the commitment. The account's
+//     rewards say when each was last awarded: when every reward of that name
+//     was awarded before the account was committed (manualAt), the claimed
+//     drop is from its earlier life — accounts moved here from claiming bots
+//     carry dozens — and the listed copies have simply lapsed, which is the
+//     expiry rule's case and takes two reads. No reward of that name on record
+//     proves nothing, and the item counts.
+// (A bundle claimed WHOLE leaves no campaign in progress and shows only among
+// the rewards: not seen here, as it never was — the expiry rule takes it.)
+function usedItems(set, res, ledger) {
+  const inv = (res && res.inv) || {};
+  const held = ncs.heldCounts((res && res.sellable) || []);
+  const required = ncs.requiredFromSet(set);
+  const since = ms(ledger && ledger.manualAt);
+  const out = [];
+  const seen = new Set();
+  for (const it of (set && set.items) || []) {
+    const name = lower(it && it.name);
+    const key = lower(it && it.itemKey) || ncs.itemKeyOf(it && it.name, it && it.game);
+    if (!name || seen.has(key)) continue;
+    seen.add(key);
+    if ((held.get(key) || 0) >= (required.get(key) || 0)) continue;
+    if (!(inv.inProgress || []).some((d) => d && d.claimed && lower(d.name) === name)) continue;
+    const awards = (inv.drops || []).filter((d) => d && lower(d.name) === name && d.awardedAt).map((d) => ms(d.awardedAt));
+    if (since && awards.length && awards.every((t) => t > 0 && t < since)) continue;
+    out.push(name);
+  }
+  return out;
 }
 
 // On a QUANTITY market (GGSel / Plati) a listed drop found claimed is the
@@ -2614,13 +2824,22 @@ async function usedBeforeSold(ledger, row, unit, tally, errors) {
     await later();
     return;
   }
+  // The unit's mark and the row's (USED_ROW_MARK) in ONE write: a unit marked
+  // without its row saying why would be booked in a refund's words.
+  const note = String(row.note || "");
   const marked = await MarketplaceListing.updateOne(
     {
       _id: row._id,
       status: "active",
       units: { $elemMatch: { login: unit.login, deliveredAt: null, orderId: { $ne: REFUNDED_ORDER } } },
     },
-    { $set: { "units.$.orderId": REFUNDED_ORDER, lastError: USED_STAMP } },
+    {
+      $set: {
+        "units.$.orderId": REFUNDED_ORDER,
+        note: usedRow(row) ? note : note + USED_ROW_MARK,
+        lastError: USED_STAMP,
+      },
+    },
   ).catch(() => null);
   if (!marked || !marked.modifiedCount) {
     // Not on record — its row is no longer on sale in our books (the watcher,
@@ -2698,7 +2917,7 @@ async function takeDownSpent(row) {
     if (delistingState(cur)) return { ok: false, removed: false, error: "listing is being delisted" };
     // Something IS waiting for a buyer here after all: not this path's.
     if (undeliveredUnits(cur).length) return { ok: true, removed: false };
-    const why = USED_STAMP_RE.test(String(cur.lastError || "")) ? USED_STAMP : "nothing left to sell on it — taken down";
+    const why = usedRow(cur) ? USED_STAMP : "nothing left to sell on it — taken down";
     return takeDownGameflipRow(cur, why);
   });
 }
@@ -2729,7 +2948,7 @@ async function spentRowsStep(tally, errors) {
         // A refund still to be booked on a listing Gameflip called cancelled
         // is the sale watcher's row (nobody can buy that listing); one marked
         // because its account was USED may well still be on sale.
-        (!refundUnits(r).length || USED_STAMP_RE.test(String(r.lastError || ""))) &&
+        (!refundUnits(r).length || usedRow(r)) &&
         now - ms(r.updatedAt) >= SPENT_SETTLE_MS &&
         !delistingState(r),
     )
@@ -3242,20 +3461,36 @@ async function burnGameflipUnit(row, ledger, reason = BURNED_REASON) {
 //
 // About once an hour (never more often: one read, on the limiter the sale
 // watcher lives on) every refunded order is matched against our no-claim
-// Gameflip rows, and a unit that was BOOKED as that listing's sale is marked
-// refunded — the durable mark every other refund uses. The very next step
-// (finishRefunds) takes the sale off the books; nothing is ever released: its
-// buyer has seen the login. A unit still waiting for a buyer in our books is
-// left for the watcher to book first and is found here an hour on; one already
-// marked is the booking's.
+// Gameflip rows. Gameflip's word that a listing's order was refunded is what
+// everything below goes by, and each part changes only what still says
+// "sale", so the same list read again an hour on changes nothing more:
+//   1. a unit BOOKED as that listing's sale is marked refunded — the durable
+//      mark every other refund uses. The very next step (finishRefunds) takes
+//      the sale off the books; nothing is ever released: its buyer has seen
+//      the login. Not a sale booked within the last REFUND_SETTLE_MS: the
+//      watcher may still be relisting the chain's next unit off that row, and
+//      it is found by the next read. A unit still waiting for a buyer in our
+//      books is left for the watcher to book first, and found an hour on;
+//   2. a unit CLOSED as refunded whose ledger still reads as that listing's
+//      sale is opened again (reopenUnsettled), and booked by the next step;
+//   3. a row with nothing left to book that still reads "sold" — its unit was
+//      retired before a buyer paid, or its ledger never heard of the sale —
+//      has that sale withdrawn (withdrawRowSale). Also what finishes a row
+//      that owed its chain a relist when its sale came off the books.
 //
 // OFF unless autoFarm.gameflipRefundWatch is exactly true (unreadable settings
 // = off); autoFarm.gameflipRefundWatchMinutes (10..1440, default 60) paces it.
-// The clock is in memory: a restart asks once more. Stamped BEFORE the read,
-// so a read that fails — the limiter's 429 above all — is not repeated before
-// the next hour either.
+// The clock is in memory, so a restart asks once more — but never in a
+// process's first REFUND_WATCH_BOOT_MS: one that keeps restarting must not be
+// a read each time. Stamped BEFORE the read, so a read that fails — the
+// limiter's 429 above all — is not repeated before the next hour either.
 const REFUND_WATCH_MINUTES = 60;
+const REFUND_WATCH_BOOT_MS = 10 * 60 * 1000;
+// How long after a sale was booked the watcher may still be busy with its row
+// (the relist of the chain's next unit; utils/autofarmOffers allows the same).
+const REFUND_SETTLE_MS = 30 * 60 * 1000;
 let refundWatchAt = 0;
+let bootedAt = Date.now();
 function refundWatchEveryMs() {
   try {
     const af = settings.getAutoFarm() || {};
@@ -3271,15 +3506,19 @@ async function refundWatchStep(tally, errors) {
   const everyMs = refundWatchEveryMs();
   if (!everyMs || typeof mp.gameflipRefundedOrders !== "function") return;
   const now = Date.now();
+  if (now - bootedAt < REFUND_WATCH_BOOT_MS) return;
   if (refundWatchAt && now - refundWatchAt < everyMs) return;
   refundWatchAt = now;
   tally.asked = true;
   const res = (await mp.gameflipRefundedOrders()) || {};
   const orders = Array.isArray(res.orders) ? res.orders : [];
   tally.orders = orders.length;
-  if (Number(res.found) > orders.length) {
+  // (`read`: how many it looked at — it keeps only refunds made after the
+  // order settled, so fewer kept than read is no sign of anything missed.)
+  const read = Number.isFinite(Number(res.read)) ? Number(res.read) : orders.length;
+  if (Number(res.found) > read) {
     errors.push(
-      "gameflip refund watch: Gameflip has " + Number(res.found) + " refunded orders, " + orders.length +
+      "gameflip refund watch: Gameflip has " + Number(res.found) + " refunded orders, " + read +
         " were read — the rest were not looked at",
     );
   }
@@ -3291,13 +3530,49 @@ async function refundWatchStep(tally, errors) {
     externalId: { $in: ids },
   }).lean();
   for (const row of rows) {
-    if (!saleUnits(row).length) continue;
     try {
-      tally.seen += await markSalesRefunded(row);
+      const sales = saleUnits(row);
+      if (sales.length) {
+        if (sales.every((u) => now - ms(u.deliveredAt) >= REFUND_SETTLE_MS)) tally.seen += await markSalesRefunded(row);
+        continue;
+      }
+      const reopened = await reopenUnsettled(row);
+      if (reopened) {
+        tally.reopened += reopened;
+        continue;
+      }
+      // A booking still open is finishRefunds': it withdraws the sale itself.
+      if (refundUnits(row).length) continue;
+      if (row.status === "sold" && now - ms(row.updatedAt) >= REFUND_SETTLE_MS) await withdrawRowSale(row);
     } catch (e) {
       errors.push("gameflip refund watch " + (row.externalId || row._id) + ": " + ((e && e.message) || String(e)));
     }
   }
+}
+
+// A unit of a refunded listing that was CLOSED as refunded while its ledger
+// still reads as the sale of that very listing: the sale is on the books, and
+// nothing looks at a closed unit again. That is what a build that cannot take
+// a sale off the books leaves behind — this file alone rolled back to one
+// between a refund's mark and its booking closes the unit as "a buyer's
+// already". Called only for a listing Gameflip itself lists as refunded: the
+// unit is opened again, and the booking does the rest. Returns how many.
+async function reopenUnsettled(row) {
+  const closed = (row.units || [])
+    .map(plainUnit)
+    .filter((u) => u.login && u.deliveredAt && u.orderId === REFUNDED_ORDER);
+  if (!closed.length) return 0;
+  const ledgers = await ledgersForLogins(closed.map((u) => u.login));
+  let n = 0;
+  for (const u of closed) {
+    if (!saleOfRow(ledgers.get(lower(u.login)) || null, row._id)) continue;
+    const r = await MarketplaceListing.updateOne(
+      { _id: row._id, units: { $elemMatch: { login: u.login, orderId: REFUNDED_ORDER, deliveredAt: { $ne: null } } } },
+      { $set: { "units.$.deliveredAt": null } },
+    );
+    if (r && r.modifiedCount) n++;
+  }
+  return n;
 }
 
 // Step: a refund that was SEEN and is not booked yet — a unit still marked
@@ -3545,7 +3820,7 @@ async function runPass({ sweep = false } = {}) {
     expiring: { due: 0, removed: 0 },
     limbo: { released: 0, sold: 0, retried: 0 },
     spent: { due: 0, removed: 0 },
-    refundWatch: { asked: false, orders: 0, seen: 0 },
+    refundWatch: { asked: false, orders: 0, seen: 0, reopened: 0 },
     refunds: { booked: 0, waiting: 0 },
     toppedUp: 0,
     sweep: null,
@@ -3755,14 +4030,22 @@ module.exports = {
   undeliveredUnits,
   healthStrike,
   writeMaybeLanded,
+  usedItems,
   BURNED_REASON,
+  UNBOOKED_REASON,
   USED_REASON,
   USED_STAMP,
-  // tests only: the in-memory clocks of the pass
-  resetClocks: () => {
+  USED_ROW_MARK,
+  REFUNDED_ROW_NOTE,
+  // tests only: the in-memory clocks of the pass (`booted`: when this process
+  // came up, for the refund watch's first read; long ago unless given)
+  resetClocks: ({ booted = 0 } = {}) => {
     refundWatchAt = 0;
+    bootedAt = booted;
     usedHeldToldAt = 0;
     spentTriedAt.clear();
     spentStillUp.clear();
+    refundWaiting.clear();
+    refundStrayTold.clear();
   },
 };

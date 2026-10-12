@@ -83,6 +83,7 @@ test("one read: our own orders as SELLER that read rescinded — each with its l
       { listingId: "listing-2", settled: "2026-01-05T10:01:00.000Z", updated: "2026-01-05T11:30:00.000Z", priceUsd: 8 },
     ],
     found: 2,
+    read: 2,
   });
   assert.strictEqual(calls.length, 1, "one GET");
   assert.strictEqual(calls[0].path, "/exchange");
@@ -103,15 +104,20 @@ test("only what Gameflip itself calls RESCINDED is returned — a filter it igno
         order(5, "pending_rescinding"),
         order(6, "RESCINDED"),
         order(7, "rescinded", { listing_id: "" }),
+        // Rescinded before it ever settled: nothing was delivered, and its
+        // listing is back on sale — a later sale of it is a real one.
+        order(8, "rescinded", { settled: null }),
+        order(9, "rescinded", { settled: undefined }),
         null,
         "rescinded",
       ],
-      9,
+      11,
     ),
   );
   const out = await mod.gameflipRefundedOrders();
   assert.deepStrictEqual(out.orders.map((o) => o.listingId), ["listing-4"]);
-  assert.strictEqual(out.found, 9, "and what Gameflip counted is passed on, so the caller can tell");
+  assert.strictEqual(out.found, 11, "and what Gameflip counted is passed on…");
+  assert.strictEqual(out.read, 11, "…with how many were looked at: all of them, so nothing was missed");
 });
 
 test("more than a page: read page by page, `maxPages` at most — and `found` says when there are more than were read", async () => {
@@ -120,6 +126,7 @@ test("more than a page: read page by page, `maxPages` at most — and `found` sa
   let out = await w.mod.gameflipRefundedOrders();
   assert.strictEqual(out.orders.length, 202);
   assert.strictEqual(out.found, 202);
+  assert.strictEqual(out.read, 202);
   assert.deepStrictEqual(w.calls.map((c) => c.params.start), [0, 100, 200]);
 
   // Three full pages and Gameflip says there are more: not asked a fourth time.
@@ -127,6 +134,7 @@ test("more than a page: read page by page, `maxPages` at most — and `found` sa
   out = await w.mod.gameflipRefundedOrders();
   assert.strictEqual(w.calls.length, 3);
   assert.strictEqual(out.orders.length, 300);
+  assert.strictEqual(out.read, 300);
   assert.strictEqual(out.found, 950, "the caller sees that 650 were not looked at");
 
   // A short page ends it, whatever `found` says.
@@ -138,7 +146,7 @@ test("more than a page: read page by page, `maxPages` at most — and `found` sa
 test("nothing refunded, or an answer in another shape: an empty list, never a guess", async () => {
   for (const body of [page([]), { data: { status: "SUCCESS", data: null } }, { data: {} }, { data: { data: { exchanges: "none" } } }]) {
     const { mod } = load(() => body);
-    assert.deepStrictEqual(await mod.gameflipRefundedOrders(), { orders: [], found: 0 });
+    assert.deepStrictEqual(await mod.gameflipRefundedOrders(), { orders: [], found: 0, read: 0 });
   }
   // A bare array (the shape the listing search answers in) is read as one.
   const { mod } = load(() => ({ data: { data: [order(3)] } }));

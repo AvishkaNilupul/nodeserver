@@ -609,8 +609,10 @@ async function gameflipListingIdsByStatus(status) {
 // no-claim lifecycle pass asks about once an hour): Gameflip's limiter is
 // shared with the sale watcher, and a handful of calls in a minute earns 429
 // for minutes. Returns { orders: [{ listingId, settled, updated, priceUsd }],
-// found } — `found` is Gameflip's own count, so a caller can tell when there
-// are more than were read. Throws like every other read here.
+// found, read } — `found` is Gameflip's own count and `read` how many orders
+// this looked at (more than it kept, when some were not refunds after all), so
+// a caller can tell when there are more than were read. Throws like every
+// other read here.
 async function gameflipRefundedOrders({ limit = 100, maxPages = 3 } = {}) {
   const keys = requireKeys("gameflip");
   const per = Math.max(1, Math.min(100, Math.floor(Number(limit)) || 100));
@@ -634,6 +636,11 @@ async function gameflipRefundedOrders({ limit = 100, maxPages = 3 } = {}) {
         // takes a SALE off the books on this answer, and a filter Gameflip one
         // day ignores must not turn each order we ever had into a refund.
         if (!x || String(x.status || "") !== "rescinded" || !x.listing_id) continue;
+        // …and only a refund AFTER the order settled: that is when the buyer
+        // had the goods and the listing stays "sold". One that never settled
+        // delivered nothing, and its listing went back on sale — where a later
+        // buyer's sale is a real one.
+        if (!x.settled) continue;
         orders.push({
           listingId: String(x.listing_id),
           settled: x.settled || null,
@@ -646,7 +653,7 @@ async function gameflipRefundedOrders({ limit = 100, maxPages = 3 } = {}) {
   } catch (e) {
     throw apiError("Gameflip refunded orders", e);
   }
-  return { orders, found };
+  return { orders, found, read };
 }
 
 // Gameflip's status patches cannot be trusted on the way DOWN either. The

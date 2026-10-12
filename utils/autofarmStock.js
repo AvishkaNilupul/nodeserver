@@ -1177,7 +1177,18 @@ async function retirePending({ limit = 10, deps, held = false } = {}) {
       const game = settings.normGameName ? settings.normGameName(l.game) : lower(l.game);
       const games = new Set((Array.isArray(pool.soldGames) ? pool.soldGames : []).filter(Boolean));
       if (game) games.add(game);
-      const note = ("spent — " + SPENT_LABEL + " (" + (l.note || l.soldMarket || "sold") + ")").slice(0, 200);
+      // In the ledger's words as they read NOW. `l` was read before this pass
+      // went to every bot host, twice; a sale taken off the books since
+      // (noclaimStock.refundSale) must not be written here as a sale after its
+      // own correction has run (correctRefundedSale, below).
+      let why = l.note;
+      try {
+        const now = await d.UnclaimedAccount.findById(l._id, { note: 1 }).lean();
+        if (now && /login was seen/i.test(str(now.note))) why = now.note;
+      } catch {
+        /* unreadable: the words it was read with */
+      }
+      const note = ("spent — " + SPENT_LABEL + " (" + (why || l.soldMarket || "sold") + ")").slice(0, 200);
       // `listed` is the tick a vault unit put on the row while it was on a
       // shelf; a sold account is on none.
       await d.AvailableAccount.updateOne(
@@ -1293,11 +1304,15 @@ async function writeSaleSignal(d, ledger, bot) {
 //     owner is told that sale was refunded.
 //     Either way the marker ends up counted nowhere and at no price.
 //   - the pool note retirePending left says the refund's words.
-// Returns { told: "" | "retired" | "refunded", pool }. Never throws.
+// Each is corrected only while it still says "sale", so a caller simply calls
+// again until it is done. Returns { told: "" | "retired" | "refunded", pool,
+// errors }: what THIS call said and changed, and — one line each — every read
+// or write that failed. A caller must not call the sale corrected while
+// `errors` is not empty. Never throws.
 const REFUND_MARK = "refunded";
 async function correctRefundedSale(ledger, reason, { was = {}, deps } = {}) {
   const d = deps || defaultDeps();
-  const out = { told: "", pool: false };
+  const out = { told: "", pool: false, errors: [] };
   if (!ledger || ledger.farm !== FARM || !/login was seen/i.test(str(reason))) return out;
   const login = str(ledger.login);
   const game = str(ledger.game).trim();
@@ -1338,6 +1353,7 @@ async function correctRefundedSale(ledger, reason, { was = {}, deps } = {}) {
       }
     }
   } catch (e) {
+    out.errors.push("sale marker: " + ((e && e.message) || e));
     console.error("autofarmStock: marker of a refunded sale (" + login + ") not corrected:", e && e.message);
   }
   try {
@@ -1354,6 +1370,7 @@ async function correctRefundedSale(ledger, reason, { was = {}, deps } = {}) {
       out.pool = !!(r && (r.modifiedCount || r.nModified));
     }
   } catch (e) {
+    out.errors.push("pool note: " + ((e && e.message) || e));
     console.error("autofarmStock: pool note of a refunded sale (" + login + ") not corrected:", e && e.message);
   }
   if (!out.told) return out;

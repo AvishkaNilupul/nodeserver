@@ -3129,19 +3129,16 @@ async function spendAccount(ledger, reason, opts = {}) {
 // the sale is put right:
 //   - the spent view carries neither flag and says why the account left;
 //   - the pool note says the refund's words where it said the sale's — only a
-//     note this farm's own clean-up wrote, in the form it wrote it;
-//   - `announce`: the owner is told that the sale was refunded. The CALLER
-//     decides, and passes it once: only whoever took the sale off the books
-//     knows that it had been announced (the post-sale pass had run) and that
-//     nobody else is saying so (noclaimStock.refundSale converts once).
-// The two records are corrected whenever they still say "sale", so a caller
-// that could not finish simply calls again. Returns { view, pool, told }.
-// Never throws.
+//     note this farm's own clean-up wrote, in the form it wrote it.
+// Each is corrected only while it still says "sale", so a caller simply calls
+// again until it is done. Returns { view, pool, errors }: what THIS call
+// changed, and — one line each — every read or write that failed. A caller
+// must not call the sale corrected while `errors` is not empty. Never throws.
+// (Telling the owner is the caller's, once it is all done: sayRefundedSale.)
 async function correctRefundedSale(ledger, reason, opts = {}) {
-  const out = { view: false, pool: false, told: false };
+  const out = { view: false, pool: false, errors: [] };
   if (!ledger || !retiredUnsold(reason)) return out;
   const label = String(opts.label || "");
-  const was = opts.was || {};
   const login = String(ledger.login || "");
   const loginLower = login.toLowerCase();
   const why = (label ? label + ": " : "unclaimed auto-list: ") + reason;
@@ -3154,7 +3151,8 @@ async function correctRefundedSale(ledger, reason, opts = {}) {
       out.view = !!(r && r.modifiedCount);
     }
   } catch (e) {
-    console.error("unclaimedAutoList: spent view of a refunded sale (" + login + ") not corrected:", e.message);
+    out.errors.push("spent view: " + ((e && e.message) || e));
+    console.error("unclaimedAutoList: spent view of a refunded sale (" + login + ") not corrected:", e && e.message);
   }
   try {
     const pool = ledger.poolAccountId
@@ -3176,10 +3174,22 @@ async function correctRefundedSale(ledger, reason, opts = {}) {
       out.pool = !!(r && r.modifiedCount);
     }
   } catch (e) {
-    console.error("unclaimedAutoList: pool note of a refunded sale (" + login + ") not corrected:", e.message);
+    out.errors.push("pool note: " + ((e && e.message) || e));
+    console.error("unclaimedAutoList: pool note of a refunded sale (" + login + ") not corrected:", e && e.message);
   }
-  if (opts.announce !== true) return out;
-  out.told = true;
+  return out;
+}
+
+// …and the owner is told that a sale this farm had announced was refunded:
+// one message, in the words its "SOLD" came in. The CALLER decides whether and
+// when — only whoever took the sale off the books knows that it had been
+// announced and that every record of it is right — and calls this once.
+// `was`: what the sale had said ({ note, priceUsd }). Never throws.
+function sayRefundedSale(ledger, reason, opts = {}) {
+  if (!ledger || !retiredUnsold(reason)) return false;
+  const label = String(opts.label || "");
+  const was = opts.was || {};
+  const login = String(ledger.login || "");
   const price = Math.max(0, Number(was.priceUsd) || 0);
   logEvent({
     category: "unclaimed",
@@ -3204,7 +3214,7 @@ async function correctRefundedSale(ledger, reason, opts = {}) {
       "was seen — and is never sold again.\nReason: " +
       reason,
   ).catch((e) => console.error("unclaimed refund notify error:", e.message));
-  return out;
+  return true;
 }
 
 // EXPIRY path: every drop this account was listed with is gone. Take its unit
@@ -3530,7 +3540,29 @@ const NOCLAIM_LEGACY_NOTE = /^(unclaimed stock|deployed to |assigned to a bot|ma
 // `deployedElsewhere` = a managed bot has it deployed (BotAccount.configFile):
 // then the pool row belongs to that system and its note is left alone.
 async function handToRecycler(x, botIds, { deployedElsewhere = false } = {}) {
-  const { p, l, reason } = x;
+  const { p } = x;
+  let { l, reason } = x;
+  // `l` was read before this pass went to the bot hosts — minutes ago, when a
+  // host is slow. A sale taken off the books since (noclaimStock.refundSale)
+  // is no sale, and everything below is written from what the ledger says
+  // NOW, in the words soldRetireReason would pass for it: the pool note and
+  // the spent view written from the old copy said "sale" for good, after
+  // their own correction had already run.
+  if (l && l._id) {
+    let now = null;
+    try {
+      now = await UnclaimedAccount.findById(l._id).lean();
+    } catch {
+      now = null; // unreadable: the copy it came with is all there is
+    }
+    if (now) {
+      l = now;
+      if (now.status === "sold" && retiredUnsold(now.note) && !retiredUnsold(reason) && !reclaimedAfterSale(p, now)) {
+        reason = String(now.note);
+        x.reason = reason; // the caller counts by it (retireSoldFromBots)
+      }
+    }
+  }
   // Leaving its bot over a refunded sale (soldRetireReason passes that
   // ledger's own words): the same hand-over, recorded as what it is.
   const unsold = retiredUnsold(reason);
@@ -5683,6 +5715,7 @@ module.exports = {
   chooseCapReleases,
   allocateCapKeep,
   correctRefundedSale,
+  sayRefundedSale,
   archiveStatusFilter,
   archiveStatus,
   archiveItemKey,
