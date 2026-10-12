@@ -186,6 +186,13 @@ const REFUNDED_ORDER_ID = "gameflip-cancelled";
 function refundedUnit(unit) {
   return !!unit && String(unit.orderId || "") === REFUNDED_ORDER_ID;
 }
+// A row whose every stamped unit is a refunded sale's sold nothing: its sale
+// counter (bumped when the watcher saw "sold", before the refund) is no unit
+// sold either.
+function refundedRow(row) {
+  const stamped = ((row && row.units) || []).filter((u) => u && u.deliveredAt);
+  return stamped.length > 0 && stamped.every(refundedUnit);
+}
 
 /* ------------------------------- the rollup ------------------------------ */
 
@@ -285,7 +292,7 @@ async function rollup() {
       else p.errors += 1;
     }
     if (r.lastError) p.errorsHistorical += 1;
-    p.unitsSold += Number(r.unitsSold) || 0;
+    if (!refundedRow(r)) p.unitsSold += Number(r.unitsSold) || 0;
     // A bulk pack row's price is for the whole pack of N accounts; each
     // delivered account carries 1/N of it (docs/bulk-packs/PACKS-2.md).
     const price = (Number(r.price) || 0) / packSizeOf(r);
@@ -1135,6 +1142,10 @@ router.get(
 );
 
 module.exports = router;
+// tests only: the one-minute rollup cache.
+module.exports.resetRollupCache = () => {
+  rollupCache = { at: 0, data: null };
+};
 module.exports.MARKETS = MARKETS;
 module.exports.parseCursor = parseCursor;
 module.exports.makeCursor = makeCursor;

@@ -3121,6 +3121,92 @@ async function spendAccount(ledger, reason, opts = {}) {
   ).catch((e) => console.error("unclaimed sale notify error:", e.message));
 }
 
+// A sale this farm had already cleaned up after — spendAccount above, or the
+// net under it (handToRecycler) — turned out REFUNDED, and its ledger has been
+// taken off the books as a sale (noclaimStock.refundSale: `reason` is the
+// refund's, now the ledger's note). The account stays exactly where a sold one
+// is: out of its bot, its pool row spent, never stock. What was WRITTEN about
+// the sale is put right:
+//   - the spent view carries neither flag and says why the account left;
+//   - the pool note says the refund's words where it said the sale's — only a
+//     note this farm's own clean-up wrote, in the form it wrote it;
+//   - `announce`: the owner is told that the sale was refunded. The CALLER
+//     decides, and passes it once: only whoever took the sale off the books
+//     knows that it had been announced (the post-sale pass had run) and that
+//     nobody else is saying so (noclaimStock.refundSale converts once).
+// The two records are corrected whenever they still say "sale", so a caller
+// that could not finish simply calls again. Returns { view, pool, told }.
+// Never throws.
+async function correctRefundedSale(ledger, reason, opts = {}) {
+  const out = { view: false, pool: false, told: false };
+  if (!ledger || !retiredUnsold(reason)) return out;
+  const label = String(opts.label || "");
+  const was = opts.was || {};
+  const login = String(ledger.login || "");
+  const loginLower = login.toLowerCase();
+  const why = (label ? label + ": " : "unclaimed auto-list: ") + reason;
+  try {
+    if (loginLower) {
+      const r = await NoclaimSpentAccount.updateOne(
+        { loginLower, sold: true },
+        { $set: { sold: false, soldWhy: "retired, not sold — " + why } },
+      );
+      out.view = !!(r && r.modifiedCount);
+    }
+  } catch (e) {
+    console.error("unclaimedAutoList: spent view of a refunded sale (" + login + ") not corrected:", e.message);
+  }
+  try {
+    const pool = ledger.poolAccountId
+      ? await AvailableAccount.findById(ledger.poolAccountId, { status: 1, claimedNote: 1 }).lean()
+      : null;
+    const note = String((pool && pool.claimedNote) || "");
+    let next = "";
+    if (pool && pool.status === "claimed" && SPENT_NOTE.test(note) && !retiredUnsold(note)) {
+      const mine = "spent — " + (label || "unclaimed auto-listed") + " (";
+      const net = /\s\((taken out of no-claim bot [^)]*)\)$/.exec(note);
+      if (note.startsWith(mine)) next = mine + reason + ")";
+      else if (net) next = "spent — " + reason + " (" + net[1] + ")";
+    }
+    if (next && next !== note) {
+      const r = await AvailableAccount.updateOne(
+        { _id: pool._id, status: "claimed", claimedNote: note },
+        { $set: { claimedNote: next } },
+      );
+      out.pool = !!(r && r.modifiedCount);
+    }
+  } catch (e) {
+    console.error("unclaimedAutoList: pool note of a refunded sale (" + login + ") not corrected:", e.message);
+  }
+  if (opts.announce !== true) return out;
+  out.told = true;
+  const price = Math.max(0, Number(was.priceUsd) || 0);
+  logEvent({
+    category: "unclaimed",
+    action: "retired",
+    actor: "unclaimedAutoList",
+    subject: login || ledger._id || "",
+    game: ledger.game || "",
+    count: 1,
+    detail:
+      "refunded after it was booked sold (" + (was.note || "a sale") + (price ? ", $" + price.toFixed(2) : "") +
+      ") — retired, not sold (" + reason + ") — " + (ledger.source || "") + " account " + login,
+  });
+  sendTelegram(
+    "↩️ REFUNDED — not a sale after all (" + (label || "unclaimed auto-list") + ")\n\n" +
+      (login || "?") +
+      "\nGame: " +
+      (ledger.game || "?") +
+      "\nSource: " +
+      (ledger.source || "?") +
+      "\nIt was booked as SOLD (" + (was.note || "a sale") + (price ? ", $" + price.toFixed(2) : "") +
+      "). That sale was refunded: it is off the books as a sale.\nThe account stays retired — its login " +
+      "was seen — and is never sold again.\nReason: " +
+      reason,
+  ).catch((e) => console.error("unclaimed refund notify error:", e.message));
+  return out;
+}
+
 // EXPIRY path: every drop this account was listed with is gone. Take its unit
 // off its listing and park the ledger "expired" — and nothing else.
 //
@@ -3516,7 +3602,12 @@ async function handToRecycler(x, botIds, { deployedElsewhere = false } = {}) {
       ...(l.manualListing && !l.manualSpentAt ? { manualSpentAt: at } : {}),
     };
     if (Object.keys($set).length) {
-      await UnclaimedAccount.updateOne({ _id: l._id, status: "sold" }, { $set }).catch(() => {});
+      // `l` was read before this pass went to the bot hosts. Should its sale
+      // have been taken off the books since (noclaimStock.refundSale), the
+      // sale's note above must not land on the refund's: the write is then
+      // not made at all, and that farm's own post-sale pass finishes it.
+      const same = "note" in $set ? { _id: l._id, status: "sold", note: { $not: RETIRED_UNSOLD } } : { _id: l._id, status: "sold" };
+      await UnclaimedAccount.updateOne(same, { $set }).catch(() => {});
     }
   }
   await markOwnerUnlisted({ source: "noclaim", poolAccountId: String(p._id) });
@@ -5591,6 +5682,7 @@ module.exports = {
   gameCapKey,
   chooseCapReleases,
   allocateCapKeep,
+  correctRefundedSale,
   archiveStatusFilter,
   archiveStatus,
   archiveItemKey,

@@ -191,4 +191,19 @@ function unitsSoldSince(lastStock, remaining) {
   return gone > 0 ? Math.floor(gone) : 0;
 }
 
-module.exports = { recordListingSale, unitsSoldSince, gamesForSet };
+// A sale that was recorded for a listing and then REFUNDED: its signals stop
+// being sales. They are kept — the listing's unit numbering rests on its
+// counter and on these keys — and re-labelled "drop_reserved", the source
+// nothing reads as demand, as revenue or as a price somebody paid.
+// For a listing that sells ONE unit (a Gameflip auto-delivery listing): this
+// forgets every sale the row ever recorded. Returns how many were re-labelled.
+async function forgetListingSale(listing) {
+  if (!listing || !listing._id || !/^[a-f0-9]{24}$/i.test(String(listing._id))) return 0;
+  const r = await SaleSignal.updateMany(
+    { dedupeKey: new RegExp("^sold:" + String(listing._id) + ":"), source: "listing_sold" },
+    { $set: { source: "drop_reserved" } },
+  );
+  return (r && r.modifiedCount) || 0;
+}
+
+module.exports = { recordListingSale, forgetListingSale, unitsSoldSince, gamesForSet };

@@ -1369,6 +1369,81 @@ async function markSold(ledgerIds, { market = "", priceUsd = 0, reason = "", ord
   return n;
 }
 
+// Take a SALE off the books: a ledger that was closed as sold, whose sale was
+// then REFUNDED. markSold cannot do this — it never re-words a ledger closed
+// over a refund, and for the same reason it never takes a recorded price back
+// with a blank — so un-booking is its own write, and the only one.
+//
+// Nothing is released, ever. The ledger stays "sold", the status no claim can
+// take an account from (its buyer has seen the login), and becomes exactly
+// what a refund's ledger is: the refund's words in its note, no price. Every
+// reader that means a SALE by "sold" tells by those words (RETIRED_UNSOLD), so
+// a `reason` without them is refused — it would leave a "sale" at no price.
+//   `listingId`: only the sale of THAT listing's unit (the ledger still names
+//   the row it was a unit of). A later sale of the same account somewhere else
+//   is nobody's to undo from here.
+// Never the owner's own hand sale ("sold by hand"): that is the owner's word.
+// Compare-and-set on the note the ledger was read with, so of two callers one
+// un-books. Returns what THIS call converted, with what each had said:
+// [{ id, login, game, farm, was: { note, priceUsd, market, spentAt } }].
+const HAND_SALE = /^sold by hand\b/i;
+async function refundSale(ledgerIds, { reason = "", listingId = "" } = {}) {
+  const ids = idList(ledgerIds);
+  const why = str(reason).trim();
+  if (!ids.length) return [];
+  if (!RETIRED_UNSOLD.test(why)) {
+    throw new Error("noclaimStock.refundSale: the reason must be a refund's (\"… login was seen\"), got: " + (why || "(none)"));
+  }
+  const lid = str(listingId).trim();
+  const rows = await UnclaimedAccount.find({
+    _id: { $in: ids },
+    status: "sold",
+    // This layer's rows only, as in markSold.
+    manualAt: { $ne: null },
+  }).lean();
+  const out = [];
+  for (const l of rows) {
+    const note = str(l.note);
+    if (RETIRED_UNSOLD.test(note) || HAND_SALE.test(note)) continue;
+    if (lid && str(l.manualListing) !== lid) continue;
+    const $set = { note: why, soldPriceUsd: 0 };
+    // What hands a closed ledger to its farm's post-sale pass (markSold).
+    if (!l.manualDeliveredAt) $set.manualDeliveredAt = new Date();
+    let r = null;
+    try {
+      r = await UnclaimedAccount.updateOne({ _id: l._id, status: "sold", note: l.note == null ? { $in: [null, ""] } : l.note }, { $set });
+    } catch (e) {
+      console.error("noclaimStock refundSale of " + String(l._id) + " failed:", e && e.message);
+      continue;
+    }
+    if (!r || !r.modifiedCount) continue;
+    out.push({
+      id: String(l._id),
+      login: str(l.login),
+      game: str(l.game),
+      farm: str(l.farm),
+      was: {
+        note,
+        priceUsd: Math.max(0, Number(l.soldPriceUsd) || 0),
+        market: str(l.soldMarket) || str(l.market),
+        spentAt: l.manualSpentAt || null,
+      },
+    });
+  }
+  if (out.length) {
+    logSafely({
+      category: "noclaim_shop",
+      action: "retired",
+      actor: "noclaimStock",
+      count: out.length,
+      detail:
+        out.length + " no-claim account(s) taken off the books as sold: refunded — " + why + " (" +
+        out.map((x) => x.login + ", was \"" + x.was.note + "\"" + (x.was.priceUsd ? " at $" + x.was.priceUsd.toFixed(2) : "")).join("; ") + ")",
+    });
+  }
+  return out;
+}
+
 // Run the post-sale bookkeeping of DELIVERED manual sales: take the account
 // out of its bot, stamp the pool row, log it to the spent view
 // (unclaimedAutoList.spendAccount). Oldest sale first; one failure never
@@ -1413,10 +1488,16 @@ async function spendPending({ limit = 10 } = {}) {
       continue;
     }
     if (!leased || !leased.modifiedCount) continue;
+    // Spent as the ledger reads NOW, under the lease: the list above was read
+    // before the accounts ahead of this one were taken out of their bots, and
+    // a sale refunded in that time (refundSale) must be announced and recorded
+    // as the refund it has become — never as the sale the stale copy says. A
+    // read that fails leaves the copy from the list, as before.
+    const now = (await safely("spend re-read", () => UnclaimedAccount.findById(l._id).lean())) || l;
     try {
-      await ual().spendAccount(l, l.note || "manual listing sale", {
-        priceUsd: l.soldPriceUsd,
-        market: l.soldMarket,
+      await ual().spendAccount(now, now.note || "manual listing sale", {
+        priceUsd: now.soldPriceUsd,
+        market: now.soldMarket,
         removeFromProduct: false,
         label: "manual no-claim listing",
       });
@@ -1479,6 +1560,7 @@ module.exports = {
   releaseClaim,
   refundSeenFor,
   markSold,
+  refundSale,
   spendPending,
   ledgerForLogin,
 };
