@@ -726,10 +726,18 @@ router.get(
       if (category === "deliveries") {
         // Units carry the order id and the delivery stamp — the only per-order
         // record that exists. Read the listings that hold them, newest first.
+        //
+        // $elemMatch, and it has to be. `"units.deliveredAt": { $ne: null }`
+        // reads like "a unit was delivered", but on an array Mongo answers "no
+        // unit is undelivered" — true of a listing with NO units, false of one
+        // with stock left. With that filter (found 2026-10-12) this tab was
+        // mostly listings that had never delivered anything, shown as a bare
+        // title and price, while a live offer's delivered orders were missing
+        // from it; the card above counts units one by one, so the two disagreed.
         const rows = await MarketplaceListing.find(
           {
             marketplace: market,
-            "units.deliveredAt": { $ne: null },
+            units: { $elemMatch: { deliveredAt: { $ne: null } } },
             ...olderThan("updatedAt", cur),
           },
           { title: 1, price: 1, externalId: 1, units: 1, updatedAt: 1, set: 1 },
