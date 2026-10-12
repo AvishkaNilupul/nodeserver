@@ -107,6 +107,14 @@ const USED_REASON = "a listed drop was claimed before its gameflip listing sold 
 // the right words, and what tells the owner why the listing came down.
 const USED_STAMP = "a listed drop was claimed before this listing sold — taken down, its account retired";
 const USED_STAMP_RE = /^a listed drop was claimed before this listing sold/;
+// How many accounts may be retired in 24 hours because a listed drop was found
+// claimed before the listing sold. It has happened twice in a month. A read
+// that is wrong for EVERY account — Twitch changing what it answers has broken
+// reads here before — would otherwise retire each unit on sale, list the
+// chain's next account, and retire that one a pass later: the whole stock, an
+// account every ten minutes. Past the limit nothing is retired and nothing is
+// taken down, and the owner is told to look.
+const USED_MAX_PER_DAY = 2;
 // What a unit carries once it was booked as a SALE of its Gameflip listing: by
 // the sale watcher's sold path ("gameflip-sale"), or — until 2026-10-12, when
 // that rule ended for Gameflip (usedBeforeSold) — by the health step that found
@@ -2539,17 +2547,35 @@ async function bookClaimedSale(ledger, row, unit, now, tally) {
 //       3. the listing is taken down, verified, and the chain lists its next
 //          unit (takeDownSpent — tried again every pass until Gameflip no
 //          longer has it: spentRowsStep).
+// Bounded twice, because this takes stock away for good and puts the chain's
+// next account on sale: one unit a pass, and USED_MAX_PER_DAY a day — past
+// that nothing is retired or taken down and the owner is told to look.
 async function usedBeforeSold(ledger, row, unit, tally, errors) {
   const login = unit.login;
+  // ONE of these a pass: it asks Gameflip — on the limiter the sale watcher
+  // lives on — and may take a listing down. Reserved before anything is
+  // awaited, so two reads that finish together cannot both go on; the others
+  // are found again by the next pass.
+  if (tally.usedAsked) return;
+  tally.usedAsked = true;
+  // Whatever becomes of this one, it is not the first read of the next pass:
+  // a unit that cannot be settled yet (a buyer still paying, Gameflip not
+  // answering) must not keep the ones behind it from being looked at.
+  const later = () =>
+    UnclaimedAccount.updateOne({ _id: ledger._id, status: "manual" }, { $set: { lastCheckedAt: new Date() } }).catch(() => {});
   const st = await gameflipState(row.externalId);
   if (!st) {
     errors.push(
       "claimed " + login + ": a listed drop was claimed, but Gameflip would not say whether its listing sold — " +
         "nothing booked, asked again next pass",
     );
+    await later();
     return;
   }
-  if (st === "sold" || st === "sale_pending" || st === "cancelled") return;
+  if (st === "sold" || st === "sale_pending" || st === "cancelled") {
+    await later();
+    return;
+  }
   // Unsold is what Gameflip calls unsold — on sale, off sale with the login in
   // it, or gone — never a status this does not know: an account is not retired
   // on a word nobody has read before.
@@ -2558,6 +2584,34 @@ async function usedBeforeSold(ledger, row, unit, tally, errors) {
       "claimed " + login + ": a listed drop was claimed, and Gameflip calls its listing \"" + st + "\" — " +
         "nothing booked, asked again next pass",
     );
+    await later();
+    return;
+  }
+  // …and a few a day (USED_MAX_PER_DAY). Counted off the ledgers themselves, so
+  // a restart forgets nothing; a count that cannot be made is not a "none".
+  let today = 0;
+  try {
+    today = (
+      await UnclaimedAccount.find(
+        { source: "noclaim", status: "sold", note: USED_REASON, soldAt: { $gt: new Date(Date.now() - 24 * 60 * 60 * 1000) } },
+        { _id: 1 },
+      ).lean()
+    ).length;
+  } catch (e) {
+    errors.push(
+      "claimed " + login + ": a listed drop was claimed, but today's retirements could not be counted — " +
+        "nothing booked, asked again next pass",
+    );
+    await later();
+    return;
+  }
+  if (today >= USED_MAX_PER_DAY) {
+    errors.push(
+      "claimed " + login + ": a listed drop was claimed before its listing sold, but " + today + " account(s) were " +
+        "already retired for that in the last 24 h — NOT retired, its listing left as it is: it needs a look",
+    );
+    noteUsedHeld(row, login, ledger, today);
+    await later();
     return;
   }
   const marked = await MarketplaceListing.updateOne(
@@ -2569,7 +2623,12 @@ async function usedBeforeSold(ledger, row, unit, tally, errors) {
     { $set: { "units.$.orderId": REFUNDED_ORDER, lastError: USED_STAMP } },
   ).catch(() => null);
   if (!marked || !marked.modifiedCount) {
+    // Not on record — its row is no longer on sale in our books (the watcher,
+    // or the owner, is settling it this instant) or the write failed. Nothing
+    // is booked on top of that: a ledger closed here over a row the watcher has
+    // just called SOLD would turn a real sale into a retirement.
     errors.push("claimed " + login + ": a listed drop was claimed, but that could not be put on record — tried again next pass");
+    await later();
     return;
   }
   tally.used = (tally.used || 0) + 1;
@@ -2590,6 +2649,37 @@ async function usedBeforeSold(ledger, row, unit, tally, errors) {
   const down = await takeDownSpent(cur);
   if (!down.ok) errors.push("claimed " + login + ": " + (down.error || "its listing could not be taken down — tried again next pass"));
   if (down.removed) tally.takenDown = (tally.takenDown || 0) + 1;
+}
+
+// More accounts found "used" in a day than is normal, and one held back for it
+// (USED_MAX_PER_DAY). Either the reads are wrong — then retiring would burn the
+// stock — or they are right, and a used account is on sale: only a look tells.
+// Said at most once a day (in memory: a restart may say it once more).
+let usedHeldToldAt = 0;
+function noteUsedHeld(row, login, ledger, today) {
+  if (Date.now() - usedHeldToldAt < 24 * 60 * 60 * 1000) return;
+  usedHeldToldAt = Date.now();
+  logEvent({
+    category: "noclaim_shop",
+    action: "used_held",
+    actor: "noclaimListings",
+    severity: "error",
+    subject: login,
+    game: (ledger && ledger.game) || "",
+    count: 1,
+    detail:
+      "a listed drop was claimed while its Gameflip listing " + String(row.externalId || "?") + " is unsold, but " + today +
+      " account(s) were already retired for that in the last 24 h — not retired, the listing left up",
+  });
+  tellOwner(
+    "⚠️ Accounts are being found USED faster than is normal — nothing more is retired\n\n" + login +
+      (ledger && ledger.game ? " (" + ledger.game + ")" : "") + ": a listed drop of it was claimed while its Gameflip listing " +
+      String(row.externalId || "?") + " is still unsold. " + today + " account(s) were already retired for that in the " +
+      "last 24 hours (it used to happen about twice a month), so this one was NOT retired and its listing was NOT " +
+      "taken down.\nIf the reads are wrong, retiring would burn through the stock; if they are right, a used account " +
+      "is on sale. Look at that account's inventory and at the listing — and if it really is used, tick it Sold " +
+      "on the No-claim page: that takes it off its listing and keeps it out of stock. Said at most once a day.",
+  );
 }
 
 // Take down the Gameflip listing of an ACTIVE row that has nothing left to
@@ -3567,7 +3657,10 @@ async function runPass({ sweep = false } = {}) {
     await step("health", () => healthStep(healthBudget, out.health, out.errors));
     // 5b. A Gameflip listing whose unit is closed and which is still up comes
     // down (after the health step: it retries what that step could not finish).
-    await step("spent-listings", () => spentRowsStep(out.spent, out.errors));
+    // Not in a pass whose health step has just tried a take-down of its own
+    // (usedBeforeSold): two in a row is how Gameflip's limiter is tripped, and
+    // while it is, nobody's sales are seen. That row is this step's next pass.
+    if (!out.health.used) await step("spent-listings", () => spentRowsStep(out.spent, out.errors));
     // 6. Refill GGSel / Plati rows back to their quantity.
     if (cfg.topUp) {
       await step("top-up", async () => {
@@ -3668,6 +3761,7 @@ module.exports = {
   // tests only: the in-memory clocks of the pass
   resetClocks: () => {
     refundWatchAt = 0;
+    usedHeldToldAt = 0;
     spentTriedAt.clear();
     spentStillUp.clear();
   },

@@ -3512,6 +3512,29 @@ test("runPass health, GAMEFLIP: a drop claimed before the listing sold is no sal
   assert.strictEqual(t.db.Listing.get("G1").units[0].orderId, "");
   assert.strictEqual(t.db.Ledger.get("L1").status, "manual");
 
+  // The sale watcher calls the row SOLD in the instant between Gameflip's
+  // answer and the write: nothing can be put on record, and NOTHING is booked
+  // on top — the ledger closed here would turn that real sale into a retirement.
+  t = world(undefined, {
+    ual: {
+      inventoryForCandidate: () => claimed,
+    },
+    mp: {
+      gameflipListingStatus: () => {
+        t.db.Listing.get("G1").status = "sold"; // the watcher's flip, as Gameflip answers "onsale" from a moment ago
+        return "onsale";
+      },
+    },
+  });
+  out = await t.mod.runPass();
+  assert.deepStrictEqual(out.errors, [
+    "claimed acc1: a listed drop was claimed, but that could not be put on record — tried again next pass",
+  ]);
+  assert.strictEqual(t.called("markSold").length, 0, "the ledger is not closed without the record");
+  assert.strictEqual(t.called("gameflipEndListing").length, 0);
+  assert.strictEqual(t.db.Listing.get("G1").units[0].orderId, "");
+  assert.strictEqual(t.db.Ledger.get("L1").status, "manual");
+
   // A status this has never read: no account is retired on it, and it is said.
   t = world({ gameflipListingStatus: () => "under_review" });
   out = await t.mod.runPass();
@@ -3621,6 +3644,26 @@ test("runPass health, GAMEFLIP: a drop claimed before the listing sold is no sal
   assert.deepStrictEqual(out.spent, { due: 1, removed: 0 });
   assert.strictEqual(t.called("gameflipEndListing").length, tries + 1, "tried again");
   assert.strictEqual(t.called("releaseClaim").length, 0);
+
+  // Between the step's look at its rows and its lock on one, that row has a
+  // unit waiting for a buyer again: a listing with something to sell is never
+  // taken down by it.
+  const asked = t.called("gameflipListingStatus").length;
+  const ended = t.called("gameflipEndListing").length;
+  const realFindById = t.db.Listing.findById;
+  t.db.Listing.findById = (id) => {
+    const d = t.db.Listing.get(id);
+    if (d && String(id) === "G1") {
+      d.units[0].orderId = "";
+      d.units[0].deliveredAt = null;
+    }
+    return realFindById(id);
+  };
+  out = await t.mod.runPass();
+  t.db.Listing.findById = realFindById;
+  assert.strictEqual(t.called("gameflipEndListing").length, ended, "not taken down");
+  assert.strictEqual(t.called("gameflipListingStatus").length, asked, "nor is Gameflip asked about it");
+  assert.strictEqual(t.db.Listing.get("G1").status, "active");
 });
 
 test("runPass expiry: a held unit STILL on sale with its drops about to leave is said out loud — once", async () => {

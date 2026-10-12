@@ -1919,9 +1919,11 @@ const minutesAgo = (n) => new Date(Date.now() - n * 60 * 1000);
 // One lifecycle pass with the health step on. The live read of each login in
 // `claimed` finds the listed drop CLAIMED (whoever holds the login used it);
 // every other account still holds its bundle.
-async function passWithHealth(claimed) {
+// (`budget`: how many accounts the step may read this pass — the one checked
+// longest ago first.)
+async function passWithHealth(claimed, budget = 20) {
   const quiet = settings.getNoclaimShopSettings;
-  settings.getNoclaimShopSettings = () => ({ ...quiet(), healthPerPass: 20 });
+  settings.getNoclaimShopSettings = () => ({ ...quiet(), healthPerPass: budget });
   ual.inventoryForCandidate = async (cand) => {
     const used = claimed.includes(cand.login);
     return {
@@ -2176,6 +2178,115 @@ test("fleet, a listed drop claimed: Gameflip's own answer decides — SOLD is th
   });
 });
 
+test("fleet, several accounts found used at once: one a pass and two a day — past that nothing is retired or taken down and the owner is told to look (a wrong read must not burn through the stock)", async () => {
+  await countingSuccessors(async (successors) => {
+    const units = [await fleetUnit(), await fleetUnit(), await fleetUnit()];
+    const all = units.map((u) => u.login);
+    // Which of them are retired by now (the health step reads two at a time,
+    // so WHICH one goes first is not fixed — only how many).
+    const retired = async () => {
+      const out = [];
+      for (const u of units) {
+        const l = await ledgerNow(u);
+        if (l.status === "sold") {
+          assert.equal(l.note, nl.USED_REASON);
+          out.push(u);
+        } else {
+          assert.equal(l.status, "manual");
+        }
+      }
+      return out;
+    };
+
+    // Pass 1: ONE of them — and Gameflip is asked about one listing, not three.
+    let out = await passWithHealth(all);
+    assert.deepEqual(out.errors, []);
+    assert.equal(out.health.used, 1);
+    let gone = await retired();
+    assert.equal(gone.length, 1);
+    assert.deepEqual([...new Set(calls.status)], [gone[0].ext]);
+    assert.deepEqual(calls.end, [[gone[0].ext, "onsale"]]);
+    // Pass 2: the next one.
+    out = await passWithHealth(all);
+    assert.equal(out.health.used, 1);
+    gone = await retired();
+    assert.equal(gone.length, 2);
+    assert.equal(calls.end.length, 2);
+    assert.deepEqual(successors.slice().sort(), gone.map((u) => u.ext).sort());
+    const last = units.find((u) => !gone.includes(u));
+
+    // Pass 3: two in a day already. The third is NOT retired, its listing is left up, and it is said.
+    told.length = 0;
+    out = await passWithHealth(all);
+    assert.equal(out.health.used || 0, 0);
+    assert.deepEqual(out.errors, [
+      "claimed " + last.login + ": a listed drop was claimed before its listing sold, but 2 account(s) were already retired for that in the last 24 h — NOT retired, its listing left as it is: it needs a look",
+    ]);
+    assert.equal((await retired()).length, 2);
+    assert.equal((await rowNow(last)).status, "active");
+    assert.equal((await rowNow(last)).units[0].orderId, "");
+    assert.equal(gameflip.get(last.ext), "onsale");
+    assert.equal(calls.end.length, 2);
+    const held = told.filter((m) => m.startsWith("⚠️ Accounts are being found USED faster than is normal"));
+    assert.equal(held.length, 1);
+    assert.ok(held[0].includes(last.login + " (Overwatch): a listed drop of it was claimed while its Gameflip listing " + last.ext + " is still unsold. 2 account(s) were already retired"));
+    assert.ok(held[0].includes("if it really is used, tick it Sold on the No-claim page"));
+    // Pass 4: still held, and not said again.
+    out = await passWithHealth(all);
+    assert.equal(out.errors.length, 1);
+    assert.equal(told.filter((m) => m.startsWith("⚠️ Accounts are being found USED")).length, 1, "once a day");
+    assert.equal((await ledgerNow(last)).status, "manual");
+
+    // A day on, the limit has room again.
+    await UnclaimedAccount.updateMany({ _id: { $in: gone.map((u) => u.led._id) } }, { $set: { soldAt: new Date(Date.now() - 25 * HOUR) } });
+    out = await passWithHealth(all);
+    assert.deepEqual(out.errors, []);
+    assert.equal(out.health.used, 1);
+    assert.equal((await retired()).length, 3);
+    assert.equal((await rowNow(last)).status, "delisted");
+  });
+});
+
+test("fleet: a used account that cannot be settled yet does not keep the next one waiting — and today's count that cannot be made is not a 'none'", async () => {
+  const paying = await fleetUnit();
+  const used = await fleetUnit();
+  gameflip.set(paying.ext, "sale_pending"); // a buyer is on the first one this minute
+  // One read a pass, the account checked longest ago first: `paying`.
+  let out = await passWithHealth([paying.login, used.login], 1);
+  assert.deepEqual(out.errors, []);
+  assert.equal(out.health.checked, 1);
+  assert.equal(out.health.used || 0, 0, "the one asked about could not be settled");
+  assert.equal((await ledgerNow(used)).status, "manual");
+  assert.ok((await ledgerNow(paying)).lastCheckedAt, "it went to the back of the queue");
+  // Next pass: the other one's turn — not the same unsettled one again.
+  out = await passWithHealth([paying.login, used.login], 1);
+  assert.equal(out.health.used, 1);
+  assert.equal((await ledgerNow(used)).note, nl.USED_REASON);
+  assert.equal((await ledgerNow(paying)).status, "manual");
+  assert.equal((await rowNow(paying)).status, "active");
+
+  // The day's count cannot be read: nothing is booked on a guess.
+  const third = await fleetUnit();
+  const realFind = UnclaimedAccount.find;
+  UnclaimedAccount.find = function (filter, ...rest) {
+    if (filter && filter.note === nl.USED_REASON) throw new Error("MongoNetworkTimeoutError: connection timed out");
+    return realFind.call(this, filter, ...rest);
+  };
+  try {
+    gameflip.set(paying.ext, "sold"); // (out of the way: the watcher's)
+    await gf.syncOnce();
+    out = await passWithHealth([third.login]);
+  } finally {
+    UnclaimedAccount.find = realFind;
+  }
+  assert.deepEqual(out.errors, [
+    "claimed " + third.login + ": a listed drop was claimed, but today's retirements could not be counted — nothing booked, asked again next pass",
+  ]);
+  assert.equal((await ledgerNow(third)).status, "manual");
+  assert.equal((await rowNow(third)).units[0].orderId, "");
+  assert.equal(gameflip.get(third.ext), "onsale");
+});
+
 test("fleet: a drop of the listed NAME is claimed but the account still holds the whole bundle unclaimed — nothing on sale was used, so nothing is retired and Gameflip is not asked", async () => {
   const u = await fleetUnit();
   const quiet = settings.getNoclaimShopSettings;
@@ -2410,6 +2521,24 @@ test("a Gameflip listing with nothing left to sell comes down by itself: the uni
     assert.equal((await ledgerNow(stale)).soldPriceUsd, 1.49);
     for (const u of [fresh, refunding, selling]) assert.equal((await rowNow(u)).status, "active");
     assert.equal(gameflip.get(selling.ext), "onsale");
+
+    // In a pass whose health step takes a used account's listing down, the
+    // step stands back: one take-down attempt a pass, the other row next pass.
+    const second = await fleetUnit();
+    await ncs.markSold([second.led._id], { market: "gameflip", priceUsd: 1.49, reason: SOLD_WHY });
+    await MarketplaceListing.updateOne({ _id: second.listing._id }, { $set: { "units.0.deliveredAt": new Date(), "units.0.orderId": "buyer-claimed" } });
+    await settled(second);
+    const used = await fleetUnit();
+    out = await passWithHealth([used.login]);
+    assert.equal(out.health.used, 1);
+    assert.deepEqual(out.spent, { due: 0, removed: 0 }, "not run in that pass");
+    assert.deepEqual(calls.end, [[stale.ext, "onsale"], [used.ext, "onsale"]]);
+    assert.equal((await rowNow(second)).status, "active");
+    out = await nl.runPass();
+    assert.deepEqual(out.spent, { due: 1, removed: 1 });
+    assert.equal((await rowNow(second)).status, "delisted");
+    calls.end.length = 0;
+    calls.end.push([stale.ext, "onsale"]);
 
     // Gameflip says the stale one SOLD after all: the watcher's, never deleted here.
     await settled(fresh);
