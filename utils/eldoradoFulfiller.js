@@ -1262,9 +1262,70 @@ async function syncBundleStock({ dryRun = false } = {}) {
         await row.save();
       }
     }
-    if (real > 0 && offer.quantity !== real) {
+    const pushNeeded = real > 0 && offer.quantity !== real;
+    let quotaRefused = false;
+    if (pushNeeded) {
       changes.push({ title: row.title, action: offer.quantity + " -> " + real });
-      if (!dryRun) await mp.eldoradoSetQuantity(row.externalId, real).catch(() => {});
+      if (!dryRun) {
+        try {
+          await mp.eldoradoSetQuantity(row.externalId, real);
+        } catch (e) {
+          // Said once per row per pass. It used to be swallowed, so a refused
+          // push looked exactly like one that went through.
+          console.error(
+            "eldorado stock sync quantity " + row.externalId + " (" + row.title + "):",
+            e.message,
+          );
+          quotaRefused = !!e && e.status === 429;
+        }
+      }
+    }
+    // The quantity endpoint has a quota: HTTP 429 "Quota exceeded", first seen
+    // 2026-10-13 on a40cc726, an account listing that takes a push after every
+    // order. The push above is also what re-opens an offer Eldorado CLOSED when
+    // its last unit sold, so while it is refused a sold-out listing the owner
+    // has refilled stays closed and nothing else brings it back. What worked by
+    // hand: the offer edit sets the stock (and leaves the offer Closed), then a
+    // resume puts it on sale. Once per row per pass, never in a loop.
+    //
+    // Only an offer that is off sale because of US: Closed, and either flagged
+    // (autoPaused) or sold down to nothing. A Paused offer never comes here —
+    // the branch above resumes the ones we paused, and a pause without our flag
+    // is the owner's. Without a refusal this only runs for a closed offer of
+    // ours whose stock is already set: the edit took on an earlier pass and the
+    // resume did not, so the resume is still owed.
+    const closedByUs =
+      offer.offerState === "Closed" && (row.autoPaused || !(Number(offer.quantity) > 0));
+    if (real > 0 && closedByUs && bulkLive && (quotaRefused || !pushNeeded)) {
+      changes.push({
+        title: row.title,
+        action: "re-open (" + real + " in stock, closed on Eldorado)",
+      });
+      if (!dryRun) {
+        try {
+          // The row was read at the top of this pass. One delisted since then
+          // is not ours to re-open.
+          if (!(await MarketplaceListing.exists({ _id: row._id, status: "active" }))) {
+            throw new Error("the row is no longer active");
+          }
+          if (quotaRefused) await mp.eldoradoUpdateOffer(row.externalId, { quantity: real });
+          await mp.eldoradoRelist(row.externalId);
+          // The flag comes off only on Eldorado's own word. Left on, the next
+          // pass tries again; taken off a closed offer, nothing ever would.
+          const after = await mp.eldoradoOffer(row.externalId);
+          if (!after || after.offerState !== "Active") {
+            throw new Error("Eldorado still says " + ((after && after.offerState) || "nothing"));
+          }
+          row.autoPaused = false;
+          row.lastError = "";
+          await row.save();
+        } catch (e) {
+          console.error(
+            "eldorado stock sync re-open " + row.externalId + " (" + row.title + "):",
+            e.message,
+          );
+        }
+      }
     }
   }
   return changes;

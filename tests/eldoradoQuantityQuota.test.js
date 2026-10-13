@@ -1,0 +1,369 @@
+// Eldorado's quantity endpoint has a quota, and the stock sync could not see it
+// (2026-10-13).
+//
+// `PUT …/offers/<id>/quantity` answered HTTP 429 "Whoa! Calm down, cowboy!
+// Quota exceeded." for a40cc726, an account listing that takes a quantity push
+// after every order. Eldorado CLOSES an offer when its last unit sells, and
+// that same push is what re-opens it once there is stock again — so with the
+// push refused, and the refusal swallowed (`.catch(() => {})`), a sold-out
+// listing the owner had refilled stayed closed and nothing said why.
+//
+// What worked by hand, and what the sync now does by itself: the offer edit
+// sets the stock (it leaves the offer Closed), then a resume puts it on sale.
+//
+// The other half of this file is everything that must NOT follow from that: an
+// offer the owner paused, an offer that is on sale, a row delisted in the
+// meantime and a bulk offer that is not live are never re-opened from here.
+//
+// No Mongo and no network: the models, the marketplace client and the supplied
+// stock layer are replaced before the fulfiller is loaded.
+const test = require("node:test");
+const assert = require("node:assert");
+const Module = require("module");
+
+/* ------------------------------- harness -------------------------------- */
+
+async function withStubbed(target, stubs, fn) {
+  const targetFile = require.resolve(target);
+  const map = new Map(Object.entries(stubs).map(([k, v]) => [require.resolve(k), v]));
+  const origLoad = Module._load;
+  Module._load = function (request, parent, isMain) {
+    let file;
+    try {
+      file = Module._resolveFilename(request, parent, isMain);
+    } catch {
+      return origLoad.apply(this, arguments);
+    }
+    return map.has(file) ? map.get(file) : origLoad.apply(this, arguments);
+  };
+  delete require.cache[targetFile];
+  try {
+    return await fn(require(target));
+  } finally {
+    Module._load = origLoad;
+    delete require.cache[targetFile];
+  }
+}
+
+// What console.error printed while `fn` ran, one string per call.
+async function capturingErrors(fn) {
+  const lines = [];
+  const orig = console.error;
+  console.error = (...args) => lines.push(args.map(String).join(" "));
+  try {
+    return { out: await fn(), lines };
+  } finally {
+    console.error = orig;
+  }
+}
+
+function row(fields) {
+  const d = {
+    _id: "ROW1",
+    marketplace: "eldorado",
+    externalId: "a40cc726",
+    title: "Overwatch 2 account",
+    accountOffer: "OFFER1",
+    status: "active",
+    autoPaused: false,
+    lastError: "",
+    units: [],
+    ...fields,
+    saves: 0,
+    markModified() {},
+    async save() {
+      d.saves++;
+      return d;
+    },
+  };
+  return d;
+}
+
+function eldError(status, text) {
+  const e = new Error("Eldorado set quantity failed (HTTP " + status + "): " + text);
+  e.__eld = true;
+  e.status = status;
+  return e;
+}
+const QUOTA = () => eldError(429, "Whoa! Calm down, cowboy! Quota exceeded. Please try again later.");
+
+// A fake Eldorado holding ONE offer, with the behaviour measured live: the
+// offer edit sets the stock and leaves a closed offer Closed; a resume opens
+// it; a quantity push that goes through re-opens a closed offer by itself.
+function fakeEldorado(offer, { quantityFails = null, resumeTakes = true, resumeFails = null } = {}) {
+  const calls = [];
+  const mp = {
+    calls,
+    offer,
+    async eldoradoOffer(id) {
+      calls.push(["read", id]);
+      return { ...offer };
+    },
+    async eldoradoSetQuantity(id, q) {
+      calls.push(["quantity", id, q]);
+      if (quantityFails) throw quantityFails();
+      offer.quantity = q;
+      if (offer.offerState === "Closed") offer.offerState = "Active";
+      return q;
+    },
+    async eldoradoUpdateOffer(id, patch) {
+      calls.push(["edit", id, patch]);
+      offer.quantity = patch.quantity;
+      return { ...offer };
+    },
+    async eldoradoRelist(id) {
+      calls.push(["resume", id]);
+      if (resumeFails) throw resumeFails();
+      if (resumeTakes) offer.offerState = "Active";
+    },
+    async eldoradoDelist(id) {
+      calls.push(["pause", id]);
+      offer.offerState = "Paused";
+    },
+  };
+  return mp;
+}
+
+// Calls that CHANGE the offer, in order.
+const writes = (mp) => mp.calls.filter((c) => c[0] !== "read");
+
+function env({ rows, mp, stock = 4, rowStillActive = true, bulk = null }) {
+  const finds = [];
+  const existsCalls = [];
+  const Listing = {
+    finds,
+    existsCalls,
+    find(q) {
+      finds.push(q);
+      return Promise.resolve(rows);
+    },
+    async exists(q) {
+      existsCalls.push(q);
+      return rowStillActive ? { _id: q._id } : null;
+    },
+  };
+  const lean = (v) => ({ lean: async () => v });
+  const stubs = {
+    "../models/MarketplaceListing": Listing,
+    "../models/BotAccount": {},
+    "../models/UnclaimedAccount": {},
+    "../models/DropSet": { findById: () => lean(null) },
+    "../models/BulkOffer": { findById: () => lean(bulk) },
+    "../routes/shopRoutes": { availableAccountsForSet: async () => [] },
+    "../utils/listedLogins": {
+      loginsOnActiveListings: async () => new Set(),
+      notListed: (a) => a,
+    },
+    "../utils/secretBox": { decrypt: (v) => String(v || "") },
+    "../utils/dropReservation": {},
+    "../utils/settings": {
+      getAutoFarm: () => ({}),
+      getAccountListingSettings: () => ({ enabled: true, autoDeliver: true }),
+    },
+    "../utils/marketplaces": mp,
+    "../utils/eldoradoFarmService": {},
+    "../utils/suppliedStock": { stockFor: async () => stock },
+  };
+  return { stubs, Listing };
+}
+
+const sync = (e, dryRun = false) =>
+  withStubbed("../utils/eldoradoFulfiller", e.stubs, (f) => f.syncBundleStock({ dryRun }));
+
+const SOLD_OUT = () =>
+  row({ autoPaused: true, lastError: "paused: the account list is empty" });
+
+/* ------------------------- the listing comes back ------------------------ */
+
+test("REGRESSION 2026-10-13: a refilled sold-out listing comes back when the quantity push is refused with 429", async () => {
+  const listing = SOLD_OUT();
+  const mp = fakeEldorado({ offerState: "Closed", quantity: 0 }, { quantityFails: QUOTA });
+  const { out: changes, lines } = await capturingErrors(() => sync(env({ rows: [listing], mp })));
+
+  // The push is tried once, then the edit, then the resume — each exactly once.
+  assert.deepStrictEqual(writes(mp), [
+    ["quantity", "a40cc726", 4],
+    ["edit", "a40cc726", { quantity: 4 }],
+    ["resume", "a40cc726"],
+  ]);
+  assert.strictEqual(mp.offer.offerState, "Active");
+  assert.strictEqual(mp.offer.quantity, 4);
+
+  // The stale "we paused it" record goes with it.
+  assert.strictEqual(listing.autoPaused, false);
+  assert.strictEqual(listing.lastError, "");
+  assert.strictEqual(listing.saves, 1);
+
+  // And the refusal is no longer silent: one line, naming the offer.
+  assert.strictEqual(lines.length, 1);
+  assert.match(lines[0], /eldorado stock sync quantity a40cc726/);
+  assert.match(lines[0], /HTTP 429/);
+  assert.deepStrictEqual(
+    changes.map((c) => c.action),
+    ["0 -> 4", "re-open (4 in stock, closed on Eldorado)"],
+  );
+});
+
+test("a sold-out offer whose row never got the flag comes back the same way", async () => {
+  // Closed at quantity 0 is Eldorado's own "the last unit sold". The quantity
+  // push re-opens such an offer whenever it goes through, flag or no flag.
+  const listing = row({ autoPaused: false });
+  const mp = fakeEldorado({ offerState: "Closed", quantity: 0 }, { quantityFails: QUOTA });
+  await capturingErrors(() => sync(env({ rows: [listing], mp })));
+
+  assert.deepStrictEqual(writes(mp).map((c) => c[0]), ["quantity", "edit", "resume"]);
+  assert.strictEqual(mp.offer.offerState, "Active");
+});
+
+test("a push that goes through is all that happens, and nothing is logged", async () => {
+  const listing = SOLD_OUT();
+  const mp = fakeEldorado({ offerState: "Closed", quantity: 0 });
+  const { lines } = await capturingErrors(() => sync(env({ rows: [listing], mp })));
+
+  assert.deepStrictEqual(writes(mp), [["quantity", "a40cc726", 4]]);
+  assert.deepStrictEqual(lines, []);
+});
+
+/* ------------------------ what is never re-opened ------------------------ */
+
+test("an offer the OWNER paused is never resumed, quota or no quota", async () => {
+  // Paused on Eldorado with no flag of ours on the row: a deliberate pause.
+  const listing = row({ autoPaused: false });
+  const mp = fakeEldorado({ offerState: "Paused", quantity: 2 }, { quantityFails: QUOTA });
+  const { lines } = await capturingErrors(() => sync(env({ rows: [listing], mp })));
+
+  assert.deepStrictEqual(writes(mp), [["quantity", "a40cc726", 4]]);
+  assert.strictEqual(mp.offer.offerState, "Paused");
+  assert.strictEqual(listing.saves, 0);
+  assert.strictEqual(lines.length, 1, "the refused push is still said, once");
+});
+
+test("an offer that is on sale is not edited: the refused push is logged and left for the next pass", async () => {
+  // Even with a stale flag on the row.
+  const listing = row({ autoPaused: true });
+  const mp = fakeEldorado({ offerState: "Active", quantity: 2 }, { quantityFails: QUOTA });
+  const { lines } = await capturingErrors(() => sync(env({ rows: [listing], mp })));
+
+  assert.deepStrictEqual(writes(mp), [["quantity", "a40cc726", 4]]);
+  assert.strictEqual(listing.autoPaused, true);
+  assert.strictEqual(listing.saves, 0);
+  assert.strictEqual(lines.length, 1);
+});
+
+test("only the quota is worked around: any other failure is logged and nothing else is tried", async () => {
+  const listing = SOLD_OUT();
+  const mp = fakeEldorado(
+    { offerState: "Closed", quantity: 0 },
+    { quantityFails: () => eldError(500, "Internal Server Error") },
+  );
+  const { lines } = await capturingErrors(() => sync(env({ rows: [listing], mp })));
+
+  assert.deepStrictEqual(writes(mp), [["quantity", "a40cc726", 4]]);
+  assert.strictEqual(listing.autoPaused, true);
+  assert.strictEqual(lines.length, 1);
+  assert.match(lines[0], /HTTP 500/);
+});
+
+test("a row delisted while the pass was running is not re-opened", async () => {
+  const listing = SOLD_OUT();
+  const mp = fakeEldorado({ offerState: "Closed", quantity: 0 }, { quantityFails: QUOTA });
+  const e = env({ rows: [listing], mp, rowStillActive: false });
+  const { lines } = await capturingErrors(() => sync(e));
+
+  assert.deepStrictEqual(writes(mp), [["quantity", "a40cc726", 4]]);
+  assert.strictEqual(mp.offer.offerState, "Closed");
+  assert.deepStrictEqual(e.Listing.existsCalls, [{ _id: "ROW1", status: "active" }]);
+  assert.strictEqual(listing.saves, 0);
+  assert.match(lines[1], /re-open a40cc726.*no longer active/);
+});
+
+test("the pass only ever reads ACTIVE rows, so a delisted one cannot reach any of this", async () => {
+  const mp = fakeEldorado({ offerState: "Closed", quantity: 0 });
+  const e = env({ rows: [], mp });
+  await sync(e);
+  const clauses = e.Listing.finds[0].$or;
+  assert.ok(clauses.length >= 4);
+  for (const c of clauses) assert.strictEqual(c.status, "active");
+});
+
+test("a bulk pack row whose bulk offer is not live is never re-opened", async () => {
+  const listing = row({
+    autoPaused: true,
+    bulkOfferId: "BULK1",
+    bulkPackSize: 2,
+    title: "Overwatch 2 — PACK OF 2 ACCOUNTS",
+  });
+  const mp = fakeEldorado({ offerState: "Closed", quantity: 0 }, { quantityFails: QUOTA });
+  await capturingErrors(() =>
+    sync(env({ rows: [listing], mp, bulk: { minQty: 1, state: "paused" } })),
+  );
+
+  // 4 accounts fill 2 packs; the push is tried as it always was, and that is all.
+  assert.deepStrictEqual(writes(mp), [["quantity", "a40cc726", 2]]);
+  assert.strictEqual(listing.autoPaused, true);
+});
+
+/* ----------------------- when the fallback half-works -------------------- */
+
+test("the flag stays until Eldorado says Active, and the next pass finishes the job with a resume alone", async () => {
+  const listing = SOLD_OUT();
+  const offer = { offerState: "Closed", quantity: 0 };
+
+  // Pass 1: the edit takes, the resume does not.
+  const first = fakeEldorado(offer, { quantityFails: QUOTA, resumeTakes: false });
+  const { lines } = await capturingErrors(() => sync(env({ rows: [listing], mp: first })));
+  assert.deepStrictEqual(writes(first).map((c) => c[0]), ["quantity", "edit", "resume"]);
+  assert.deepStrictEqual(offer, { offerState: "Closed", quantity: 4 });
+  assert.strictEqual(listing.autoPaused, true, "a closed offer keeps the flag that gets it retried");
+  assert.strictEqual(listing.saves, 0);
+  assert.match(lines[1], /re-open a40cc726.*still says Closed/);
+
+  // Pass 2: the stock is already right, so no quantity push and no edit.
+  const second = fakeEldorado(offer);
+  const { out: changes, lines: quiet } = await capturingErrors(() =>
+    sync(env({ rows: [listing], mp: second })),
+  );
+  assert.deepStrictEqual(writes(second), [["resume", "a40cc726"]]);
+  assert.strictEqual(offer.offerState, "Active");
+  assert.strictEqual(listing.autoPaused, false);
+  assert.strictEqual(listing.lastError, "");
+  assert.deepStrictEqual(quiet, []);
+  assert.deepStrictEqual(changes.map((c) => c.action), ["re-open (4 in stock, closed on Eldorado)"]);
+});
+
+test("a resume that throws is logged and leaves the row as it was", async () => {
+  const listing = SOLD_OUT();
+  const mp = fakeEldorado(
+    { offerState: "Closed", quantity: 0 },
+    { quantityFails: QUOTA, resumeFails: () => eldError(429, "Quota exceeded") },
+  );
+  const { lines } = await capturingErrors(() => sync(env({ rows: [listing], mp })));
+
+  assert.strictEqual(listing.autoPaused, true);
+  assert.strictEqual(listing.lastError, "paused: the account list is empty");
+  assert.strictEqual(listing.saves, 0);
+  assert.strictEqual(lines.length, 2);
+});
+
+test("a closed offer with its stock already set is left alone unless the row carries our flag", async () => {
+  const listing = row({ autoPaused: false });
+  const mp = fakeEldorado({ offerState: "Closed", quantity: 4 });
+  const changes = await sync(env({ rows: [listing], mp }));
+
+  assert.deepStrictEqual(writes(mp), []);
+  assert.deepStrictEqual(changes, []);
+});
+
+/* -------------------------------- dry run -------------------------------- */
+
+test("a dry run reports and changes nothing", async () => {
+  const listing = SOLD_OUT();
+  const mp = fakeEldorado({ offerState: "Closed", quantity: 0 }, { quantityFails: QUOTA });
+  const e = env({ rows: [listing], mp });
+  const changes = await sync(e, true);
+
+  assert.deepStrictEqual(writes(mp), []);
+  assert.deepStrictEqual(e.Listing.existsCalls, []);
+  assert.strictEqual(listing.saves, 0);
+  assert.deepStrictEqual(changes.map((c) => c.action), ["0 -> 4"]);
+});
