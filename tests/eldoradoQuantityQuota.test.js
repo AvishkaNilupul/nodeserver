@@ -239,15 +239,17 @@ test("an offer the OWNER paused is never resumed, quota or no quota", async () =
 });
 
 test("an offer that is on sale is not edited: the refused push is logged and left for the next pass", async () => {
-  // Even with a stale flag on the row.
-  const listing = row({ autoPaused: true });
-  const mp = fakeEldorado({ offerState: "Active", quantity: 2 }, { quantityFails: QUOTA });
-  const { lines } = await capturingErrors(() => sync(env({ rows: [listing], mp })));
+  // Whatever count Eldorado shows for it, and with or without a stale flag of
+  // ours on the row (the flag itself is dropped — see the last section).
+  for (const [quantity, autoPaused] of [[2, false], [0, false], [2, true]]) {
+    const listing = row({ autoPaused });
+    const mp = fakeEldorado({ offerState: "Active", quantity }, { quantityFails: QUOTA });
+    const { lines } = await capturingErrors(() => sync(env({ rows: [listing], mp })));
 
-  assert.deepStrictEqual(writes(mp), [["quantity", "a40cc726", 4]]);
-  assert.strictEqual(listing.autoPaused, true);
-  assert.strictEqual(listing.saves, 0);
-  assert.strictEqual(lines.length, 1);
+    assert.deepStrictEqual(writes(mp), [["quantity", "a40cc726", 4]], "Active at " + quantity);
+    assert.strictEqual(mp.offer.quantity, quantity);
+    assert.strictEqual(lines.length, 1);
+  }
 });
 
 test("only the quota is worked around: any other failure is logged and nothing else is tried", async () => {
@@ -366,6 +368,128 @@ test("a dry run reports and changes nothing", async () => {
   assert.deepStrictEqual(e.Listing.existsCalls, []);
   assert.strictEqual(listing.saves, 0);
   assert.deepStrictEqual(changes.map((c) => c.action), ["0 -> 4"]);
+});
+
+/* ------------------------- the flag that outlived its pause -------------- */
+
+// `autoPaused` means "we paused this, and we resume it when stock is back". It
+// was only ever taken off by the resume of a PAUSED offer. A sold-out account
+// listing is CLOSED, not paused: the quantity push re-opened it after a refill
+// and the flag stayed on for good — so the next time the owner paused that
+// offer by hand, the sync took the pause for its own and resumed it. The
+// Listings page also showed the live offer as paused the whole time.
+
+test("REGRESSION: a sold-out listing the quantity push re-opened drops the flag on the next pass, with nothing sent to Eldorado", async () => {
+  const listing = SOLD_OUT();
+  const offer = { offerState: "Closed", quantity: 0 };
+
+  // Pass 1: the refill is pushed and Eldorado re-opens the offer.
+  const first = fakeEldorado(offer);
+  await sync(env({ rows: [listing], mp: first }));
+  assert.deepStrictEqual(offer, { offerState: "Active", quantity: 4 });
+
+  // Pass 2: Eldorado says it is on sale, so the flag has nothing left to do.
+  const second = fakeEldorado(offer);
+  const changes = await sync(env({ rows: [listing], mp: second }));
+  assert.deepStrictEqual(writes(second), []);
+  assert.strictEqual(listing.autoPaused, false);
+  assert.strictEqual(listing.lastError, "");
+  assert.deepStrictEqual(changes.map((c) => c.action), ["on sale again (stale pause flag cleared)"]);
+});
+
+test("THE POINT: once the flag is gone, a pause the owner makes by hand stays", async () => {
+  const listing = row({ autoPaused: true, lastError: "paused: the account list is empty" });
+  const offer = { offerState: "Active", quantity: 4 };
+  await sync(env({ rows: [listing], mp: fakeEldorado(offer) }));
+  assert.strictEqual(listing.autoPaused, false);
+
+  // The owner pauses the offer on Eldorado. There is stock, and the sync runs.
+  offer.offerState = "Paused";
+  const mp = fakeEldorado(offer);
+  const changes = await sync(env({ rows: [listing], mp }));
+  assert.deepStrictEqual(writes(mp), [], "the owner's pause is not ours to undo");
+  assert.strictEqual(offer.offerState, "Paused");
+  assert.deepStrictEqual(changes, []);
+});
+
+test("a pause of ours is still resumed when stock is back, and still kept while there is none", async () => {
+  const back = row({ autoPaused: true, lastError: "paused: no claimable stock" });
+  const mpBack = fakeEldorado({ offerState: "Paused", quantity: 4 });
+  await sync(env({ rows: [back], mp: mpBack }));
+  assert.deepStrictEqual(writes(mpBack), [["resume", "a40cc726"]]);
+  assert.strictEqual(back.autoPaused, false);
+
+  const empty = row({ autoPaused: true, lastError: "paused: no claimable stock" });
+  const mpEmpty = fakeEldorado({ offerState: "Paused", quantity: 4 });
+  await sync(env({ rows: [empty], mp: mpEmpty, stock: 0 }));
+  assert.deepStrictEqual(writes(mpEmpty), []);
+  assert.strictEqual(empty.autoPaused, true);
+  assert.strictEqual(empty.lastError, "paused: no claimable stock");
+});
+
+test("an offer on sale with NOTHING behind it is paused, and keeps the flag that brings it back", async () => {
+  // A pause of ours that never landed: still Active, and still empty.
+  const listing = row({ autoPaused: true, lastError: "paused: no claimable stock" });
+  const mp = fakeEldorado({ offerState: "Active", quantity: 4 });
+  await sync(env({ rows: [listing], mp, stock: 0 }));
+
+  assert.deepStrictEqual(writes(mp), [["pause", "a40cc726"]]);
+  assert.strictEqual(listing.autoPaused, true);
+  assert.strictEqual(listing.lastError, "paused: no claimable stock");
+});
+
+test("a closed offer keeps its flag: it is not on sale", async () => {
+  // The edit took and the resume did not; nothing here says it is live.
+  const listing = SOLD_OUT();
+  const mp = fakeEldorado({ offerState: "Closed", quantity: 4 }, { resumeTakes: false });
+  await capturingErrors(() => sync(env({ rows: [listing], mp })));
+  assert.strictEqual(listing.autoPaused, true);
+  assert.strictEqual(listing.lastError, "paused: the account list is empty");
+});
+
+test("a bulk pack row whose bulk offer is not live keeps its flag", async () => {
+  const listing = row({
+    autoPaused: true,
+    lastError: "paused: no claimable stock",
+    bulkOfferId: "BULK1",
+    bulkPackSize: 2,
+    title: "Overwatch 2 — PACK OF 2 ACCOUNTS",
+  });
+  const mp = fakeEldorado({ offerState: "Active", quantity: 2 });
+  await sync(env({ rows: [listing], mp, bulk: { minQty: 1, state: "paused" } }));
+  assert.strictEqual(listing.autoPaused, true);
+  assert.strictEqual(listing.saves, 0);
+});
+
+test("a note that is not a pause note is left on the row", async () => {
+  const listing = row({ autoPaused: true, lastError: "reprice refused: under the category minimum" });
+  const mp = fakeEldorado({ offerState: "Active", quantity: 4 });
+  await sync(env({ rows: [listing], mp }));
+  assert.strictEqual(listing.autoPaused, false);
+  assert.strictEqual(listing.lastError, "reprice refused: under the category minimum");
+});
+
+test("a dry run reports the stale flag and leaves it", async () => {
+  const listing = row({ autoPaused: true, lastError: "paused: the account list is empty" });
+  const mp = fakeEldorado({ offerState: "Active", quantity: 4 });
+  const changes = await sync(env({ rows: [listing], mp }), true);
+  assert.deepStrictEqual(changes.map((c) => c.action), ["on sale again (stale pause flag cleared)"]);
+  assert.strictEqual(listing.autoPaused, true);
+  assert.strictEqual(listing.saves, 0);
+});
+
+test("a save that fails while clearing the flag is logged and does not end the pass", async () => {
+  const listing = row({ autoPaused: true, lastError: "paused: the account list is empty" });
+  listing.save = async () => {
+    throw new Error("mongo hiccup");
+  };
+  const mp = fakeEldorado({ offerState: "Active", quantity: 2 });
+  const { lines } = await capturingErrors(() => sync(env({ rows: [listing], mp })));
+
+  assert.strictEqual(lines.length, 1);
+  assert.match(lines[0], /flag clear a40cc726.*mongo hiccup/);
+  // The row's quantity is still brought up to date.
+  assert.deepStrictEqual(writes(mp), [["quantity", "a40cc726", 4]]);
 });
 
 /* ------------------- the push after every delivery ---------------------- */

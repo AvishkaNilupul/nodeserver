@@ -1276,6 +1276,28 @@ async function syncBundleStock({ dryRun = false } = {}) {
         await row.save();
       }
     }
+    // The flag means "we paused this, and we resume it when stock is back". An
+    // offer Eldorado reports on sale, with stock behind it, has nothing left to
+    // resume — the flag is stale: a sold-out listing the quantity push below
+    // re-opened on an earlier pass, a pause of ours that never landed, an offer
+    // resumed by hand. Left on, it makes the owner's NEXT pause look like one of
+    // ours, and the branch above resumes it; the Listings page shows a live
+    // offer as paused; the short-order hold and the offer grow skip the row.
+    // Only our own record is corrected: nothing is sent to Eldorado. A note
+    // that is not a pause note is somebody else's and stays.
+    if (real > 0 && offer.offerState === "Active" && row.autoPaused && bulkLive) {
+      changes.push({ title: row.title, action: "on sale again (stale pause flag cleared)" });
+      if (!dryRun) {
+        row.autoPaused = false;
+        if (/^paused:/i.test(String(row.lastError || ""))) row.lastError = "";
+        // Bookkeeping: a failed save is said and never ends the pass.
+        await row
+          .save()
+          .catch((e) =>
+            console.error("eldorado stock sync flag clear " + row.externalId + ":", e.message),
+          );
+      }
+    }
     const pushNeeded = real > 0 && offer.quantity !== real;
     let quotaRefused = false;
     if (pushNeeded) {
