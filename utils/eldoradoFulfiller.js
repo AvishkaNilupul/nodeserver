@@ -712,9 +712,23 @@ async function deliverOrder(order, { dryRun, unitGapMs }) {
       console.error("eldorado supplied stock recount:", e.message);
     }
     if (typeof left === "number" && left > 0) {
-      await mp
-        .eldoradoSetQuantity(offerId, left)
-        .catch((e) => console.error("eldorado post-delivery quantity:", e.message));
+      // Eldorado takes a sold unit off its own count, so after most orders it
+      // already says `left` and the push changes nothing — yet it still counts
+      // against the quantity endpoint's quota (see syncBundleStock), which this
+      // push after every order is what used up. Skipped only on Eldorado's own
+      // word that the offer is on sale at exactly this count; a read that fails,
+      // or says anything else, pushes as before.
+      let live = null;
+      try {
+        live = await mp.eldoradoOffer(offerId);
+      } catch {
+        // Not known: push.
+      }
+      if (!(live && live.offerState === "Active" && live.quantity === left)) {
+        await mp
+          .eldoradoSetQuantity(offerId, left)
+          .catch((e) => console.error("eldorado post-delivery quantity:", e.message));
+      }
     } else if (left === 0) {
       await mp
         .eldoradoDelist(offerId)

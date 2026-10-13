@@ -367,3 +367,148 @@ test("a dry run reports and changes nothing", async () => {
   assert.strictEqual(listing.saves, 0);
   assert.deepStrictEqual(changes.map((c) => c.action), ["0 -> 4"]);
 });
+
+/* ------------------- the push after every delivery ---------------------- */
+
+// An account-listing order pushed the new count to Eldorado after EVERY
+// delivery, although Eldorado takes a sold unit off its own count — the pushes
+// that used the quota up. The push is skipped when Eldorado already says the
+// offer is on sale at exactly our count, and only then.
+
+function deliveryEnv({ listing, mp, left }) {
+  const supplied = {
+    burned: [],
+    async claimForListing(_l, want) {
+      return [{ ledgerId: "LED1", login: "supplied_one", password: "pw1" }].slice(0, want);
+    },
+    async deliveryText(p) {
+      return "Login: " + p.login;
+    },
+    async markDelivered(ids) {
+      supplied.burned.push(...ids);
+      return ids.length;
+    },
+    async stockFor() {
+      if (left instanceof Error) throw left;
+      return left;
+    },
+  };
+  const e = env({ rows: [listing], mp });
+  e.stubs["../models/MarketplaceListing"].findOne = async () => listing;
+  e.stubs["../models/AccountOffer"] = {
+    findById: () => ({ lean: async () => ({ title: "Fresh drops", autoDeliver: true }) }),
+  };
+  e.stubs["../utils/suppliedStock"] = supplied;
+  return { ...e, supplied };
+}
+
+function deliveringEldorado(offer, opts = {}) {
+  const mp = fakeEldorado(offer, opts);
+  mp.sent = [];
+  mp.marked = [];
+  mp.eldoradoSendOrderMessage = async (order, text) => {
+    mp.sent.push(text);
+  };
+  mp.eldoradoMarkDelivered = async (orderId) => {
+    mp.marked.push(orderId);
+  };
+  if (opts.readFails) {
+    mp.eldoradoOffer = async (id) => {
+      mp.calls.push(["read", id]);
+      throw new Error("Eldorado offer failed (HTTP 502)");
+    };
+  }
+  return mp;
+}
+
+const deliver = (e) =>
+  withStubbed("../utils/eldoradoFulfiller", e.stubs, (f) =>
+    f.deliverOrder({ id: "ord-1", offerId: "a40cc726", purchaseQuantity: 1 }, { dryRun: false }),
+  );
+
+// The order itself went out whole, whatever became of the quantity afterwards.
+function assertDelivered(out, mp, e, listing) {
+  assert.strictEqual(out.delivered, 1);
+  assert.deepStrictEqual(mp.sent, ["Login: supplied_one"]);
+  assert.deepStrictEqual(mp.marked, ["ord-1"]);
+  assert.deepStrictEqual(e.supplied.burned, ["LED1"]);
+  assert.strictEqual(listing.units.length, 1);
+  assert.strictEqual(listing.units[0].orderId, "ord-1");
+}
+
+test("after a delivery, no quantity push when Eldorado already shows our count on a live offer", async () => {
+  // 5 were advertised, one sold: Eldorado says 4 by itself, and we hold 4.
+  const listing = row({});
+  const mp = deliveringEldorado({ offerState: "Active", quantity: 4 });
+  const e = deliveryEnv({ listing, mp, left: 4 });
+  const out = await deliver(e);
+
+  assertDelivered(out, mp, e, listing);
+  assert.deepStrictEqual(writes(mp), [], "nothing is spent on the quota");
+  assert.deepStrictEqual(mp.calls, [["read", "a40cc726"]]);
+});
+
+test("after a delivery, a count that differs is still pushed", async () => {
+  const listing = row({});
+  const mp = deliveringEldorado({ offerState: "Active", quantity: 6 });
+  const e = deliveryEnv({ listing, mp, left: 4 });
+  const out = await deliver(e);
+
+  assertDelivered(out, mp, e, listing);
+  assert.deepStrictEqual(writes(mp), [["quantity", "a40cc726", 4]]);
+});
+
+test("after a delivery, an Eldorado read that fails pushes as before", async () => {
+  const listing = row({});
+  const mp = deliveringEldorado({ offerState: "Active", quantity: 4 }, { readFails: true });
+  const e = deliveryEnv({ listing, mp, left: 4 });
+  const out = await deliver(e);
+
+  assertDelivered(out, mp, e, listing);
+  assert.deepStrictEqual(writes(mp), [["quantity", "a40cc726", 4]]);
+});
+
+test("after a delivery, an offer that is not on sale is pushed as before, even at the same count", async () => {
+  for (const offerState of ["Closed", "Paused"]) {
+    const listing = row({});
+    const mp = deliveringEldorado({ offerState, quantity: 4 });
+    const e = deliveryEnv({ listing, mp, left: 4 });
+    const out = await deliver(e);
+
+    assertDelivered(out, mp, e, listing);
+    assert.deepStrictEqual(writes(mp), [["quantity", "a40cc726", 4]], offerState);
+  }
+});
+
+test("after a delivery, a refused push is logged and the order is still delivered", async () => {
+  const listing = row({});
+  const mp = deliveringEldorado({ offerState: "Active", quantity: 6 }, { quantityFails: QUOTA });
+  const e = deliveryEnv({ listing, mp, left: 4 });
+  const { out, lines } = await capturingErrors(() => deliver(e));
+
+  assertDelivered(out, mp, e, listing);
+  assert.strictEqual(lines.length, 1);
+  assert.match(lines[0], /eldorado post-delivery quantity:.*HTTP 429/);
+});
+
+test("after the LAST account, the offer is paused and flagged exactly as before — no read, no push", async () => {
+  const listing = row({});
+  const mp = deliveringEldorado({ offerState: "Active", quantity: 1 });
+  const e = deliveryEnv({ listing, mp, left: 0 });
+  const out = await deliver(e);
+
+  assertDelivered(out, mp, e, listing);
+  assert.deepStrictEqual(mp.calls, [["pause", "a40cc726"]]);
+  assert.strictEqual(listing.autoPaused, true);
+  assert.strictEqual(listing.lastError, "paused: the account list is empty");
+});
+
+test("after a delivery, a count we could not read from our own ledger touches nothing on Eldorado", async () => {
+  const listing = row({});
+  const mp = deliveringEldorado({ offerState: "Active", quantity: 4 });
+  const e = deliveryEnv({ listing, mp, left: new Error("mongo hiccup") });
+  const { out } = await capturingErrors(() => deliver(e));
+
+  assertDelivered(out, mp, e, listing);
+  assert.deepStrictEqual(mp.calls, []);
+});
