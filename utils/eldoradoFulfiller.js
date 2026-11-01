@@ -25,6 +25,7 @@ const {
 } = require("./dropReservation");
 const { getAutoFarm, getAccountListingSettings } = require("./settings");
 const mp = require("./marketplaces");
+const { createStuckWatch } = require("./orderStuckWatch");
 const UnclaimedAccount = require("../models/UnclaimedAccount");
 const farmService = require("./eldoradoFarmService");
 const { packSizeOf, accountsForUnits, packsFor, packMismatch } = require("./bulkPacks/packMath");
@@ -1564,7 +1565,7 @@ function eldoradoOfflineHold(af) {
 
 const offlineHoldSent = new Set();
 
-async function deliverPaidOrders() {
+async function deliverPaidOrders(opts = {}) {
   const af = getAutoFarm() || {};
   if (!af.eldoradoAutoDeliver) return { skipped: "eldoradoAutoDeliver off" };
   if (!(mp.keyStatus().eldorado || {}).configured) {
@@ -1605,7 +1606,13 @@ async function deliverPaidOrders() {
   }
 
   const results = [];
+  // An order that left the paid list shipped or was cancelled: its stuck-order
+  // clock goes with it.
+  stuckOrders.keepOnly(orders.map((o) => String(o.id || "")));
+  const deliverBundle = typeof opts.deliver === "function" ? opts.deliver : deliverOrder;
   for (const order of orders) {
+    // Only bundle orders are clocked here: a rent-farm order has a watch of its own.
+    let bundle = false;
     try {
       // PER-OFFER OFFLINE HOLD. Post the canned "away" reply once and leave the
       // order Paid — never provision, claim, or mark delivered. This sits ABOVE
@@ -1649,15 +1656,16 @@ async function deliverPaidOrders() {
       // account into the farm for a window; a bundle order hands over a farmed
       // account. deliverFarmOrder returns null when the order is not a rent-farm
       // one, which is what routes it to the bundle path.
-      const r =
-        (await farmService.deliverFarmOrder(order, { dryRun })) ||
-        (await deliverOrder(order, { dryRun }));
+      const farmResult = await farmService.deliverFarmOrder(order, { dryRun });
+      bundle = !farmResult;
+      const r = farmResult || (await deliverBundle(order, { dryRun }));
       results.push(r);
       // Money is already taken on any of these; a human has to hear about it.
       // A FunPay resale result pages by itself (utils/funpayResale.js, once per
       // purchase and reason), and its reason can quote FunPay ("…out of stock"):
       // it must not page a second time from here.
       const ownPager = /^funpay resale:/.test(String(r.error || r.skipped || ""));
+      if (bundle && !dryRun && !ownPager) await watchStuckOrder(order, r);
       if (!ownPager && ((r.error && alertsOperator(r.error)) || (r.skipped && alertsOperator(r.skipped)))) {
         const alerted = await alertUnfulfillable(order, r.error || r.skipped);
         // S3: the chain below prints only errors, dry runs and deliveries, so a
@@ -1686,10 +1694,41 @@ async function deliverPaidOrders() {
         );
     } catch (e) {
       console.error("eldorado deliver failed:", e.message);
-      results.push({ orderId: String(order.id || ""), error: e.message });
+      const failed = { orderId: String(order.id || ""), error: e.message };
+      results.push(failed);
+      if (bundle && !dryRun) await watchStuckOrder(order, failed);
     }
   }
   return { orders: orders.length, results };
+}
+
+// A bundle order that keeps failing for a reason ALERT_REASONS does not name —
+// a chat send or mark-delivered that throws, a chat Eldorado has not opened
+// yet, stock taken by a sale on another market — only reached the process log,
+// once a minute, while the buyer waited. It now pages once it has failed for
+// ELD_STUCK_ALERT_MS (half the 20-minute delivery guarantee; the rent-farm
+// path's waiting_chat page uses the same ~10 min), once per order like every
+// other page here. A delivered order is forgotten.
+const ELD_STUCK_ALERT_MS = 10 * 60 * 1000;
+let stuckClock = () => Date.now();
+const stuckOrders = createStuckWatch({ afterMs: ELD_STUCK_ALERT_MS, now: () => stuckClock() });
+const CHAT_NOT_READY = /talkJsConversationId|chat is not ready|no chat/i;
+
+async function watchStuckOrder(order, r) {
+  const id = String((order && order.id) || "");
+  if (r && r.delivered) {
+    stuckOrders.cleared(id);
+    return false;
+  }
+  if (!r || !r.error) return false;
+  const s = stuckOrders.failed(id);
+  if (!s.due) return false;
+  const why =
+    "still failing after " + s.minutes + " min: " + r.error +
+    (CHAT_NOT_READY.test(String(r.error))
+      ? " (opening this order's page on Eldorado creates its chat; the bot then delivers on its next pass)"
+      : "");
+  return alertUnfulfillable(order, why).catch(() => false);
 }
 
 // ---------------------------------------------------------------------------
@@ -2179,4 +2218,11 @@ module.exports = {
   ELD_LONG_DELIVERY_STUCK_AFTER,
   LONG_DELIVERY_PROGRESS_MAX,
   longDeliveryProgress,
+  ELD_STUCK_ALERT_MS,
+  stuckOrders,
+  watchStuckOrder,
+  // Tests only: drive the stuck-order clock.
+  _setStuckClock: (fn) => {
+    stuckClock = typeof fn === "function" ? fn : () => Date.now();
+  },
 };

@@ -6496,9 +6496,12 @@ async function playerauctionsUpdateOffer(offerId, patch = {}) {
 // Stock and price are ordinary field updates, but they inherit the new-id
 // behaviour above, so both return the id the caller must now store.
 async function playerauctionsSetQuantity(offerId, totalUnit) {
-  return await playerauctionsUpdateOffer(offerId, {
-    totalUnit: Math.max(0, parseInt(totalUnit, 10) || 0),
-  });
+  const n = Math.max(0, parseInt(totalUnit, 10) || 0);
+  // The offer body floors totalUnit at 1, so a 0 here replaced a sold-out
+  // offer and put it back on sale at quantity 1 with nothing behind it.
+  // Nothing left is a hide (playerauctionsHide), never a quantity.
+  if (n < 1) throw new Error("PlayerAuctions cannot list 0 units: hide the offer instead");
+  return await playerauctionsUpdateOffer(offerId, { totalUnit: n });
 }
 
 async function playerauctionsReprice(offerId, priceUsd) {

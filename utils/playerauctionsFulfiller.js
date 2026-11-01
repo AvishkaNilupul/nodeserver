@@ -32,6 +32,7 @@ const {
 } = require("./dropReservation");
 const { getAutoFarm, getAccountListingSettings } = require("./settings");
 const mp = require("./marketplaces");
+const { createStuckWatch } = require("./orderStuckWatch");
 const UnclaimedAccount = require("../models/UnclaimedAccount");
 const copy = require("./playerauctionsCopy");
 const proof = require("./playerauctionsProof");
@@ -506,6 +507,24 @@ async function syncStock(listing, supplied = suppliedDeps) {
   // again. The row may have been taken down (the code shop's pause hides it
   // and marks it delisted) since the caller read it: then nothing is pushed.
   if (!(await stillActive(listing))) return null;
+  // Nothing left is a hide, never a push: the offer body floors totalUnit at 1,
+  // so "set 0" after the last sale replaced the offer and put it back on sale
+  // at quantity 1 with nothing behind it. The stock sync shows it again when
+  // stock returns. Marked hidden only when PlayerAuctions took the hide.
+  if (!(Number(left) > 0)) {
+    try {
+      await mp.playerauctionsHide(listing.externalId);
+      await saveListing(listing, {
+        autoPaused: true,
+        lastError: isSuppliedRow(listing)
+          ? "hidden: this account listing has no accounts left — add more"
+          : "hidden: nothing left to sell",
+      });
+    } catch (e) {
+      console.error("playerauctions stock sync: hide failed (the stock sync retries it):", e.message);
+    }
+    return 0;
+  }
   try {
     const r = await mp.playerauctionsSetQuantity(listing.externalId, left);
     if (r && r.replaced && r.offerId) {
@@ -518,6 +537,15 @@ async function syncStock(listing, supplied = suppliedDeps) {
     console.error("playerauctions stock sync:", e.message);
     return null;
   }
+}
+
+// Writes a few fields to a listing row, whether the caller holds a Mongoose
+// document or a plain row (the code shop's share push passes documents, a test
+// or a script may not).
+async function saveListing(listing, fields) {
+  Object.assign(listing, fields);
+  if (typeof listing.save === "function") return listing.save();
+  return MarketplaceListing.updateOne({ _id: listing._id }, { $set: fields });
 }
 
 // Is the listing row still active right now? A row that cannot be re-read is
@@ -603,9 +631,18 @@ async function syncUnclaimedStock({ dryRun = false } = {}) {
       if (!row.autoPaused) {
         changes.push({ offerId: row.externalId, title: row.title, action: "hide (no sellable stock)" });
         if (!dryRun) {
-          await mp.playerauctionsHide(row.externalId).catch((e) =>
-            console.error("playerauctions hide:", e.message),
-          );
+          // Recorded as hidden only when PlayerAuctions took the hide. A refused
+          // hide ("Operated too frequent") used to be saved as done, and a row
+          // marked hidden is never looked at again: the offer stayed on sale
+          // with nothing behind it. Left unmarked, the next pass tries again.
+          try {
+            await mp.playerauctionsHide(row.externalId);
+          } catch (e) {
+            console.error("playerauctions hide:", e.message);
+            row.lastError = "hide failed, retried at the next stock sync: " + String(e.message || "").slice(0, 200);
+            await row.save();
+            continue;
+          }
           row.autoPaused = true;
           row.lastError = row.unclaimedGame
             ? "hidden: " + BY_GAME_RETIRED
@@ -628,12 +665,17 @@ async function syncUnclaimedStock({ dryRun = false } = {}) {
     if (row.autoPaused) {
       changes.push({ offerId: row.externalId, title: row.title, action: "display (" + real + " back in stock)" });
       if (!dryRun) {
-        await mp.playerauctionsDisplay(row.externalId).catch((e) =>
-          console.error("playerauctions display:", e.message),
-        );
-        row.autoPaused = false;
-        row.lastError = "";
+        // Same rule as the hide: only a display PlayerAuctions took clears the
+        // mark, so a refused one is tried again instead of leaving stock unsold.
+        let shown = true;
+        await mp.playerauctionsDisplay(row.externalId).catch((e) => {
+          shown = false;
+          console.error("playerauctions display:", e.message);
+        });
+        row.autoPaused = !shown;
+        row.lastError = shown ? "" : "show failed, retried at the next stock sync";
         await row.save();
+        if (!shown) continue;
       }
     }
     if (Number.isFinite(advertised) && advertised !== real) {
@@ -1161,7 +1203,7 @@ function money(v) {
 }
 
 // One pass over every settled-but-undelivered PlayerAuctions order.
-async function deliverPendingOrders() {
+async function deliverPendingOrders(opts = {}) {
   const af = getAutoFarm() || {};
   if (!af.playerauctionsAutoDeliver) return { skipped: "playerauctionsAutoDeliver off" };
   if (!(mp.keyStatus().playerauctions || {}).configured) {
@@ -1201,17 +1243,24 @@ async function deliverPendingOrders() {
   }
 
   const results = [];
+  // An order that left the pending list shipped or was cancelled: its
+  // stuck-order clock goes with it.
+  stuckOrders.keepOnly(orders.map((o) => String(o.orderId || o.id || "")));
+  const deliverBundle = typeof opts.deliver === "function" ? opts.deliver : deliverOrder;
   for (const order of orders) {
+    // Only bundle orders are clocked here: a rent-farm order has a watch of its own.
+    let bundle = false;
     try {
       // Two products share this queue. A rent-farm order provisions a pool
       // account into the farm for a window; a bundle order hands over a farmed
       // account. deliverFarmOrder returns null when the order is not a
       // rent-farm one, which is what routes it to the bundle path.
-      const r =
-        (await farmService.deliverFarmOrder(order, { dryRun })) ||
-        (await deliverOrder(order, { dryRun }));
+      const farmResult = await farmService.deliverFarmOrder(order, { dryRun });
+      bundle = !farmResult;
+      const r = farmResult || (await deliverBundle(order, { dryRun }));
       results.push(r);
       const id = r.orderId;
+      if (bundle && !dryRun) await watchStuckOrder(order, r);
       // A paid order the bot cannot ship is the WORST silent state: the buyer
       // is waiting, the delivery guarantee is running down, and the log line
       // reads like a routine skip. The four hand-made offers on this account
@@ -1247,13 +1296,34 @@ async function deliverPendingOrders() {
         );
     } catch (e) {
       console.error("playerauctions deliver failed:", e.message);
-      results.push({
-        orderId: String(order.orderId || order.id || ""),
-        error: e.message,
-      });
+      const failed = { orderId: String(order.orderId || order.id || ""), error: e.message };
+      results.push(failed);
+      if (bundle && !dryRun) await watchStuckOrder(order, failed);
     }
   }
   return { orders: orders.length, results };
+}
+
+// A bundle order that keeps failing for a reason the alerts above do not name —
+// a send or confirm that throws, the shelf emptied by a sale on another market
+// ("only 0 of N account(s) left"), a unit that will not render — only reached
+// the process log, once a minute, while the buyer waited. It now pages once it
+// has failed for PA_STUCK_ALERT_MS (half the 20-minute delivery guarantee),
+// once per order like every other page here; a delivered order is forgotten.
+const PA_STUCK_ALERT_MS = 10 * 60 * 1000;
+let stuckClock = () => Date.now();
+const stuckOrders = createStuckWatch({ afterMs: PA_STUCK_ALERT_MS, now: () => stuckClock() });
+
+async function watchStuckOrder(order, r) {
+  const id = String(order.orderId || order.id || "");
+  if (r && r.delivered) {
+    stuckOrders.cleared(id);
+    return false;
+  }
+  if (!r || !r.error) return false;
+  const s = stuckOrders.failed(id);
+  if (!s.due) return false;
+  return alertUnfulfillable(order, "still failing after " + s.minutes + " min: " + r.error).catch(() => false);
 }
 
 // One alert per order, not one per 60s tick. Resets on restart, which at worst
@@ -1405,4 +1475,11 @@ module.exports = {
   paQuantity,
   deliverOrder,
   deliverPendingOrders,
+  PA_STUCK_ALERT_MS,
+  stuckOrders,
+  watchStuckOrder,
+  // Tests only: drive the stuck-order clock.
+  _setStuckClock: (fn) => {
+    stuckClock = typeof fn === "function" ? fn : () => Date.now();
+  },
 };
