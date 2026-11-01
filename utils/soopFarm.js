@@ -188,7 +188,14 @@ class SoopFarm {
     // A restart drops the timer that was about to sync an account after a
     // step, so whatever landed around it is picked up here.
     this._claimSweepIn(this.timings.claimSweepBootMs ?? CLAIM_SWEEP_BOOT_MS);
-    await this._reconcile({ force: true });
+    // server.js does not wait on start(): a rejection here (a database error in
+    // the first wake) would take the whole process down. The watcher's next
+    // tick wakes the accounts instead.
+    try {
+      await this._reconcile({ force: true });
+    } catch (err) {
+      console.error("[soop] boot reconcile failed:", (err && err.message) || err);
+    }
     const active = [...this.bots.values()].filter((b) => b.active).length;
     console.log(`[soop] farm service ready (${active} active bot(s))`);
   }

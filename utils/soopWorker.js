@@ -45,6 +45,20 @@ const goalOf = (camp, target) => {
   return target === "first" ? steps[0] : steps[steps.length - 1];
 };
 
+// Is a campaign about to close? Its window ends within URGENT_MS, or what is
+// still to watch for the bot's goal is more than a quarter of what is left of
+// the window (nobody broadcasts around the clock). With no end known it is not.
+const URGENT_MS = 36 * 3600 * 1000;
+function urgencyOf(camp, { max = 0, target, now = Date.now() } = {}) {
+  const end = camp && camp.endAt ? new Date(camp.endAt).getTime() : NaN;
+  if (!Number.isFinite(end)) return false;
+  const left = end - now;
+  if (left <= URGENT_MS) return true;
+  const goal = goalOf(camp, target);
+  const need = goal == null ? 0 : goal - (Number(max) || 0);
+  return need > left / 60000 / 4;
+}
+
 // What a broadcast's own player info says about drops: true it carries them,
 // false it does not, null it does not say — a reply without the field, or a
 // value never seen from SOOP (1 and 0 are what it sends), which is not read as
@@ -168,9 +182,15 @@ async function runSession(opts) {
   // SOOP can flag a campaign live hours before its window opens; nothing is
   // counted until the start, so it is not farmable before then.
   const started = (c) => !c.startAt || new Date(c.startAt).getTime() - 120000 <= clock.now();
+  // SOOP can go on flagging a campaign live after its window has closed, when
+  // nothing is counted on it any more.
+  const ended = (c) => !!c.endAt && new Date(c.endAt).getTime() < clock.now();
   // 0 for the bot's priority game, 1 for everything else.
   const rank = (c) =>
     plan.priorityGameNo && String(c.gameNo) === String(plan.priorityGameNo) ? 0 : 1;
+  const maxOf = (c) => Number((progress.get(c.dropsIdx) || {}).max) || 0;
+  const urgent = (c, now = clock.now()) => urgencyOf(c, { max: maxOf(c), target: plan.target, now });
+  const inProgress = (c) => maxOf(c) > 0 && !isDone(c);
   const matches = (c) =>
     c.guaranteed && wanted(c) && (plan.mode === "auto" || String(c.gameNo) === String(plan.gameNo));
 
@@ -190,20 +210,25 @@ async function runSession(opts) {
       }
       pool = [hit];
     } else {
-      pool = listed.filter(matches).filter((c) => !isDone(c));
+      pool = listed.filter(matches).filter((c) => !isDone(c) && !ended(c));
       if (!pool.length) {
         return { wait: "Nothing to farm right now — waiting for the next campaign" };
       }
     }
 
     // A campaign that left SOOP's list has no trustworthy live flag: try it.
+    const now = clock.now();
     const live = pool
       .filter((c) => (c.live || c.filter === "unlisted") && started(c))
       .sort(
         (a, b) =>
           // listed-and-live first: a delisted campaign's state is only a guess
           (a.filter === "unlisted" ? 1 : 0) - (b.filter === "unlisted" ? 1 : 0) ||
+          // then one about to close: the priority game can wait for it
+          (urgent(a, now) ? 0 : 1) - (urgent(b, now) ? 0 : 1) ||
           rank(a) - rank(b) ||
+          // then one this account has minutes in, so a tie does not strand them
+          (inProgress(a) ? 0 : 1) - (inProgress(b) ? 0 : 1) ||
           (a.endAt ? new Date(a.endAt).getTime() : Infinity) -
             (b.endAt ? new Date(b.endAt).getTime() : Infinity),
       );
@@ -235,12 +260,22 @@ async function runSession(opts) {
   // While farming something else: has a campaign of the priority game gone
   // live, with a channel really on air? (Without the channel check an account
   // would bounce between the two every poll.) -> the campaign, or null
+  // A campaign about to close is not left for one that can wait: on 2026-10-31
+  // a one-day campaign lost its last reward on every login to one with three
+  // weeks left.
   async function priorityLive(client, current) {
     if (!plan.priorityGameNo || plan.mode === "campaign" || rank(current) === 0) return null;
     const list = await campaigns().catch(() => null);
     if (!list) return null;
-    for (const c of list.filter((x) => matches(x) && rank(x) === 0 && x.live && started(x) && !isDone(x))) {
-      if (await pickChannel(client, c, clock.now).catch(() => null)) return c;
+    const keep = urgent(current);
+    for (const c of list.filter((x) => matches(x) && rank(x) === 0 && x.live && started(x) && !isDone(x) && !ended(x))) {
+      if (keep && !urgent(c)) continue;
+      const bj = await pickChannel(client, c, clock.now).catch(() => null);
+      if (!bj) continue;
+      // pickChannel takes a stream that says it carries no drops when SOOP
+      // lists the campaign live; that is no reason to leave one that counts.
+      const info = await client.liveInfo(bj).catch(() => null);
+      if (info && info.RESULT === 1 && carriesDrops(info) !== false) return c;
     }
     return null;
   }
@@ -461,4 +496,4 @@ async function runSession(opts) {
   return end("stopped");
 }
 
-module.exports = { runSession, sleep, goalOf, pickChannel, carriesDrops, DEFAULT_TIMINGS, channelMemo };
+module.exports = { runSession, sleep, goalOf, urgencyOf, URGENT_MS, pickChannel, carriesDrops, DEFAULT_TIMINGS, channelMemo };
