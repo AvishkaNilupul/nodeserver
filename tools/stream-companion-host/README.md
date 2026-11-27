@@ -1,5 +1,7 @@
 # Stream Companion Host
 
+Try the five-voice channel cast locally with `npm run cast -- --demo`. It uses broadcaster-supplied facts for exchanges and viewer follow-ups. [Cast rehearsal and channel setup](docs/CAST.md)
+
 Fourth-profile setup and additive migration: [FOURTH-PROFILE-1126.md](docs/FOURTH-PROFILE-1126.md). Existing bank revisions, delivery records, imports and consumed scenes remain intact.
 
 The Mac host owns the message bank, automatic decisions and outgoing history for the four personal companions. **Messages** edits the central catalog and shows the same delivery rows used by account details. Extensions report browser evidence and execute exact server plans; helpers retain Twitch authorization and final identity/channel/Stop checks. The protected site remains its existing typed gateway.

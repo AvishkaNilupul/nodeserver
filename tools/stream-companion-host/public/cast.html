@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Cast rehearsal · Stream Companion</title>
+  <link rel="stylesheet" href="__COMPANION_BASE__/accounts.css">
+  <link rel="stylesheet" href="__COMPANION_BASE__/cast.css">
+  <script type="module" src="__COMPANION_BASE__/cast.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to rehearsal</a>
+  <div class="shell" data-cast-rehearsal>
+    <header class="page-header">
+      <a class="brand" href="__COMPANION_BASE__/accounts"><span class="brand-mark" aria-hidden="true">c.</span><span>Stream Companion</span></a>
+      <nav aria-label="Main navigation"><a href="__COMPANION_BASE__/accounts">Accounts</a><a href="__COMPANION_BASE__/messages">Messages</a><a href="__COMPANION_BASE__/cast" aria-current="page">Cast rehearsal</a></nav>
+    </header>
+    <main id="main">
+      <header class="page-heading"><div><p class="eyebrow">Automated cast</p><h1>Cast rehearsal</h1><p>Give the cast a fact, then try a follow-up. This rehearsal stays in this browser tab.</p></div></header>
+      <noscript>Enable JavaScript to rehearse the cast.</noscript>
+      <div class="cast-grid">
+        <section class="panel" aria-labelledby="moment-heading">
+          <h2 id="moment-heading">Add a moment</h2>
+          <form id="cast-moment" class="cast-form">
+            <label>Moment type<select id="cast-kind"><option value="split">Timing split</option><option value="score">Score</option><option value="decision">Decision</option><option value="note">Note</option></select></label>
+            <div id="cast-fields" class="cast-fields"></div>
+            <button type="submit" class="primary" id="cast-add" disabled>Rehearse moment</button>
+          </form>
+        </section>
+        <section class="panel" aria-labelledby="conversation-heading">
+          <div class="cast-heading"><h2 id="conversation-heading">Conversation</h2><button type="button" id="cast-clear" class="subtle" disabled>Reset</button></div>
+          <ol id="cast-transcript" aria-label="Recent rehearsal turns" aria-live="polite" aria-relevant="additions"></ol>
+          <p id="cast-empty" class="section-description">Add a moment to start the conversation.</p>
+          <form class="cast-form cast-question" id="cast-followup">
+            <label for="cast-question">Ask a follow-up</label>
+            <input id="cast-question" type="text" maxlength="300" required disabled placeholder="How much faster was that split?">
+            <button type="submit" id="cast-ask" disabled>Ask the cast</button>
+          </form>
+          <p id="cast-state" role="status" aria-live="polite"></p>
+        </section>
+      </div>
+    </main>
+  </div>
+</body>
+</html>

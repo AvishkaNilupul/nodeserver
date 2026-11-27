@@ -1,0 +1,20 @@
+.cast-grid {
+  display: grid;
+  grid-template-columns: minmax(260px, 0.8fr) minmax(0, 1.25fr);
+  gap: 20px;
+  align-items: start;
+  margin-bottom: 48px;
+}
+.cast-form, .cast-fields { display: grid; gap: 14px; }
+.cast-form { margin-top: 20px; }
+.cast-form button { justify-self: start; }
+.cast-heading { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+#cast-empty { margin: 18px 0; }
+#cast-transcript { padding: 0; margin: 15px 0; list-style: none; max-height: 47vh; overflow-y: auto; }
+#cast-transcript li { display: grid; grid-template-columns: 54px 1fr; gap: 12px; padding: 9px 0; overflow-wrap: anywhere; }
+#cast-transcript li.cast-first { padding-top: 14px; border-top: 1px solid var(--line); }
+#cast-transcript strong { color: var(--mint); }
+#cast-transcript li[data-speaker="You"] strong { color: var(--amber); }
+.cast-question { border-top: 1px solid var(--line); padding-top: 18px; }
+#cast-state { min-height: 1.5em; margin-top: 10px; color: var(--muted); }
+@media (max-width: 760px) { .cast-grid { grid-template-columns: 1fr; } }

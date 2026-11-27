@@ -15,6 +15,7 @@ const STATIC = new Map([
   ["/app.js", "text/javascript"], ["/accounts.js", "text/javascript"],
   ["/controller-path.js", "text/javascript"],
   ["/messages", "text/html"], ["/messages.js", "text/javascript"], ["/messages.css", "text/css"],
+  ["/cast", "text/html"], ["/cast.js", "text/javascript"], ["/cast.css", "text/css"], ["/cast-dialogue.js", "text/javascript"],
   ["/clips.js", "text/javascript"], ["/clips.css", "text/css"],
   ["/style.css", "text/css"], ["/accounts.css", "text/css"],
 ]);

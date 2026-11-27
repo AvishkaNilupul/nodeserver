@@ -5,6 +5,7 @@
   "type": "module",
   "engines": { "node": ">=22.16" },
   "scripts": {
+    "cast": "node scripts/cast.mjs",
     "start": "node server.mjs",
     "test": "node --test test/*.test.mjs",
     "setup": "node setup.mjs",

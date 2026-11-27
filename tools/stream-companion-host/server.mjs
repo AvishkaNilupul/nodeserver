@@ -15,6 +15,8 @@ export const REMOTE_PREFIX = '/admin/stream-companion';
 const TOKEN = /^[A-Za-z0-9_-]{32,128}$/;
 const STATIC = new Map([['/', ['index.html', 'text/html; charset=utf-8']], ['/app.js', ['app.js', 'text/javascript; charset=utf-8']], ['/style.css', ['style.css', 'text/css; charset=utf-8']],
   ['/messages', ['messages.html', 'text/html; charset=utf-8']], ['/messages.js', ['messages.js', 'text/javascript; charset=utf-8']], ['/messages.css', ['messages.css', 'text/css; charset=utf-8']],
+  ['/cast', ['cast.html', 'text/html; charset=utf-8']], ['/cast.js', ['cast.js', 'text/javascript; charset=utf-8']],
+  ['/cast.css', ['cast.css', 'text/css; charset=utf-8']], ['/cast-dialogue.js', ['../lib/cast-dialogue.mjs', 'text/javascript; charset=utf-8']],
   ...['/accounts', '/accounts/primary', '/accounts/test', '/accounts/third', '/accounts/fourth'].map(path => [path, ['account.html', 'text/html; charset=utf-8']]),
   ['/accounts.js', ['accounts.js', 'text/javascript; charset=utf-8']], ['/accounts.css', ['accounts.css', 'text/css; charset=utf-8']],
   ['/controller-path.js', ['controller-path.js', 'text/javascript; charset=utf-8']],
