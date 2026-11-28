@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#111418">
+  <title>Sign in · WizNims Studio</title>
+  <link rel="stylesheet" href="./guest.css">
+  <script defer src="./guest.js"></script>
+</head>
+<body class="login-page">
+  <main class="login-card">
+    <div class="brand"><b aria-hidden="true">AC</b> Arcade Circuit</div>
+    <h1>WizNims Studio</h1>
+    <p class="login-intro">Enter your studio password to manage your broadcasts.</p>
+    <form id="login-form" method="post" action="./api/login" autocomplete="off">
+      <label for="password">Studio password</label>
+      <input type="text" class="studio-secret" id="password" inputmode="numeric" pattern="[0-9]{3}" maxlength="3" autocomplete="off" spellcheck="false" autocapitalize="none"
+        data-1p-ignore data-lpignore="true" data-bwignore="true" required hidden disabled>
+      <button type="submit" class="primary" id="login" disabled>Sign in</button>
+    </form>
+    <p id="feedback" role="status" aria-live="polite" hidden></p>
+    <noscript>Enable JavaScript to sign in.</noscript>
+  </main>
+</body>
+</html>
