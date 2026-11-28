@@ -131,18 +131,22 @@ function planChannel(row, state, settings, codes, sessionID) {
   const channel = row.channel;
   const view = publicState(state, channel, sessionID);
   if (!sameToken(row.csrf, view.csrf)) throw problem(403, `Refresh ${channel} to renew its control token.`);
+  return { channel, state, alreadyRunning: alreadyRunningOrConfirm(channel, view, settings, row.confirmationCode, codes) };
+}
+
+function alreadyRunningOrConfirm(channel, view, settings, confirmationCode, codes) {
   if (view.can_stop && ["live", "starting"].includes(view.state) && view.mode === settings.mode) {
-    return { channel, state, alreadyRunning: true };
+    return true;
   }
   if (view.can_stop || !["idle", "error"].includes(view.state)) throw problem(409, `${channel} is busy or unavailable for this mode.`);
   if (!view.key_ready) throw problem(409, `Connect the broadcast key for ${channel} before starting.`);
   const configured = codes?.[channel];
   if (typeof configured !== "string" || !/^\d{3}$/.test(configured)) throw problem(503, `Confirmation is unavailable for ${channel}.`);
-  if (typeof row.confirmationCode !== "string" || !/^\d{3}$/.test(row.confirmationCode) ||
-      !timingSafeEqual(Buffer.from(configured), Buffer.from(row.confirmationCode))) {
+  if (typeof confirmationCode !== "string" || !/^\d{3}$/.test(confirmationCode) ||
+      !timingSafeEqual(Buffer.from(configured), Buffer.from(confirmationCode))) {
     throw problem(403, `Enter the confirmation code for ${channel}.`);
   }
-  return { channel, state, alreadyRunning: false };
+  return false;
 }
 
 function createRouter({ ports = CHANNELS, origin, confirmations = privateConfirmations } = {}) {
@@ -260,3 +264,7 @@ module.exports = createRouter({ origin: process.env.TWITCH_CONTROLLER_PUBLIC_ORI
 module.exports.createRouter = createRouter;
 module.exports.bodyParser = bodyParser;
 module.exports.MOUNT = MOUNT;
+
+// Fixed-target transport and start checks shared with the independently authenticated guest Studio.
+module.exports.controls = { studioRequest, readState, allowedStatusError, validSettings, onlyKeys, alreadyRunningOrConfirm,
+  privateConfirmations, MEDIA, CSP };

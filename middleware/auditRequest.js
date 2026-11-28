@@ -47,13 +47,13 @@ function summarizeBody(body) {
 function auditRequest(req, res, next) {
   try {
     if (!MUTATING.has(req.method)) return next();
-    const path = String(req.path || req.originalUrl || "").split("?")[0];
+    const path = String((req.baseUrl && req.originalUrl) || req.path || req.originalUrl || "").split("?")[0];
     if (ASSET_RE.test(path)) return next();
     if (SKIP_PREFIXES.some((p) => path.startsWith(p))) return next();
     // Studio accepts broadcaster credentials and per-channel confirmations.
     // Record route, actor and outcome, including rejected requests, without
     // ever constructing a snapshot of these request bodies.
-    const studio = /^\/admin\/arcade-studio(?:\/|$)/i.test(path);
+    const studio = /^\/(?:admin\/arcade-studio|arcade-studio\/wiznims)(?:\/|$)/i.test(path);
     const body = studio ? undefined : summarizeBody(req.body);
     res.on("finish", () => {
       logEvent({

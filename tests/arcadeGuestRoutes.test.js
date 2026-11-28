@@ -45,6 +45,7 @@ async function fixture(t, options = {}) {
       channel: "wiznims", csrf: workerToken, key_ready: true, state: live ? "live" : "idle",
       mode: live ? "live" : null, can_stop: live, unexpectedBackendField: "private fixture value",
       accounts: { internal: true }, events: [{ diagnostic: true }],
+      twitch: { is_live: false, checked_at: 1700000000, privateField: "private fixture value" },
       telemetry: { round: 4, game: "Marble Circuit", internal: true },
     }));
   });
@@ -101,6 +102,7 @@ test("the WizNims link asks for its own password and issues a scoped guest cooki
   assert.equal(state.unexpectedBackendField, undefined);
   assert.equal(state.accounts, undefined);
   assert.equal(state.events, undefined);
+  assert.deepEqual(state.twitch, { is_live: false, checked_at: 1700000000 });
   assert.equal(state.telemetry.round, 4);
   assert.equal(state.telemetry.internal, undefined);
   assert.equal((await f.get("/api/frame?t=123", cookie)).headers.get("content-type"), "image/jpeg");

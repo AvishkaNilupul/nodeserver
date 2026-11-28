@@ -214,6 +214,10 @@ app.use(
 );
 const twitchControllerRoutes = require("./routes/twitchControllerRoutes");
 const arcadeStudioRoutes = require("./routes/arcadeStudioRoutes");
+const arcadeGuestRoutes = require("./routes/arcadeGuestRoutes");
+// A guest visit never restores, creates, or signs out an admin session.
+app.get(/^\/admin\/arcade-studio\/wiznims\/?$/, (_req, res) => res.set("Cache-Control", "no-store").redirect(302, arcadeGuestRoutes.MOUNT + "/"));
+app.use(arcadeGuestRoutes.MOUNT, globalLimiter, arcadeStudioRoutes.bodyParser, auditRequest, arcadeGuestRoutes);
 app.use("/admin/stream-companion", twitchControllerRoutes.bodyParser);
 app.use("/admin/arcade-studio", arcadeStudioRoutes.bodyParser);
 app.use(express.json({ limit: "100kb" }));
