@@ -149,7 +149,7 @@ function assertNoSecrets(saved) {
 
 // Drives the REAL middleware end to end (summarizeBody -> logEvent -> the
 // model) and hands back the document that would have been persisted.
-async function runAudit(body, statusCode = 200, route = "/account-offers/68b0/stock") {
+async function runAudit(body, statusCode = 200, route = "/account-offers/68b0/stock", baseUrl = "") {
   const handlers = {};
   const res = {
     statusCode,
@@ -165,7 +165,9 @@ async function runAudit(body, statusCode = 200, route = "/account-offers/68b0/st
     auditRequest(
       {
         method: "POST",
-        path: route,
+        path: route.slice(baseUrl.length),
+        originalUrl: route,
+        baseUrl,
         session: { admin: { id: "1" } },
         body,
       },
@@ -301,9 +303,11 @@ test("Studio audit records outcomes without retaining key fragments, codes or re
   const form = { streamKey: "synthetic-broadcast-secret-fragment", confirmationCode: "572",
     unexpectedField: "synthetic-rejected-secret", channels: [{ csrf: "synthetic-private-token" }] };
   for (const route of ["/admin/arcade-studio/wiznims/api/provision", "/admin/arcade-studio/aviskarex/api/start",
-    "/admin/arcade-studio/api/start-selected"]) {
+    "/admin/arcade-studio/api/start-selected", "/arcade-studio/wiznims/api/login",
+    "/arcade-studio/wiznims/api/start", "/arcade-studio/wiznims/api/logout"]) {
     for (const status of [200, 403, 409]) {
-      const saved = await runAudit(form, status, route);
+      const mount = route.startsWith("/arcade-studio/") ? "/arcade-studio/wiznims" : "";
+      const saved = await runAudit(form, status, route, mount);
       assert.equal(saved.route, route);
       assert.equal(saved.status, status);
       assert.equal(saved.meta, undefined);
