@@ -17,7 +17,7 @@
       try {
         const url = new URL(element.src, document.location?.href);
         return (url.hostname === 'hcaptcha.com' || url.hostname.endsWith('.hcaptcha.com')) &&
-          /(?:^|[&#])frame=checkbox(?:&|$)/.test(url.hash);
+          /(?:^|[&#])frame=checkbox(?:-invisible)?(?:&|$)/.test(url.hash);
       } catch {return false;}
     }
     // Register before Riot mounts its asynchronously loaded widget. A disabled
