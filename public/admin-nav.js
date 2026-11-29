@@ -4,6 +4,8 @@
 // one flat link per feature forever, and surfaces the superadmin-only
 // "Admins" link.
 (function () {
+  // Pages with a strict style policy pass a per-response nonce on this script.
+  var styleNonce = document.currentScript ? document.currentScript.nonce : "";
   function icon(pathHtml) {
     return (
       '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" ' +
@@ -116,6 +118,20 @@
       label: "Bots",
       icon: ICONS.bots,
       items: [
+        {
+          href: "/admin/arcade-studio/",
+          label: "Arcade Studio",
+          icon: ICONS.twitchDrops,
+          superOnly: true,
+          activePrefix: "/admin/arcade-studio",
+        },
+        {
+          href: "/admin/stream-companion/accounts",
+          label: "Twitch Controller",
+          icon: ICONS.bots,
+          superOnly: true,
+          activePrefix: "/admin/stream-companion",
+        },
         {
           href: "/twitch-inventory.html",
           label: "Twitch drops",
@@ -280,8 +296,20 @@
           superOnly: true,
         },
         {
+          href: "/twitch-rewards.html",
+          label: "Twitch rewards",
+          icon: ICONS.twitchDrops,
+          superOnly: true,
+        },
+        {
           href: "/epic-accounts.html",
           label: "Epic accounts",
+          icon: ICONS.epicAccounts,
+          superOnly: true,
+        },
+        {
+          href: "/skin-accounts.html",
+          label: "Skin Accounts",
           icon: ICONS.epicAccounts,
           superOnly: true,
         },
@@ -298,6 +326,12 @@
           superOnly: true,
         },
         {
+          href: "/rivals-accounts.html",
+          label: "Rivals accounts",
+          icon: ICONS.steamAccounts,
+          superOnly: true,
+        },
+        {
           href: "/outlook/",
           label: "Outlook inboxes",
           icon: ICONS.epicAccounts,
@@ -307,9 +341,21 @@
     },
     {
       key: "soop",
-      label: "SOOP",
+      label: "Reward farms",
       icon: ICONS.soop,
       items: [
+        {
+          href: "/admin/discord-farm",
+          label: "Discord Farm",
+          icon: ICONS.bots,
+          superOnly: true,
+        },
+        {
+          href: "/admin/tiktok-farm",
+          label: "TikTok Farm",
+          icon: ICONS.bots,
+          superOnly: true,
+        },
         {
           href: "/soop.html",
           label: "SOOP farm",
@@ -447,8 +493,11 @@
     var a = document.createElement("a");
     a.href = item.href;
     a.innerHTML = icon(item.icon) + " " + item.label;
-    if (window.location.pathname === item.href) {
+    var path = window.location.pathname;
+    if (path === item.href || (item.activePrefix &&
+      (path === item.activePrefix || path.indexOf(item.activePrefix + "/") === 0))) {
       a.className = "active";
+      a.setAttribute("aria-current", "page");
     }
     return a;
   }
@@ -602,6 +651,7 @@
       ".nav-backdrop.show{display:block;}" +
       "}";
     var style = document.createElement("style");
+    if (styleNonce) style.nonce = styleNonce;
     style.textContent = css;
     document.head.appendChild(style);
 
@@ -686,6 +736,7 @@
       ".nav-group-toggle .chev{transition:none;}}" +
       navScrollCss();
     var style = document.createElement("style");
+    if (styleNonce) style.nonce = styleNonce;
     style.id = "nav-group-style";
     style.textContent = css;
     document.head.appendChild(style);
