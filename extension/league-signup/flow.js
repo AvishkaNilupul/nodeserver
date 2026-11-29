@@ -47,6 +47,25 @@
     const submissions = new Map();
     let readyKey = '', readyAt = 0, paused = false;
 
+    function agreementControl() {
+      const input = query('input#tos-checkbox, input[name="tou_agree"]');
+      if (input) return {input, target: input};
+      // Riot's visible label activates its opacity-zero native checkbox.
+      // Only that exact associated label may activate the styled agreement;
+      // hidden controls or hidden ancestors are still excluded.
+      for (const checkbox of document.querySelectorAll('input#tos-checkbox')) {
+        const style = document.defaultView?.getComputedStyle(checkbox);
+        if (checkbox.disabled || checkbox.hidden || checkbox.getAttribute('aria-hidden') === 'true' ||
+            !checkbox.getClientRects().length || !style || Number(style.opacity) !== 0 ||
+            style.display === 'none' || ['hidden', 'collapse'].includes(style.visibility) ||
+            !checkbox.parentElement || !visible(checkbox.parentElement)) continue;
+        const label = [...document.querySelectorAll('label[for="tos-checkbox"]')].find(element =>
+          element.control === checkbox && visible(element));
+        if (label) return {input: checkbox, target: label};
+      }
+      return null;
+    }
+
     function set(element, value) {
       if (!element || element.value === value) return;
       element.focus?.();
@@ -80,25 +99,38 @@
       const password = query('input[name="password"]');
       const confirm = query('input[name="password-confirm"]');
       const date = query('[data-testid="riot-signup-birthdate"], [data-testid="input-birthday"]');
-      const terms = query('[data-testid="btn-accept-tos"], input#tos-checkbox, input[name="tou_agree"]');
+      // Riot's current DateField puts its test ID on each input, with a
+      // day/month/year suffix, rather than on a containing element.
+      const dateFields = [...document.querySelectorAll('input[name="birth_date_day"], input[name="birth_date_month"], input[name="birth_date_year"], input[data-testid="riot-signup-birthdate-day"], input[data-testid="riot-signup-birthdate-month"], input[data-testid="riot-signup-birthdate-year"], input[data-testid="input-birthday-day"], input[data-testid="input-birthday-month"], input[data-testid="input-birthday-year"]')].filter(visible);
+      const agreement = agreementControl();
+      const terms = query('[data-testid="btn-accept-tos"], input#tos-checkbox, input[name="tou_agree"]') || agreement?.target;
       const otp = query('[data-testid="otp-input"], [data-testid="verification-input"], input[autocomplete="one-time-code"]');
       let stage, ready = true;
 
       if (email) {
         stage = 'email';
         set(email, identity.email);
-      } else if (date) {
+      } else if (dateFields.length || date) {
         stage = 'birthdate';
-        const [year, month, day] = identity.birthDate.split('-');
-        const values = {YYYY: year, MM: month, DD: day};
-        const fields = [...date.querySelectorAll('input')].filter(visible);
+        const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(identity.birthDate || '');
+        const values = match ? {year: match[1], month: match[2], day: match[3]} : {};
+        const fields = dateFields.length ? dateFields : [...date.querySelectorAll('input')].filter(visible);
+        const recognized = new Set();
         fields[0]?.focus();
         ready = fields.length === 3;
         for (const field of fields) {
-          const value = values[(field.placeholder || '').toUpperCase()];
-          if (!value) ready = false;
-          else set(field, value);
+          const name = field.name || field.getAttribute('name') || '';
+          const testId = field.dataset?.testid || field.getAttribute('data-testid') || '';
+          const part = /^birth_date_(day|month|year)$/.exec(name)?.[1] ||
+            /^(?:riot-signup-birthdate|input-birthday)-(day|month|year)$/.exec(testId)?.[1] ||
+            (!dateFields.length && {YYYY: 'year', MM: 'month', DD: 'day'}[(field.placeholder || '').toUpperCase()]);
+          if (!values[part] || recognized.has(part)) ready = false;
+          else {
+            recognized.add(part);
+            set(field, values[part]);
+          }
         }
+        ready = ready && recognized.size === 3;
       } else if (username && !password) {
         stage = 'username';
         set(username, identity.username);
@@ -149,8 +181,7 @@
           return {stage};
         }
       }
-      const agreement = query('input#tos-checkbox, input[name="tou_agree"]');
-      if (agreement && !agreement.checked && !agreement.disabled) click(agreement);
+      if (agreement && !agreement.input.checked && !agreement.input.disabled) click(agreement.target);
       const button = query('[data-testid="btn-accept-tos"], [data-testid="btn-signup-submit"], [data-testid="btn-otp-submit"]');
       if (key !== readyKey) {
         readyKey = key;

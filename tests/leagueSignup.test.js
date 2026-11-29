@@ -4,6 +4,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const http = require('http');
+const vm = require('vm');
 const {EventEmitter} = require('events');
 const {createApp} = require('../tools/league-signup/local-app.cjs');
 const {createMail} = require('../tools/league-signup/mail.cjs');
@@ -287,4 +288,168 @@ test('League uploader uses stdin for private import data and rejects an acknowle
   assert.ok(!JSON.stringify(invocation.body).includes('203.0.113.5'));
   acknowledgement = {...acknowledgement, localId: 'other-local-id'};
   await assert.rejects(uploader(session), /Site upload unavailable/);
+});
+
+test('verification diagnostics distinguish empty reads, reader errors and code discovery without creating stock', async t => {
+  let result = null;
+  let reservations = 0;
+  const privateError = 'fixture-reader-token mailbox headers and raw provider response';
+  const app = await runtime(t, {mail: {
+    reserve: async () => {reservations++; return 'fixture@outlook.com';},
+    verify: async () => {
+      if (result instanceof Error) throw result;
+      return result;
+    },
+  }});
+  const session = await app.start();
+  const route = '/api/session/' + session.id + '/verification';
+  await app.request('/api/session/' + session.id + '/stage', {stage: 'verification'});
+  assert.equal((await app.request(route, {}, {'X-Local-Token': 'wrong'})).status, 403);
+  const empty = await app.request(route, {});
+  assert.deepEqual(empty.json(), {ok: true, code: null});
+  const firstCheck = structuredClone(app.vault.data.sessions[0].verificationCheck);
+  assert.equal(firstCheck.state, 'waiting');
+  assert.ok(Number.isFinite(Date.parse(firstCheck.startedAt)));
+  assert.ok(Date.parse(firstCheck.lastCheckedAt) >= Date.parse(firstCheck.startedAt));
+
+  result = Error(privateError);
+  const failed = await app.request(route, {});
+  assert.equal(failed.status, 503);
+  assert.match(failed.json().error, /^Mail reader could not check this inbox/);
+  assert.ok(!failed.text.includes(privateError));
+  const failureCheck = app.vault.data.sessions[0].verificationCheck;
+  assert.equal(failureCheck.state, 'read-error');
+  assert.equal(failureCheck.startedAt, firstCheck.startedAt);
+  assert.equal(JSON.stringify(failureCheck).includes(privateError), false);
+  assert.equal(new LocalVault(app.directory).data.sessions[0].verificationCheck.state, 'read-error');
+
+  result = '123456';
+  const found = await app.request(route, {});
+  assert.deepEqual(found.json(), {ok: true, code: '123456'});
+  const saved = app.vault.data.sessions[0];
+  assert.equal(saved.verificationCheck.state, 'code-found');
+  assert.equal(saved.verificationCheck.startedAt, firstCheck.startedAt);
+  assert.equal(saved.status, 'reserved');
+  assert.equal(saved.stage, 'verification');
+  assert.equal(saved.gameServer, null);
+  assert.equal(app.vault.data.accounts.length, 0);
+  assert.equal(reservations, 1);
+  assert.ok(!JSON.stringify(saved.verificationCheck).includes('123456'));
+
+  // Public diagnostics copy only the allowed fields from the private session.
+  saved.verificationCheck.rawError = privateError;
+  const state = await app.request('/api/state');
+  assert.deepEqual(state.json().active.verificationCheck, {
+    state: 'code-found', startedAt: firstCheck.startedAt, lastCheckedAt: saved.verificationCheck.lastCheckedAt,
+  });
+  for (const secret of [privateError, session.password, '123456']) assert.ok(!state.text.includes(secret));
+  const resumed = await app.request('/api/resume', await app.ticket());
+  assert.equal(resumed.status, 200);
+  assert.equal(resumed.json().session.verificationCheck, null);
+  result = null;
+  await app.request(route, {});
+  assert.ok(Date.parse(saved.verificationCheck.startedAt) >= Date.parse(saved.lastResumedAt));
+  assert.equal(reservations, 1);
+});
+
+test('a read from an earlier signup attempt cannot restore diagnostics or return an old code after resume', async t => {
+  const entered = deferred();
+  const release = deferred();
+  const app = await runtime(t, {mail: {verify: async () => {
+    entered.resolve();
+    await release.promise;
+    return '123456';
+  }}});
+  const session = await app.start();
+  app.vault.data.sessions[0].createdAt = '2026-11-01T00:00:00Z';
+  const reading = app.request('/api/session/' + session.id + '/verification', {});
+  await entered.promise;
+  const resumed = await app.request('/api/resume', await app.ticket());
+  assert.equal(resumed.status, 200);
+  release.resolve();
+  const response = await reading;
+  assert.equal(response.status, 409);
+  assert.equal(response.json().code, undefined);
+  assert.equal(app.vault.data.sessions[0].verificationCheck, null);
+  assert.equal(app.vault.data.accounts.length, 0);
+});
+
+test('the normal queue stops future work on verification read errors or delay while keeping the current signup', async () => {
+  const elements = new Map();
+  const posted = [];
+  const fetched = [];
+  const now = Date.parse('2026-11-29T18:00:00Z');
+  function element(id) {
+    if (!elements.has(id)) elements.set(id, {
+      value: '', checked: false, disabled: false, textContent: '', selectedOptions: [],
+      replaceChildren() {}, append() {}, querySelector() {return null;},
+    });
+    return elements.get(id);
+  }
+  const document = {
+    querySelector: () => ({content: 'fixture-local-token'}),
+    getElementById: element,
+    addEventListener() {},
+  };
+  const context = {document,
+    window: {addEventListener() {}, removeEventListener() {}, postMessage: message => posted.push(message)},
+    fetch: url => {fetched.push(url); return new Promise(() => {});},
+    Date: {now: () => now, parse: Date.parse},
+    setInterval() {},
+  };
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../tools/league-signup/ui.js'), 'utf8') + `
+    globalThis.queueTest = {
+      set(value, work) {current = value; queue = work;},
+      advance,
+      load,
+      status(value) {connected = true; extension = async () => value;},
+      state() {return {queue, active: current.active, message: $('message').textContent};},
+      message: verificationMessage,
+    };
+  `, context);
+  const ui = context.queueTest;
+  for (const check of [
+    {state: 'read-error', startedAt: new Date(now - 10000).toISOString()},
+    {state: 'waiting', startedAt: new Date(now - 360000).toISOString()},
+  ]) {
+    const active = {id: 'retained-signup', stage: 'verification', verificationCheck: check};
+    const work = {current: {server: 'EUW1'}, remaining: [{server: 'JP1'}], done: 0, accountCount: 0};
+    ui.set({active, pool: {exclusiveReady: true}, accounts: []}, work);
+    await ui.advance({busy: true});
+    const state = ui.state();
+    assert.equal(state.queue, null);
+    assert.equal(state.active, active);
+    assert.equal(state.active.stage, 'verification');
+    assert.match(state.message, check.state === 'read-error' ? /Mail reader could not check/ : /Verification delayed/);
+  }
+  const recent = {state: 'waiting', startedAt: new Date(now - 60000).toISOString()};
+  const active = {id: 'retained-signup', stage: 'verification', verificationCheck: recent};
+  const work = {current: {server: 'EUW1'}, remaining: [{server: 'JP1'}], done: 0, accountCount: 0};
+  ui.set({active, pool: {exclusiveReady: true}, accounts: []}, work);
+  await ui.advance({busy: true});
+  assert.equal(ui.state().queue, work);
+  assert.match(ui.message(recent), /No matching verification code found/);
+  assert.equal(ui.message({state: 'code-found'}), 'Matching verification code found.');
+  assert.equal(posted.length, 0);
+  assert.deepEqual(fetched, ['/api/regions']);
+
+  const workerError = 'Proxy verification failed. Resume this signup.';
+  active.verificationCheck.startedAt = new Date(now - 360000).toISOString();
+  ui.set({active, pool: {exclusiveReady: true}, accounts: []}, work);
+  await ui.advance({busy: false, lastError: workerError});
+  assert.equal(ui.state().queue, null);
+  assert.equal(ui.state().message, workerError);
+
+  // Exercise the real load/render path with a stale mail wait and a newer
+  // worker failure, then recover the worker and display the mail diagnostic.
+  context.fetch = async () => ({status: 200, ok: true, json: async () => ({
+    ok: true, active, accounts: [], parked: [], pool: {exclusiveReady: true, unused: 10, riotUsed: 1},
+  })});
+  ui.status({busy: false, lastError: workerError});
+  await ui.load();
+  assert.equal(ui.state().message, workerError);
+  ui.status({busy: true, lastError: ''});
+  await ui.load();
+  assert.match(ui.state().message, /Verification delayed/);
+  assert.equal(ui.state().active, active);
 });

@@ -6,7 +6,8 @@ const vm = require('vm');
 const {create} = require('../extension/league-signup/flow.js');
 
 function element(extra = {}) {
-  return {tagName: 'INPUT', value: '', checked: false, disabled: false,
+  return {tagName: 'INPUT', nodeType: 1, value: '', checked: false, disabled: false,
+    getClientRects() {return [{}];},
     getAttribute() {return null;}, dispatchEvent() {}, focus() {}, scrollIntoView() {}, ...extra};
 }
 
@@ -60,6 +61,111 @@ test('automatic progression submits a ready step once and preserves that guard a
   f.advance(20000);
   assert.equal(flow.step({email: 'fixture@outlook.com'}).stage, 'needs-action');
   assert.equal(f.clicks(), 2);
+});
+
+test('current Riot birthdate inputs fill and submit without a parent test ID', () => {
+  for (const identifyBy of ['name', 'testid']) {
+    const f = fixture();
+    const fields = ['month', 'year', 'day'].map(part => element(identifyBy === 'name'
+      ? {name: 'birth_date_' + part}
+      : {dataset: {testid: 'riot-signup-birthdate-' + part}}));
+    const query = f.document.querySelectorAll;
+    f.document.querySelectorAll = selector => selector.includes('input[name="birth_date_day"]') ? fields : query(selector);
+    const flow = create({document: f.document, autoSubmit: true, now: f.now, visible: () => true});
+    const identity = {birthDate: '1995-04-17'};
+    assert.equal(flow.step(identity).stage, 'birthdate');
+    assert.deepEqual(fields.map(field => field.value), ['04', '1995', '17']);
+    f.advance(1300);
+    flow.step(identity);
+    flow.step(identity);
+    assert.equal(f.clicks(), 1);
+  }
+});
+
+test('incomplete or duplicate birthdate fields never submit automatically', () => {
+  for (const parts of [['month', 'day'], ['month', 'day', 'month']]) {
+    const f = fixture();
+    const fields = parts.map(part => element({name: 'birth_date_' + part}));
+    const query = f.document.querySelectorAll;
+    f.document.querySelectorAll = selector => selector.includes('input[name="birth_date_day"]') ? fields : query(selector);
+    const flow = create({document: f.document, autoSubmit: true, now: f.now, visible: () => true});
+    assert.equal(flow.step({birthDate: '1995-04-17'}).stage, 'birthdate');
+    f.advance(5000);
+    flow.step({birthDate: '1995-04-17'});
+    assert.equal(f.clicks(), 0);
+  }
+});
+
+test('legacy birthdate container retains placeholder mapping', () => {
+  const f = fixture();
+  const fields = ['DD', 'MM', 'YYYY'].map(placeholder => element({placeholder}));
+  f.fields['[data-testid="riot-signup-birthdate"], [data-testid="input-birthday"]'] = [
+    element({tagName: 'DIV', querySelectorAll: () => fields}),
+  ];
+  const flow = create({document: f.document, autoSubmit: true, now: f.now, visible: () => true});
+  assert.equal(flow.step({birthDate: '1995-04-17'}).stage, 'birthdate');
+  assert.deepEqual(fields.map(field => field.value), ['17', '04', '1995']);
+  f.advance(1300);
+  flow.step({birthDate: '1995-04-17'});
+  assert.equal(f.clicks(), 1);
+});
+
+function styledAgreement({hiddenAncestor = false, unassociated = false, disabled = false, hiddenInput = false} = {}) {
+  const f = fixture();
+  let accepted = 0;
+  const ancestor = element({tagName: 'DIV', hidden: hiddenAncestor});
+  const wrapper = element({tagName: 'DIV', parentElement: ancestor});
+  const checkbox = element({id: 'tos-checkbox', type: 'checkbox', disabled, hidden: hiddenInput,
+    style: {opacity: '0'}, parentElement: wrapper});
+  const label = element({tagName: 'LABEL', control: unassociated ? element() : checkbox, parentElement: wrapper,
+    click() {accepted++; checkbox.checked = true;}});
+  f.document.defaultView = {getComputedStyle: target => ({display: 'block', visibility: 'visible', opacity: '1', ...target.style})};
+  f.fields['input#tos-checkbox, input[name="tou_agree"]'] = [checkbox];
+  f.fields['input#tos-checkbox'] = [checkbox];
+  f.fields['label[for="tos-checkbox"]'] = [label];
+  f.fields['[data-testid="btn-accept-tos"], input#tos-checkbox, input[name="tou_agree"]'] = [f.button, checkbox];
+  Object.defineProperty(f.button, 'disabled', {get: () => !checkbox.checked});
+  return {...f, checkbox, accepted: () => accepted};
+}
+
+test('Riot styled agreement uses its visible associated label once before submitting', () => {
+  const f = styledAgreement();
+  const flow = create({document: f.document, autoSubmit: true, now: f.now});
+  assert.equal(flow.step({}).stage, 'terms');
+  assert.equal(f.checkbox.checked, true);
+  assert.equal(f.accepted(), 1);
+  f.advance(1300);
+  flow.step({});
+  flow.step({});
+  assert.equal(f.accepted(), 1);
+  assert.equal(f.clicks(), 1);
+});
+
+test('a visible native agreement is clicked directly', () => {
+  const f = styledAgreement();
+  let nativeClicks = 0;
+  f.checkbox.style.opacity = '1';
+  f.checkbox.click = () => {nativeClicks++; f.checkbox.checked = true;};
+  const flow = create({document: f.document, autoSubmit: true, now: f.now});
+  flow.step({});
+  f.advance(1300);
+  flow.step({});
+  assert.equal(nativeClicks, 1);
+  assert.equal(f.accepted(), 0);
+  assert.equal(f.clicks(), 1);
+});
+
+test('styled agreement rejects hidden ancestors, unrelated labels and disabled or hidden inputs', () => {
+  for (const options of [{hiddenAncestor: true}, {unassociated: true}, {disabled: true}, {hiddenInput: true}]) {
+    const f = styledAgreement(options);
+    const flow = create({document: f.document, autoSubmit: true, now: f.now});
+    flow.step({});
+    f.advance(5000);
+    flow.step({});
+    assert.equal(f.checkbox.checked, false);
+    assert.equal(f.accepted(), 0);
+    assert.equal(f.clicks(), 0);
+  }
 });
 
 test('rejected OTP remains pollable and each different fresh code can submit once', () => {

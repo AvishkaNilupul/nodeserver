@@ -27,6 +27,11 @@ function publicAccount(session) {
     completedAt: session.completedAt || null,
     mailPending: !!session.mailPending,
     stage: session.stage || 'reserved',
+    verificationCheck: session.verificationCheck ? {
+      state: session.verificationCheck.state,
+      startedAt: session.verificationCheck.startedAt,
+      lastCheckedAt: session.verificationCheck.lastCheckedAt,
+    } : null,
     cloud: session.cloud ? {
       state: session.cloud.state,
       syncedStatus: session.cloud.syncedStatus,
@@ -163,6 +168,8 @@ function createApp({dataDir = DEFAULT_DIR, port = 4112, mail = createMail(), pre
       session.proxy = proxy;
       session.lastResumeLocation = location;
       session.lastResumedAt = new Date().toISOString();
+      // A resumed signup asks for a fresh code using this new mail cutoff.
+      session.verificationCheck = null;
       session.autoSubmit = req.body.autoSubmit === true;
       vault.save();
       res.json({ok: true, session});
@@ -190,11 +197,32 @@ function createApp({dataDir = DEFAULT_DIR, port = 4112, mail = createMail(), pre
     vault.save();
     res.json({ok: true});
   });
-  app.post('/api/session/:id/verification', auth, async (req, res, next) => {
+  app.post('/api/session/:id/verification', auth, async (req, res) => {
     const session = active();
     if (!session || session.id !== req.params.id) return res.sendStatus(404);
-    try { res.json({ok: true, code: await mail.verify(session)}); }
-    catch (error) { next(error); }
+    const attempt = session.lastResumedAt || session.createdAt;
+    if (!session.verificationCheck) {
+      session.verificationCheck = {state: 'waiting', startedAt: new Date().toISOString(), lastCheckedAt: null};
+    }
+    const startedAt = session.verificationCheck.startedAt;
+    let code = null;
+    let state;
+    try {
+      const value = await mail.verify(session);
+      code = typeof value === 'string' && /^\d{6}$/.test(value) ? value : null;
+      state = code ? 'code-found' : 'waiting';
+    } catch {
+      state = 'read-error';
+    }
+    if ((session.lastResumedAt || session.createdAt) !== attempt) {
+      return res.status(409).json({ok: false, error: 'Signup resumed. Check its current verification request.'});
+    }
+    session.verificationCheck = {state, startedAt, lastCheckedAt: new Date().toISOString()};
+    vault.save();
+    if (state === 'read-error') {
+      return res.status(503).json({ok: false, error: 'Mail reader could not check this inbox. This signup and its inbox are preserved.'});
+    }
+    res.json({ok: true, code});
   });
 
   async function finalize(session) {

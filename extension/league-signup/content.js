@@ -33,7 +33,8 @@
       if ((stage === 'verification' || result.pollVerification) && Date.now() - lastMail > 8000) {
         lastMail = Date.now();
         const verification = await send({type: 'verification'});
-        if (verification?.code) code = verification.code;
+        if (!verification?.ok) throw Error('Verification reader failed. The same signup will retry.');
+        if (verification.code) code = verification.code;
       }
     } catch (error) {
       console.warn('League helper:', error.name, String(error.stack || '').split('\n').slice(1, 3).join('\n'));

@@ -139,9 +139,24 @@ function stop(message) {
   if (message) $('message').textContent = message;
 }
 
+function verificationMessage(check) {
+  if (!check) return '';
+  if (check.state === 'read-error') return 'Mail reader could not check this inbox. This signup and its inbox are preserved.';
+  if (check.state === 'code-found') return 'Matching verification code found.';
+  const minutes = Math.max(0, Math.floor((Date.now() - Date.parse(check.startedAt)) / 60000));
+  return minutes >= 5
+    ? `Verification delayed · no matching code found after ${minutes} minutes. Polling continues for this reserved inbox.`
+    : `No matching verification code found · waiting ${minutes}m.`;
+}
+
 async function advance(status) {
   if (!queue || launching) return;
   if (status?.lastError) { stop(status.lastError); return; }
+  const check = current.active?.verificationCheck;
+  if (check?.state === 'read-error' || (check?.state === 'waiting' && Date.now() - Date.parse(check.startedAt) >= 5 * 60000)) {
+    stop(verificationMessage(check));
+    return;
+  }
   if (queue.current) {
     if (current.active && !status?.busy) { stop('Signup window closed. Resume the existing identity.'); return; }
     if (status?.busy || current.active) return;
@@ -169,7 +184,9 @@ async function load() {
       : 'Cloud pool needs exclusive Riot reservations enabled.');
     $('active').textContent = current.active
       ? `Current signup · ${current.active.username} · ${current.active.requestedServer} · ${current.active.stage}` : '';
+    const mailMessage = verificationMessage(current.active?.verificationCheck);
     if (status?.lastError) $('message').textContent = status.lastError;
+    else if (mailMessage) $('message').textContent = mailMessage;
     renderAccounts(); renderParked(); controls(); await advance(status);
   } catch (error) {
     $('message').textContent = error.message;
