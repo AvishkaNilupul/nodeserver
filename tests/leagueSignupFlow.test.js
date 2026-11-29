@@ -168,6 +168,101 @@ test('styled agreement rejects hidden ancestors, unrelated labels and disabled o
   }
 });
 
+function passwordFixture({permanentlyDisabled = false} = {}) {
+  const f = fixture();
+  let scorerLoaded = false, confirmationClears = 0;
+  const account = {password: '', confirm_password: '', errors: []}, passwordEdits = [];
+  function input(field) {
+    return element({dispatchEvent(event) {
+      if (event.type !== 'input' || account[field] === this.value) return;
+      if (field === 'confirm_password' && account[field] && !this.value) confirmationClears++;
+      account[field] = this.value;
+      if (field === 'password') passwordEdits.push(this.value);
+      // Riot's account setter caches these errors only when a value changes.
+      // The visual scorer can load later without invalidating cached TooWeak.
+      account.errors = [];
+      if (account.password !== account.confirm_password) account.errors.push('MustMatch');
+      if (!scorerLoaded) account.errors.push('TooWeak');
+    }});
+  }
+  const password = input('password'), confirm = input('confirm_password');
+  f.fields['input[name="password"]'] = [password];
+  f.fields['input[name="password-confirm"]'] = [confirm];
+  Object.defineProperty(f.button, 'disabled', {get: () => permanentlyDisabled ||
+    !account.password || !account.confirm_password || account.errors.length > 0});
+  return {...f, password, confirm, account, passwordEdits, loadScorer: () => {scorerLoaded = true;},
+    confirmationClears: () => confirmationClears};
+}
+
+test('password confirmation waits a tick and recovers Riot cached validation after the scorer loads', () => {
+  const f = passwordFixture(), identity = {password: 'SyntheticFixture-578!'};
+  const flow = create({document: f.document, autoSubmit: true, now: f.now, visible: () => true});
+  assert.equal(flow.step(identity).stage, 'password');
+  assert.equal(f.password.value, identity.password);
+  assert.equal(f.confirm.value, '');
+  f.advance(1000);
+  flow.step(identity);
+  assert.equal(f.confirm.value, identity.password);
+  assert.deepEqual(f.account.errors, ['TooWeak']);
+  f.loadScorer();
+  f.advance(7999);
+  flow.step(identity);
+  assert.equal(f.confirmationClears(), 0);
+  assert.equal(f.clicks(), 0);
+  f.advance(1);
+  flow.step(identity);
+  assert.equal(f.confirm.value, '');
+  assert.equal(f.confirmationClears(), 1);
+  assert.equal(f.clicks(), 0);
+  f.advance(1000);
+  flow.step(identity);
+  assert.equal(f.confirm.value, identity.password);
+  assert.deepEqual(f.account.errors, []);
+  assert.equal(f.clicks(), 0);
+  f.advance(1300);
+  flow.step(identity);
+  flow.step(identity);
+  assert.equal(f.clicks(), 1);
+  assert.equal(f.confirmationClears(), 1);
+  assert.deepEqual(f.passwordEdits, [identity.password]);
+});
+
+test('password recovery runs at most once and never submits a disabled native button', () => {
+  const f = passwordFixture({permanentlyDisabled: true}), identity = {password: 'SyntheticFixture-578!'};
+  const flow = create({document: f.document, autoSubmit: true, now: f.now, visible: () => true});
+  flow.step(identity);
+  f.advance(1000);
+  flow.step(identity);
+  f.advance(8000);
+  flow.step(identity);
+  assert.equal(f.confirm.value, '');
+  f.advance(1000);
+  flow.step(identity);
+  for (let tick = 0; tick < 3; tick++) {
+    f.advance(10000);
+    flow.step(identity);
+  }
+  assert.equal(f.confirm.value, identity.password);
+  assert.equal(f.confirmationClears(), 1);
+  assert.equal(f.clicks(), 0);
+  assert.deepEqual(f.passwordEdits, [identity.password]);
+});
+
+test('manual password fill never resets confirmation or submits', () => {
+  const f = passwordFixture(), identity = {password: 'SyntheticFixture-578!'};
+  const flow = create({document: f.document, now: f.now, visible: () => true});
+  flow.step(identity);
+  f.advance(1000);
+  flow.step(identity);
+  f.loadScorer();
+  f.advance(30000);
+  flow.step(identity);
+  assert.equal(f.confirm.value, identity.password);
+  assert.equal(f.confirmationClears(), 0);
+  assert.equal(f.clicks(), 0);
+  assert.deepEqual(f.passwordEdits, [identity.password]);
+});
+
 test('rejected OTP remains pollable and each different fresh code can submit once', () => {
   const f = fixture(), fields = Array.from({length: 6}, () => element());
   f.fields['[data-testid="otp-input"], [data-testid="verification-input"], input[autocomplete="one-time-code"]'] = [element({tagName: 'DIV', querySelectorAll: () => fields})];

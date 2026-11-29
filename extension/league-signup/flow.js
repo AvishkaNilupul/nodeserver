@@ -46,6 +46,7 @@
     const query = selector => [...document.querySelectorAll(selector)].find(visible);
     const submissions = new Map();
     let readyKey = '', readyAt = 0, paused = false;
+    let passwordInitialized = false, passwordReadyAt = null, passwordRecoveryUsed = false;
 
     function agreementControl() {
       const input = query('input#tos-checkbox, input[name="tou_agree"]');
@@ -137,9 +138,18 @@
       } else if (password) {
         stage = 'password';
         if (username) set(username, identity.username);
+        const passwordChanged = password.value !== identity.password;
         set(password, identity.password);
-        if (confirm) set(confirm, identity.password);
-        ready = !!confirm;
+        // Give Riot's dependent account state a tick to commit before filling
+        // confirmation. Its strength validator also loads asynchronously.
+        if (!passwordInitialized || passwordChanged) {
+          passwordInitialized = true;
+          ready = false;
+        } else {
+          if (confirm) set(confirm, identity.password);
+          ready = !!confirm && password.value === identity.password && confirm.value === identity.password;
+        }
+        if (!ready) passwordReadyAt = null;
       } else if (terms) {
         stage = 'terms';
       } else if (otp) {
@@ -150,6 +160,7 @@
         else if (fields.length === 1) set(fields[0], code);
         else return {stage};
       } else return {stage: 'challenge'};
+      if (stage !== 'password') passwordReadyAt = null;
 
       for (const optional of document.querySelectorAll('input#newsletter, input[name="newsletter"], input[name="third_party_opt_in"]')) {
         if (optional.checked) optional.click();
@@ -183,6 +194,21 @@
       }
       if (agreement && !agreement.input.checked && !agreement.input.disabled) click(agreement.target);
       const button = query('[data-testid="btn-accept-tos"], [data-testid="btn-signup-submit"], [data-testid="btn-otp-submit"]');
+      if (stage === 'password' && ready) {
+        if (passwordReadyAt === null) passwordReadyAt = now();
+        if (!passwordRecoveryUsed && button && (button.disabled || button.getAttribute('aria-disabled') === 'true') &&
+            now() - passwordReadyAt >= 8000) {
+          // An early strength check can cache TooWeak before Riot's scorer
+          // loads. One normal confirmation change revalidates the same saved
+          // password; the next tick refills it and still waits for an enabled
+          // native button. Never repeat this recovery or change the password.
+          passwordRecoveryUsed = true;
+          passwordReadyAt = null;
+          readyKey = '';
+          set(confirm, '');
+          return {stage};
+        }
+      }
       if (key !== readyKey) {
         readyKey = key;
         readyAt = now();
