@@ -15,6 +15,12 @@ test('admin job projection excludes private worker lease', () => {
   assert.equal(equalToken('0'.repeat(63), '0'.repeat(64)), false);
   assert.equal(equalToken('0'.repeat(64), '1'.repeat(64)), false);
 });
+test('active worker index coexists with an older plain worker index', () => {
+  const Model = require('../models/LeagueSignupJob');
+  const index = Model.schema.indexes().find(([keys, options]) => keys.workerId === 1 && options.unique);
+  assert.equal(index[1].name, 'active_worker_unique');
+  assert.deepEqual(index[1].partialFilterExpression, {state: {$in: ['running', 'waiting-for-user']}});
+});
 function query(row) { return {select() { return this; }, async lean() { return row; }}; }
 function fixture() {
   let row = {_id: 'a'.repeat(24), requestKey: 'request-1', requestedServer: 'EUW1', requestedCountry: 'FR', state: 'running', workerId: 'worker-1', leaseToken: 'a'.repeat(64), localId: ''};

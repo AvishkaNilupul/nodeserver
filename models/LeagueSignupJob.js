@@ -14,6 +14,6 @@ const schema = new mongoose.Schema({
   claimedAt: {type: Date, default: null},
   finishedAt: {type: Date, default: null},
 }, {timestamps: true});
-schema.index({workerId: 1}, {unique: true, partialFilterExpression: {state: {$in: ['running', 'waiting-for-user']}}});
+schema.index({workerId: 1}, {name: 'active_worker_unique', unique: true, partialFilterExpression: {state: {$in: ['running', 'waiting-for-user']}}});
 schema.index({queueSlot: 1}, {unique: true, partialFilterExpression: {state: {$in: ['queued', 'running', 'waiting-for-user']}}});
 module.exports = mongoose.models.LeagueSignupJob || mongoose.model('LeagueSignupJob', schema);
