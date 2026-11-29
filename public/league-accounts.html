@@ -1,94 +1,288 @@
 <!doctype html>
 <html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width,initial-scale=1">
-  <script>try {if (localStorage.getItem('theme') === 'dark') document.documentElement.dataset.theme = 'dark';} catch {}</script>
-  <title>League Accounts</title>
-  <link rel="stylesheet" href="/league-accounts.css?v=20261129r1">
-  <link rel="stylesheet" href="/admin-nav.css">
-</head>
-<body>
-  <aside class="nav">
-    <div class="brand"><b>RedeemHub<span>Admin console</span></b></div>
-    <nav class="links">
-      <a href="/admin.html">Inbox</a>
-      <a href="/epic-accounts.html">Epic accounts</a>
-      <a href="/steam-accounts.html">Steam accounts</a>
-      <a href="/valorant-accounts.html">Valorant accounts</a>
-      <a href="/league-accounts.html" class="active">League accounts</a>
-    </nav>
-  </aside>
-  <main>
-    <header>
-      <div>
-        <h1>League accounts</h1>
-        <p class="muted">Created Riot accounts and verified League setup.</p>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <script>
+      try {
+        if (localStorage.getItem("theme") === "dark")
+          document.documentElement.dataset.theme = "dark";
+      } catch {}
+    </script>
+    <title>League Accounts</title>
+    <link rel="stylesheet" href="/league-accounts.css?v=20261129r2" />
+    <link rel="stylesheet" href="/admin-nav.css" />
+  </head>
+  <body>
+    <aside class="nav">
+      <div class="brand">
+        <b>RedeemHub<span>Admin console</span></b>
       </div>
-      <button id="refresh">Refresh</button>
-    </header>
-    <p id="message" role="status"></p>
-    <section id="summary" class="stats" aria-label="Account summary"></section>
-    <section class="panel">
-      <div class="section-head">
-        <div><h2>Accounts</h2><p class="muted">New accounts need initial League client setup and an observed server check.</p></div>
-        <div class="filters">
-          <input id="search" type="search" placeholder="Search username, server or Riot ID" aria-label="Search accounts">
-          <select id="stage" aria-label="Filter account stage">
-            <option value="">All stages</option>
-            <option value="signup_pending">Signup pending</option>
-            <option value="stock">Stock</option>
-            <option value="listed">Listed</option>
-            <option value="sold">Sold</option>
-            <option value="problem">Needs attention</option>
-          </select>
+      <nav class="links">
+        <a href="/admin.html">Inbox</a>
+        <a href="/epic-accounts.html">Epic accounts</a>
+        <a href="/steam-accounts.html">Steam accounts</a>
+        <a href="/valorant-accounts.html">Valorant accounts</a>
+        <a href="/league-accounts.html" class="active">League accounts</a>
+      </nav>
+    </aside>
+    <main>
+      <header>
+        <div>
+          <h1>League accounts</h1>
+          <p class="muted">Created Riot accounts and verified League setup.</p>
         </div>
-      </div>
-      <div id="accounts"></div>
-    </section>
-    <section class="panel">
-      <div class="section-head">
-        <div><h2>Eldorado category access</h2><p class="muted">League of Legends Accounts</p></div>
-        <button id="permission">Check category access</button>
-      </div>
-      <div id="market"></div>
-    </section>
-    <section class="panel">
-      <h2>Account creator</h2>
-      <p>Open the creator in the Steam Testing Chrome profile on your Mac. Signups use exclusive cloud Outlook inboxes and verified residential exits.</p>
-      <a href="http://127.0.0.1:4112/" target="_blank" rel="noopener">Open local League creator</a>
-    </section>
-  </main>
-  <dialog id="details">
-    <form id="edit">
-      <div class="section-head"><h2 id="detailsTitle">Account details</h2><button type="button" id="close">Close</button></div>
-      <p id="detailStatus" class="muted"></p>
-      <div class="form-grid">
-        <label>Riot ID<input name="riotId" maxlength="100" placeholder="Name#Tag"></label>
-        <label>Rank<input name="rank" maxlength="40"></label>
-        <label>Level<input name="level" type="number" min="0" max="100000" placeholder="Unverified"></label>
-        <label>Skins<input name="skinCount" type="number" min="0" max="100000" placeholder="Unverified"></label>
-        <label>Champions<input name="championCount" type="number" min="0" max="100000" placeholder="Unverified"></label>
-      </div>
-      <label>Notes<textarea name="notes" maxlength="2000" rows="3"></textarea></label>
-      <fieldset id="checks">
-        <legend>Record completed account checks</legend>
+        <button id="refresh">Refresh</button>
+      </header>
+      <p id="message" role="status"></p>
+      <section
+        id="summary"
+        class="stats"
+        aria-label="Account summary"
+      ></section>
+      <section class="panel">
+        <div class="section-head">
+          <div>
+            <h2>Accounts</h2>
+            <p class="muted">
+              New accounts need initial League client setup and an observed
+              server check.
+            </p>
+          </div>
+          <div class="filters">
+            <input
+              id="search"
+              type="search"
+              placeholder="Search username, server or Riot ID"
+              aria-label="Search accounts"
+            />
+            <select id="stage" aria-label="Filter account stage">
+              <option value="">All stages</option>
+              <option value="signup_pending">Signup pending</option>
+              <option value="stock">Stock</option>
+              <option value="listed">Listed</option>
+              <option value="sold">Sold</option>
+              <option value="problem">Needs attention</option>
+            </select>
+          </div>
+        </div>
+        <div id="accounts"></div>
+      </section>
+      <section class="panel">
+        <div class="section-head">
+          <div>
+            <h2>Eldorado category access</h2>
+            <p class="muted">League of Legends Accounts</p>
+          </div>
+          <button id="permission">Check category access</button>
+        </div>
+        <div id="market"></div>
+      </section>
+      <section class="panel">
+        <div class="section-head">
+          <div>
+            <h2>Eldorado stock and sales</h2>
+            <p class="muted">
+              Only the actual server and exact verified inventory determine an
+              offer. Sales reconcile every minute.
+            </p>
+          </div>
+          <button id="syncSales">Reconcile now</button>
+        </div>
+        <div id="sales"></div>
+      </section>
+      <section class="panel">
+        <h2>Account creator</h2>
+        <p>
+          Open the creator in the Steam Testing Chrome profile on your Mac.
+          Signups use exclusive cloud Outlook inboxes and verified residential
+          exits.
+        </p>
+        <a href="http://127.0.0.1:4112/" target="_blank" rel="noopener"
+          >Open local League creator</a
+        >
+        <form id="queueJob" class="queue-form">
+          <label>Requested server<select id="jobServer"></select></label>
+          <label
+            >Accounts<input
+              id="jobCount"
+              type="number"
+              min="1"
+              max="20"
+              value="1"
+              required
+          /></label>
+          <button type="submit">Queue creation</button>
+        </form>
+        <p class="muted">
+          The Mac provider must be online. Server jobs stop for CAPTCHA,
+          agreements or a required resume. Creating a Riot login does not verify
+          its League server or make it ready for sale.
+        </p>
+        <div id="jobs"></div>
+      </section>
+    </main>
+    <dialog id="details">
+      <form id="edit">
+        <div class="section-head">
+          <h2 id="detailsTitle">Account details</h2>
+          <button type="button" id="close">Close</button>
+        </div>
+        <p id="detailStatus" class="muted"></p>
         <div class="form-grid">
-          <label>Observed Riot residence country<input name="country" maxlength="2" placeholder="JP"></label>
-          <label>Observed League server<select name="gameServer" id="gameServer"><option value="">Unverified</option></select></label>
+          <label
+            >Riot ID<input name="riotId" maxlength="100" placeholder="Name#Tag"
+          /></label>
+          <label>Rank<input name="rank" maxlength="40" /></label>
+          <label
+            >Previous rank<input name="previousRank" maxlength="40"
+          /></label>
+          <label
+            >Level<input
+              name="level"
+              type="number"
+              min="0"
+              max="100000"
+              placeholder="Unverified"
+          /></label>
+          <label
+            >Standard skins (exclude Classic)<input
+              name="skinCount"
+              type="number"
+              min="0"
+              max="1500"
+              placeholder="Unverified"
+          /></label>
+          <label
+            >Champions<input
+              name="championCount"
+              type="number"
+              min="0"
+              max="100000"
+              placeholder="Unverified"
+          /></label>
+          <label
+            >Blue Essence<input
+              name="blueEssence"
+              type="number"
+              min="0"
+              max="250000"
+              placeholder="Unverified"
+          /></label>
+          <label
+            >Riot Points<input
+              name="riotPoints"
+              type="number"
+              min="0"
+              max="50000"
+              placeholder="Unverified"
+          /></label>
+          <label
+            >Ranked ready<select name="rankedReady">
+              <option value="">Unverified</option>
+              <option value="false">No</option>
+              <option value="true">Yes</option>
+            </select></label
+          >
+          <label
+            >Tutorial started<select name="tutorialStarted">
+              <option value="">Unverified</option>
+              <option value="false">No</option>
+              <option value="true">Yes</option>
+            </select></label
+          >
+          <label
+            >Tutorial completed<select name="tutorialCompleted">
+              <option value="">Unverified</option>
+              <option value="false">No</option>
+              <option value="true">Yes</option>
+            </select></label
+          >
         </div>
-        <label>Region check evidence<input name="evidence" maxlength="500" placeholder="Riot account page and League client server"></label>
-        <label class="check"><input name="regionChecked" type="checkbox"> Save this observed country and server</label>
-        <label class="check"><input name="gameInitialized" type="checkbox"> Completed initial League client setup</label>
-        <label>League setup evidence<input name="gameEvidence" maxlength="500" placeholder="Client profile and setup check"></label>
-        <label class="check"><input name="emailVerified" type="checkbox"> Riot confirms the email is verified</label>
-        <label class="check"><input name="loginVerified" type="checkbox"> Signed in successfully with the saved credentials</label>
-      </fieldset>
-      <p id="editMessage" role="status"></p>
-      <button id="save" type="submit">Save details</button>
-    </form>
-  </dialog>
-  <script src="/admin-nav.js"></script>
-  <script src="/league-accounts.js?v=20261129r1"></script>
-</body>
+        <label
+          >Notes<textarea name="notes" maxlength="2000" rows="3"></textarea>
+        </label>
+        <label
+          >Inventory evidence<input
+            name="inventoryCheck"
+            maxlength="500"
+            placeholder="Save a new observed collection/currency/rank check"
+        /></label>
+        <p class="muted" id="inventoryStatus"></p>
+        <fieldset id="checks">
+          <legend>Record completed account checks</legend>
+          <div class="form-grid">
+            <label
+              >Observed Riot residence country<input
+                name="country"
+                maxlength="2"
+                placeholder="JP"
+            /></label>
+            <label
+              >Observed League server<select name="gameServer" id="gameServer">
+                <option value="">Unverified</option>
+              </select></label
+            >
+          </div>
+          <label
+            >Region check evidence<input
+              name="evidence"
+              maxlength="500"
+              placeholder="Riot account page and League client server"
+          /></label>
+          <label class="check"
+            ><input name="regionChecked" type="checkbox" /> Save this observed
+            country and server</label
+          >
+          <label class="check"
+            ><input name="gameInitialized" type="checkbox" /> Completed initial
+            League client setup</label
+          >
+          <label
+            >League setup evidence<input
+              name="gameEvidence"
+              maxlength="500"
+              placeholder="Client profile and setup check"
+          /></label>
+          <label class="check"
+            ><input name="emailVerified" type="checkbox" /> Riot confirms the
+            email is verified</label
+          >
+          <label class="check"
+            ><input name="loginVerified" type="checkbox" /> Signed in
+            successfully with the saved credentials</label
+          >
+        </fieldset>
+        <p id="editMessage" role="status"></p>
+        <button id="save" type="submit">Save details</button>
+      </form>
+    </dialog>
+    <dialog id="publication">
+      <form id="publishForm">
+        <div class="section-head">
+          <h2>Publish verified account</h2>
+          <button type="button" id="closePublication">Close</button>
+        </div>
+        <label
+          >Price for a new offer (USD)<input
+            id="publishPrice"
+            type="number"
+            min="0.05"
+            max="1000"
+            step="0.01"
+            value="1"
+            required
+        /></label>
+        <p class="muted">
+          Additional stock keeps the existing offer's current price. Original
+          Outlook credentials are delivered directly through Eldorado.
+        </p>
+        <div id="publicationPreview"></div>
+        <p id="publicationMessage" role="status"></p>
+        <button id="publishSubmit" type="submit">Publish on Eldorado</button>
+      </form>
+    </dialog>
+    <script src="/admin-nav.js"></script>
+    <script src="/league-accounts.js?v=20261129r2"></script>
+  </body>
 </html>

@@ -1,7 +1,10 @@
-@import url('/valorant-accounts.css?v=20261104r1');
+@import url("/valorant-accounts.css?v=20261104r1");
 
 .account {
-  grid-template-columns: minmax(160px, 1.2fr) minmax(150px, 1fr) minmax(120px, .8fr) minmax(170px, 1.2fr) auto;
+  grid-template-columns: minmax(160px, 1.2fr) minmax(150px, 1fr) minmax(
+      120px,
+      0.8fr
+    ) minmax(170px, 1.2fr) auto;
 }
 
 .account > div {
@@ -14,6 +17,44 @@
 
 #message:empty {
   display: none;
+}
+.sale-card {
+  border-top: 1px solid var(--line, #d7dbe3);
+  padding: 16px 0;
+  overflow-wrap: anywhere;
+}
+.sale-card > * {
+  display: block;
+  margin: 6px 0;
+}
+.queue-form {
+  display: flex;
+  gap: 12px;
+  align-items: end;
+  flex-wrap: wrap;
+  margin: 18px 0;
+}
+.queue-form label {
+  flex: 1;
+  min-width: 150px;
+}
+.queue-form button {
+  margin-bottom: 2px;
+}
+.job-row {
+  overflow-wrap: anywhere;
+}
+#publication {
+  max-width: 680px;
+  width: calc(100% - 32px);
+}
+#publicationPreview p {
+  white-space: pre-line;
+  line-height: 1.6;
+}
+#publishForm {
+  display: grid;
+  gap: 12px;
 }
 
 @media (max-width: 1200px) {

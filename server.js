@@ -1115,6 +1115,9 @@ mongoose
     // Steam account sales (docs/STEAM-SALES.md): same sale sync for the Steam
     // region offers. Reads Eldorado only while a Steam listing is live.
     require("./utils/steamSales").start();
+    // League only reconciles already-authorized vault publications and sales.
+    // Account creation remains on the Mac browser provider.
+    require('./utils/leagueSales').start();
     // Steam on G2G (Instant offers per country) + the distributor that decides
     // Eldorado or G2G for each new Steam account. docs/STEAM-SALES.md (v2).
     require("./utils/steamG2g").start();

@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="1000" viewBox="0 0 1000 1000">
+  <defs><linearGradient id="bg" x2="1" y2="1"><stop stop-color="#071923"/><stop offset="1" stop-color="#153d47"/></linearGradient></defs>
+  <path fill="url(#bg)" d="M0 0h1000v1000H0z"/>
+  <path fill="none" stroke="#bd9b58" stroke-width="3" d="M60 60h880v880H60zM80 80h840v840H80z"/>
+  <circle cx="500" cy="350" r="155" fill="none" stroke="#bd9b58" stroke-width="5"/>
+  <path d="M430 270v165h148v-28H465V270z" fill="#d8bd81"/>
+  <text x="500" y="625" text-anchor="middle" font-family="Arial,sans-serif" font-size="52" fill="#f3eee2" letter-spacing="4">LEAGUE OF LEGENDS</text>
+  <text x="500" y="704" text-anchor="middle" font-family="Arial,sans-serif" font-size="30" fill="#cfbb8e" letter-spacing="6">LEVEL 1 STARTER</text>
+  <text x="500" y="776" text-anchor="middle" font-family="Arial,sans-serif" font-size="24" fill="#b9ced1">TUTORIAL INCOMPLETE</text>
+  <text x="500" y="839" text-anchor="middle" font-family="Arial,sans-serif" font-size="24" fill="#b9ced1">Verified email · Original inbox included</text>
+</svg>
