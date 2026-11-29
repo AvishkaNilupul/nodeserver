@@ -33,7 +33,9 @@
     }
 
     function step(identity, code) {
-      const cookieClose = query('button[aria-label="Close this consent banner"]');
+      const cookieReject = [...document.querySelectorAll('button')].find(element =>
+        visible(element) && element.textContent?.trim() === 'Reject All');
+      const cookieClose = cookieReject || query('button[aria-label="Close this consent banner"]');
       if (cookieClose) {
         click(cookieClose);
         return {stage: 'challenge'};

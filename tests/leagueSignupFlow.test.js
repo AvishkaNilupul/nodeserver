@@ -278,3 +278,26 @@ test('queue status remains busy until completed-window cleanup finishes', async 
   await completion;
   assert.equal((await call({type: 'status'}, localSender)).busy, false);
 });
+
+test('current Riot cookie banner rejects optional cookies before any form submission in either mode', () => {
+  for (const autoSubmit of [true, false]) {
+    const f = fixture();
+    let rejected = 0, accepted = 0, bannerVisible = true;
+    const reject = element({textContent: 'Reject All', click() {rejected++; bannerVisible = false;}});
+    const accept = element({textContent: 'Accept All', click() {accepted++;}});
+    const hiddenReject = element({textContent: 'Reject All', hidden: true, click() {throw Error('Hidden button clicked');}});
+    f.fields['button'] = [hiddenReject, accept, reject];
+    f.fields['input[name="email_address"]'] = [element()];
+    const visible = target => !target.hidden && (target !== reject || bannerVisible);
+    const flow = create({document: f.document, autoSubmit, now: f.now, visible});
+    assert.equal(flow.step({email: 'fixture@outlook.com'}).stage, 'challenge');
+    assert.equal(rejected, 1);
+    assert.equal(accepted, 0);
+    assert.equal(f.clicks(), 0);
+    flow.step({email: 'fixture@outlook.com'});
+    f.advance(1300);
+    flow.step({email: 'fixture@outlook.com'});
+    assert.equal(rejected, 1);
+    assert.equal(f.clicks(), autoSubmit ? 1 : 0);
+  }
+});
