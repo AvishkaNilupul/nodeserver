@@ -11,6 +11,7 @@
 
   function createCaptchaReadiness(document) {
     const loaded = new WeakSet();
+    let promptRequiresCaptcha = null;
     function isCheckboxFrame(element) {
       if (element?.tagName !== 'IFRAME') return false;
       try {
@@ -28,14 +29,17 @@
       let config;
       try {config = JSON.parse(document.getElementById('config')?.textContent || '{}');}
       catch {return false;}
-      if (config.captcha?.enabled === false) return true;
+      if (config.captcha?.enabled === false || promptRequiresCaptcha === false) return true;
       const frames = [...document.querySelectorAll('iframe')].filter(isCheckboxFrame);
       if (frames.length) return frames.every(frame => loaded.has(frame));
-      // Riot omits the widget for configurations without CAPTCHA. The emitted
-      // configuration distinguishes that case from a widget still loading.
-      return config.captcha?.enabled !== true;
+      // An enabled global flag waits for the actual signup prompt. That prompt
+      // distinguishes an omitted widget from one still mounting.
+      return config.captcha?.enabled !== true && promptRequiresCaptcha !== true;
     }
-    return {ready};
+    function observePrompt(value) {
+      if (typeof value?.captchaRequired === 'boolean') promptRequiresCaptcha = value.captchaRequired;
+    }
+    return {ready, observePrompt};
   }
 
   function create({document, autoSubmit = false, captchaReady = () => true, now = Date.now, visible = element => isVisible(element, document)} = {}) {

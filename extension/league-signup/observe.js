@@ -13,6 +13,19 @@
         errorCode: typeof result.error === 'string' && /^[a-z0-9_-]{1,100}$/i.test(result.error) ? result.error : null};
     } catch {return null;}
   }
+  function notifyPrompt(url, result) {
+    try {
+      const endpoint = new URL(url, location.href);
+      if (endpoint.origin !== location.origin || endpoint.pathname !== '/api/v1/login' ||
+          result.type !== 'signup' || !result.signup || typeof result.signup !== 'object') return;
+      const key = result.captcha?.hcaptcha?.key;
+      // Riot's global CAPTCHA flag alone does not require a widget. Its current
+      // signup prompt must provide the site key before Riot renders one.
+      window.dispatchEvent(new CustomEvent('league-riot-prompt', {detail: JSON.stringify({
+        captchaRequired: typeof key === 'string' && key.length > 0,
+      })}));
+    } catch {}
+  }
   function notify(value) {
     // Synchronous dispatch queues the extension message before Riot's response
     // handler can navigate away. postMessage would race that navigation.
@@ -25,7 +38,9 @@
       if (new URL(url, location.href).pathname === '/api/v1/login') {
         const body = options?.body ?? (input instanceof Request ? await input.clone().text() : null);
         // Await only JSON cloning, so the receipt is posted before Riot redirects.
-        notify(receipt(url, body, await response.clone().json()));
+        const result = await response.clone().json();
+        notifyPrompt(url, result);
+        notify(receipt(url, body, result));
       }
     } catch {}
     return response;
@@ -37,7 +52,11 @@
   };
   XMLHttpRequest.prototype.send = function(body) {
     this.addEventListener('load', () => {
-      try {notify(receipt(urls.get(this), body, this.responseType === 'json' ? this.response : JSON.parse(this.responseText)));} catch {}
+      try {
+        const result = this.responseType === 'json' ? this.response : JSON.parse(this.responseText);
+        notifyPrompt(urls.get(this), result);
+        notify(receipt(urls.get(this), body, result));
+      } catch {}
     }, {once: true});
     return send.apply(this, arguments);
   };

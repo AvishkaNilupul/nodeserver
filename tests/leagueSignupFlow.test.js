@@ -166,7 +166,7 @@ test('observer forwards minimized matching signup receipts and ignores generic l
   };
   vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../extension/league-signup/observe.js'), 'utf8'), {
     window, location: {href: 'https://authenticate.riotgames.com/', origin: 'https://authenticate.riotgames.com'},
-    XMLHttpRequest: XHR, URL, CustomEvent,
+    XMLHttpRequest: XHR, URL, CustomEvent, Request,
   });
   await window.fetch('/api/v1/login', {body: JSON.stringify({type: 'auth', username: 'fixture'})});
   assert.equal(receipts.length, 0);
@@ -347,4 +347,43 @@ test('captcha-disabled Riot configuration progresses without waiting for an ifra
   f.advance(1300);
   flow.step({email: 'fixture@outlook.com'});
   assert.equal(f.clicks(), 1);
+});
+
+test('actual signup prompt without a site key permits automatic email despite global captcha enabled', async () => {
+  const events = [];
+  let prompt = {type: 'signup', signup: {required_fields: ['email_address']}};
+  class XHR {open() {} send() {}}
+  class CustomEvent {constructor(name, value) {this.type = name; Object.assign(this, value);}}
+  const window = {
+    fetch: async () => ({clone: () => ({json: async () => prompt})}),
+    dispatchEvent: event => events.push(event),
+  };
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../extension/league-signup/observe.js'), 'utf8'), {
+    window, location: {href: 'https://authenticate.riotgames.com/', origin: 'https://authenticate.riotgames.com'},
+    XMLHttpRequest: XHR, URL, CustomEvent, Request,
+  });
+  await window.fetch('/api/v1/login', {method: 'GET'});
+  assert.equal(events.length, 1);
+  assert.equal(events[0].type, 'league-riot-prompt');
+  assert.deepEqual(JSON.parse(events[0].detail), {captchaRequired: false});
+  const {createCaptchaReadiness} = require('../extension/league-signup/flow.js');
+  const f = fixture();
+  f.document.addEventListener = () => {};
+  f.document.getElementById = () => ({textContent: JSON.stringify({captcha: {enabled: true}})});
+  f.fields['input[name="email_address"]'] = [element()];
+  const readiness = createCaptchaReadiness(f.document);
+  assert.equal(readiness.ready(), false);
+  readiness.observePrompt(JSON.parse(events[0].detail));
+  const flow = create({document: f.document, autoSubmit: true, captchaReady: readiness.ready, now: f.now, visible: () => true});
+  flow.step({email: 'fixture@outlook.com'});
+  f.advance(1300);
+  flow.step({email: 'fixture@outlook.com'});
+  assert.equal(f.clicks(), 1);
+  prompt = {...prompt, captcha: {hcaptcha: {key: 'site-key', data: 'challenge-data'}}};
+  await window.fetch('/api/v1/login', {method: 'GET'});
+  assert.deepEqual(JSON.parse(events[1].detail), {captchaRequired: true});
+  assert.ok(!events[1].detail.includes('site-key'));
+  assert.ok(!events[1].detail.includes('challenge-data'));
+  readiness.observePrompt(JSON.parse(events[1].detail));
+  assert.equal(readiness.ready(), false);
 });

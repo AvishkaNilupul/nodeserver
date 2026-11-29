@@ -2,6 +2,9 @@
   let identity, flow, busy = false, stage = '', lastMail = 0, code = null;
   const send = message => chrome.runtime.sendMessage(message);
   const captchaReadiness = LeagueSignupFlow.createCaptchaReadiness(document);
+  window.addEventListener('league-riot-prompt', event => {
+    try {captchaReadiness.observePrompt(JSON.parse(event.detail));} catch {}
+  });
   window.addEventListener('league-riot-result', event => {
     try {
       const receipt = JSON.parse(event.detail);
