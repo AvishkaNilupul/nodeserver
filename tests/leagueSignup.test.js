@@ -406,7 +406,7 @@ test('the queue page renders durable service work and preserves worker-error pri
 test('durable queue HTTP claims bind the original identity and never allocate on a duplicate worker poll', async t => {
   let reservations = 0;
   const app = await runtime(t, {mail: {reserve: async () => {reservations++; return 'fixture@outlook.com';}}});
-  const body = {requestKey: 'fixture-queue-123', autoSubmit: true, targets: [
+  const body = {requestKey: 'fixture-queue-123', autoSubmit: false, targets: [
     {requestedServer: 'EUW1', requestedCountry: 'FR'}, {requestedServer: 'JP1', requestedCountry: 'JP'},
   ]};
   assert.equal((await app.request('/api/queue', body, {'X-Local-Token': 'wrong'})).status, 403);
@@ -420,6 +420,9 @@ test('durable queue HTTP claims bind the original identity and never allocate on
     autoSubmit: claim.autoSubmit, queueTaskId: claim.taskId, queueLease: claim.leaseToken});
   assert.equal(created.status, 200); const session = created.json().session;
   assert.equal(session.manualAgreements, true); assert.equal(reservations, 1);
+  const publicSession = (await app.request('/api/state')).json().active;
+  assert.equal(publicSession.autoSubmit, false);
+  assert.equal(publicSession.manualAgreements, true);
   assert.equal((await app.request('/api/worker/poll', {busy: false, lastError: false})).json().task, null);
   assert.equal(app.queue.bySession(session.id).state, 'waiting-for-user');
   assert.equal((await app.request('/api/session/' + session.id + '/complete', {evidence: {source: 'riot-signup-response', type: 'success', username: 'wrong'}})).status, 400);
@@ -428,4 +431,43 @@ test('durable queue HTTP claims bind the original identity and never allocate on
   assert.equal(app.queue.bySession(session.id).state, 'completed');
   const next = (await app.request('/api/worker/poll', {busy: false, lastError: false})).json().task;
   assert.equal(next.requestedServer, 'JP1'); assert.equal(reservations, 1);
+});
+
+test('locked queue mode reflects its active identity and restores either idle preference without claiming server setup', async () => {
+  const elements = new Map();
+  const node = () => ({value: '', checked: false, disabled: false, textContent: '', children: [], selectedOptions: [],
+    append(...items) {this.children.push(...items);}, replaceChildren() {this.children = [];}, querySelector() {return null;}});
+  const element = id => {if (!elements.has(id)) elements.set(id, node()); return elements.get(id);};
+  element('automatic').checked = true;
+  const document = {querySelector: () => ({content: 'fixture-local-token'}), getElementById: element,
+    createElement: node, addEventListener() {}};
+  const context = {document, window: {addEventListener() {}, removeEventListener() {}, postMessage() {}},
+    fetch: () => new Promise(() => {}), Date, setInterval() {}};
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../tools/league-signup/ui.js'), 'utf8') + `
+    globalThis.modeTest = {load, status(value) {connected = true; extension = async () => value;}};
+  `, context);
+  const saved = {id: 'saved-identity', username: 'Fixture', email: 'fixture@outlook.com', requestedCountry: 'FR',
+    proxyCountry: 'FR', requestedServer: 'EUW1', cloud: {state: 'uploaded', syncedStatus: 'created'}};
+  let state = {ok: true, active: {id: 'manual-cloud-identity', autoSubmit: false},
+    queue: {paused: false, tasks: [{state: 'waiting-for-user', requestedServer: 'NA1'}]},
+    accounts: [saved], parked: [], pool: {exclusiveReady: true}, cloudEnabled: true};
+  context.fetch = async () => ({status: 200, ok: true, json: async () => state});
+  const ui = context.modeTest;
+  ui.status({busy: true}); await ui.load(); await ui.load();
+  assert.equal(element('automatic').checked, false); assert.equal(element('automatic').disabled, true);
+  const texts = root => [root.textContent, ...root.children.flatMap(texts)];
+  assert.ok(texts(element('accounts')).includes('Check server record'));
+  assert.equal(texts(element('accounts')).includes('Needs League setup'), false);
+  state = {...state, active: null, queue: {paused: false, tasks: []}};
+  ui.status({busy: false}); await ui.load();
+  assert.equal(element('automatic').checked, true); assert.equal(element('automatic').disabled, false);
+  // A manual idle preference must also survive an automatic queue's display.
+  element('automatic').checked = false;
+  state = {...state, active: {id: 'automatic-queued-identity', autoSubmit: true},
+    queue: {paused: false, tasks: [{state: 'running', requestedServer: 'EUW1'}]}};
+  ui.status({busy: true}); await ui.load(); await ui.load();
+  assert.equal(element('automatic').checked, true); assert.equal(element('automatic').disabled, true);
+  state = {...state, active: null, queue: {paused: false, tasks: []}};
+  ui.status({busy: false}); await ui.load();
+  assert.equal(element('automatic').checked, false); assert.equal(element('automatic').disabled, false);
 });

@@ -8,6 +8,8 @@ let loading = false;
 let launching = false;
 let privateBusy = true;
 let secretTimer;
+let idleAutoSubmit = $('automatic').checked;
+let showingActiveMode = false;
 
 async function api(path, body) {
   const response = await fetch(path, {
@@ -52,7 +54,17 @@ function controls() {
   $('queue').disabled = !ready;
   $('resume').disabled = !connected || launching || privateBusy || !current?.active;
   $('park').disabled = launching || privateBusy || !current?.active || hasQueue;
-  for (const id of ['server', 'country', 'count', 'regions', 'automatic']) $(id).disabled = launching || hasQueue;
+  const modeLocked = launching || hasQueue;
+  const automatic = $('automatic');
+  if (modeLocked && current?.active) {
+    if (!showingActiveMode) idleAutoSubmit = automatic.checked;
+    automatic.checked = current.active.autoSubmit === true;
+    showingActiveMode = true;
+  } else if (showingActiveMode) {
+    automatic.checked = idleAutoSubmit;
+    showingActiveMode = false;
+  }
+  for (const id of ['server', 'country', 'count', 'regions', 'automatic']) $(id).disabled = modeLocked;
   $('stop').disabled = !hasQueue || queue.paused;
   $('continueQueue').disabled = !queue?.paused || pending.some(task => ['running', 'waiting-for-user'].includes(task.state));
   $('retryUpload').disabled = !current?.cloudEnabled;
@@ -85,7 +97,7 @@ function renderAccounts() {
     const uploaded = account.cloud?.state === 'uploaded' && account.cloud.syncedStatus === 'created';
     for (const value of [
       account.username, account.email, `${account.requestedCountry} / ${account.proxyCountry}`,
-      account.requestedServer, account.mailPending ? 'Created · mail sync pending' : 'Needs League setup',
+      account.requestedServer, account.mailPending ? 'Created · mail sync pending' : 'Check server record',
       uploaded ? 'On server' : account.cloud?.lastError || (current.cloudEnabled ? 'Uploading' : 'Not configured'),
     ]) {
       const cell = document.createElement('td'); cell.textContent = value; row.append(cell);

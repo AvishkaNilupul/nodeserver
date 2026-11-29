@@ -22,6 +22,8 @@ function publicAccount(session) {
     requestedCountry: session.requestedCountry,
     proxyCountry: session.creationLocation.country,
     requestedServer: session.requestedServer,
+    autoSubmit: session.autoSubmit === true,
+    manualAgreements: session.manualAgreements === true,
     gameServer: null,
     gameInitialized: false,
     status: session.status,
