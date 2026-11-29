@@ -1,0 +1,33 @@
+@import url('/valorant-accounts.css?v=20261104r1');
+
+.account {
+  grid-template-columns: minmax(160px, 1.2fr) minmax(150px, 1fr) minmax(120px, .8fr) minmax(170px, 1.2fr) auto;
+}
+
+.account > div {
+  min-width: 0;
+}
+
+.account small {
+  overflow-wrap: anywhere;
+}
+
+#message:empty {
+  display: none;
+}
+
+@media (max-width: 1200px) {
+  .account {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 430px) {
+  .account {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .stats {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}

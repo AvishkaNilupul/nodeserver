@@ -1,0 +1,280 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('fs');
+const path = require('path');
+const vm = require('vm');
+const {create} = require('../extension/league-signup/flow.js');
+
+function element(extra = {}) {
+  return {tagName: 'INPUT', value: '', checked: false, disabled: false,
+    getAttribute() {return null;}, dispatchEvent() {}, focus() {}, scrollIntoView() {}, ...extra};
+}
+
+function fixture() {
+  let time = 0, clicks = 0;
+  const fields = {}, button = element({dataset: {testid: 'btn-signup-submit'}, click() {clicks++;}});
+  let error = null;
+  const document = {
+    querySelector() {return null;},
+    querySelectorAll(selector) {
+      if (selector.startsWith('input#newsletter')) return [];
+      if (selector.includes('[role="alert"]')) return error ? [error] : [];
+      if (selector.includes('[data-testid="btn-signup-submit"]')) return [button];
+      return fields[selector] || [];
+    },
+  };
+  return {fields, document, button, now: () => time, advance: amount => {time += amount;},
+    clicks: () => clicks, setError: text => {error = text ? {textContent: text} : null;}};
+}
+
+test('manual mode fills fields without accepting terms or clicking submission', () => {
+  const f = fixture(), agreement = element({click() {this.checked = true;}});
+  f.fields['input[name="email_address"]'] = [element()];
+  f.fields['input#tos-checkbox, input[name="tou_agree"]'] = [agreement];
+  const flow = create({document: f.document, visible: () => true});
+  flow.step({email: 'fixture@outlook.com'});
+  f.advance(5000);
+  flow.step({email: 'fixture@outlook.com'});
+  assert.equal(f.fields['input[name="email_address"]'][0].value, 'fixture@outlook.com');
+  assert.equal(agreement.checked, false);
+  assert.equal(f.clicks(), 0);
+});
+
+test('automatic progression submits a ready step once and preserves that guard after returning to it', () => {
+  const f = fixture(), email = element(), username = element();
+  f.fields['input[name="email_address"]'] = [email];
+  const flow = create({document: f.document, autoSubmit: true, now: f.now, visible: () => true});
+  flow.step({email: 'fixture@outlook.com', username: 'fixture'});
+  f.advance(1300);
+  flow.step({email: 'fixture@outlook.com', username: 'fixture'});
+  flow.step({email: 'fixture@outlook.com', username: 'fixture'});
+  assert.equal(f.clicks(), 1);
+  delete f.fields['input[name="email_address"]'];
+  f.fields['input[name="username"]'] = [username];
+  flow.step({username: 'fixture'});
+  f.advance(1300);
+  flow.step({username: 'fixture'});
+  assert.equal(f.clicks(), 2);
+  delete f.fields['input[name="username"]'];
+  f.fields['input[name="email_address"]'] = [email];
+  f.advance(20000);
+  assert.equal(flow.step({email: 'fixture@outlook.com'}).stage, 'needs-action');
+  assert.equal(f.clicks(), 2);
+});
+
+test('rejected OTP remains pollable and each different fresh code can submit once', () => {
+  const f = fixture(), fields = Array.from({length: 6}, () => element());
+  f.fields['[data-testid="otp-input"], [data-testid="verification-input"], input[autocomplete="one-time-code"]'] = [element({tagName: 'DIV', querySelectorAll: () => fields})];
+  const flow = create({document: f.document, autoSubmit: true, now: f.now, visible: () => true});
+  assert.equal(flow.step({}).stage, 'verification');
+  flow.step({}, '123456');
+  f.advance(1300);
+  flow.step({}, '123456');
+  f.setError('Invalid code');
+  const rejected = flow.step({}, '123456');
+  assert.equal(rejected.stage, 'failed');
+  assert.equal(rejected.pollVerification, true);
+  assert.equal(f.clicks(), 1);
+  flow.pause();
+  flow.step({}, '654321');
+  assert.equal(fields.map(field => field.value).join(''), '654321');
+  f.advance(1300);
+  flow.step({}, '654321');
+  flow.step({}, '654321');
+  assert.equal(f.clicks(), 2);
+});
+
+test('a visible visual challenge leaves form submission for the challenge window', () => {
+  const f = fixture();
+  f.fields['input[name="email_address"]'] = [element()];
+  f.fields['iframe[title="Main content of the hCaptcha challenge"], iframe[src*="frame=challenge"], iframe[src*="arkoselabs.com"]'] = [element()];
+  const flow = create({document: f.document, autoSubmit: true, now: f.now, visible: () => true});
+  assert.equal(flow.step({email: 'fixture@outlook.com'}).stage, 'challenge');
+  f.advance(5000);
+  flow.step({email: 'fixture@outlook.com'});
+  assert.equal(f.clicks(), 0);
+});
+
+function worker() {
+  let listener, auth, completions = 0;
+  const state = {localToken: 'token', active: {session: {id: 'one', username: 'fixture', password: 'secret',
+    requestedServer: 'EUW1', autoSubmit: true, proxy: {password: 'proxy-secret'}}, tabId: 7, windowId: 3}};
+  const chrome = {
+    runtime: {id: 'ext', onMessage: {addListener: callback => {listener = callback;}}},
+    action: {onClicked: {addListener() {}}},
+    windows: {remove: async () => {}, onRemoved: {addListener() {}}},
+    proxy: {settings: {clear: async () => {}}},
+    storage: {session: {
+      get: async () => structuredClone(state),
+      set: async value => Object.assign(state, value),
+      remove: async keys => {for (const key of Array.isArray(keys) ? keys : [keys]) delete state[key];},
+    }},
+    webRequest: {onAuthRequired: {addListener: callback => {auth = callback;}},
+      onCompleted: {addListener() {}}, onErrorOccurred: {addListener() {}}},
+  };
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../extension/league-signup/background.js'), 'utf8'), {
+    chrome, Set, Map, URL, AbortSignal,
+    fetch: async url => {
+      if (url.endsWith('/complete')) completions++;
+      return {ok: true, json: async () => ({ok: true})};
+    },
+  });
+  const sender = {id: 'ext', frameId: 0, tab: {id: 7}, url: 'https://authenticate.riotgames.com/'};
+  return {state, sender, completed: () => completions,
+    auth: details => new Promise(resolve => auth(details, resolve)),
+    call: (message, from = sender) => new Promise(resolve => listener(message, from, resolve))};
+}
+
+test('only the assigned top-level Riot tab receives identity or records a matching completed signup', async () => {
+  const w = worker();
+  for (const sender of [{...w.sender, tab: {id: 8}}, {...w.sender, frameId: 1},
+    {...w.sender, id: 'other'}, {...w.sender, url: 'https://attacker.test/'}]) {
+    assert.equal((await w.call({type: 'identity'}, sender)).ok, false);
+  }
+  const identity = (await w.call({type: 'identity'})).identity;
+  assert.equal(identity.requestedServer, 'EUW1');
+  assert.equal(identity.autoSubmit, true);
+  assert.equal(identity.proxy, undefined);
+  await w.call({type: 'riot-result', receipt: {requestType: 'verification', type: 'success'}});
+  await w.call({type: 'riot-result', receipt: {requestType: 'signup', type: 'success', username: 'different'}});
+  assert.equal(w.completed(), 0);
+  await w.call({type: 'riot-result', receipt: {requestType: 'signup', type: 'verification', username: 'fixture'}});
+  await w.call({type: 'riot-result', receipt: {requestType: 'verification', type: 'success'}});
+  assert.equal(w.completed(), 1);
+});
+
+test('proxy authentication is limited to the assigned proxy, tab and two attempts', async () => {
+  const w = worker();
+  w.state.active.proxy = {host: 'rp.scrapegw.com', port: 6060, username: 'fixture', password: 'proxy-secret'};
+  const challenge = {requestId: 'one', tabId: 7, isProxy: true, challenger: {host: 'rp.scrapegw.com', port: 6060}};
+  for (const details of [{...challenge, isProxy: false}, {...challenge, tabId: 8},
+    {...challenge, challenger: {host: 'other.test', port: 6060}}]) {
+    assert.equal((await w.auth(details)).authCredentials, undefined);
+  }
+  assert.equal((await w.auth(challenge)).authCredentials.password, 'proxy-secret');
+  assert.equal((await w.auth(challenge)).authCredentials.password, 'proxy-secret');
+  assert.equal((await w.auth(challenge)).cancel, true);
+});
+
+test('observer forwards minimized matching signup receipts and ignores generic login', async () => {
+  const receipts = [];
+  class XHR {open() {} send() {}}
+  class CustomEvent {constructor(name, value) {this.name = name; Object.assign(this, value);}}
+  const window = {
+    fetch: async () => ({clone: () => ({json: async () => ({type: 'success', token: 'secret-token'})})}),
+    dispatchEvent: event => {assert.equal(event.name, 'league-riot-result'); receipts.push(JSON.parse(event.detail));},
+  };
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../extension/league-signup/observe.js'), 'utf8'), {
+    window, location: {href: 'https://authenticate.riotgames.com/', origin: 'https://authenticate.riotgames.com'},
+    XMLHttpRequest: XHR, URL, CustomEvent,
+  });
+  await window.fetch('/api/v1/login', {body: JSON.stringify({type: 'auth', username: 'fixture'})});
+  assert.equal(receipts.length, 0);
+  await window.fetch('/api/v1/login', {body: JSON.stringify({type: 'signup', username: 'fixture', password: 'secret-password'})});
+  assert.deepEqual(receipts, [{requestType: 'signup', username: 'fixture', type: 'success', errorCode: null}]);
+  assert.ok(!JSON.stringify(receipts).includes('secret-'));
+});
+
+test('browser exit proof forwards server and automatic mode into the normal creation route', async () => {
+  let listener, request, openedUrl;
+  const state = {localToken: 'token', pending: {mode: 'start', ticket: 'proof', tabId: 9, windowId: 4,
+    requestedServer: 'JP1', autoSubmit: true, country: 'JP', proxy: {host: 'rp.scrapegw.com'}}};
+  const chrome = {
+    runtime: {id: 'ext', onMessage: {addListener: callback => {listener = callback;}}},
+    action: {onClicked: {addListener() {}}},
+    tabs: {update: async (_id, options) => {openedUrl = options.url;}},
+    windows: {remove: async () => {}, onRemoved: {addListener() {}}},
+    proxy: {settings: {clear: async () => {}}},
+    storage: {session: {get: async () => structuredClone(state), set: async value => Object.assign(state, value),
+      remove: async key => {delete state[key];}}},
+    webRequest: {onAuthRequired: {addListener() {}}, onCompleted: {addListener() {}}, onErrorOccurred: {addListener() {}}},
+  };
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../extension/league-signup/background.js'), 'utf8'), {
+    chrome, Set, Map, URL, AbortSignal,
+    fetch: async (url, options) => {
+      request = {url, body: JSON.parse(options.body)};
+      return {ok: true, json: async () => ({ok: true, session: {id: 'created-session', requestedServer: 'JP1', autoSubmit: true}})};
+    },
+  });
+  const location = {country: 'JP', ip: '203.0.113.3'};
+  const result = await new Promise(resolve => listener({type: 'proxy-observed', location},
+    {id: 'ext', frameId: 0, tab: {id: 9}, url: 'https://ipwho.is/'}, resolve));
+  assert.equal(result.ok, true);
+  assert.equal(request.url, 'http://127.0.0.1:4112/api/start');
+  assert.deepEqual(request.body, {ticket: 'proof', browserLocation: location, requestedServer: 'JP1', autoSubmit: true});
+  assert.equal(state.active.session.requestedServer, 'JP1');
+  assert.equal(state.pending, undefined);
+  assert.equal(new URL(openedUrl).hostname, 'xsso.leagueoflegends.com');
+});
+
+test('normal resume uses the current UI automatic choice when public state omits that field', async () => {
+  for (const selectedAutoSubmit of [true, false]) {
+    let listener, resumeBody;
+    const session = {id: 'existing', requestedCountry: 'JP', requestedServer: 'JP1'};
+    const state = {localToken: 'token'};
+    const chrome = {
+      runtime: {id: 'ext', onMessage: {addListener: callback => {listener = callback;}}},
+      action: {onClicked: {addListener() {}}},
+      extension: {isAllowedIncognitoAccess: callback => callback(true)},
+      tabs: {update: async () => {}},
+      windows: {getAll: async () => [], create: async () => ({id: 4, tabs: [{id: 9}]}),
+        remove: async () => {}, onRemoved: {addListener() {}}},
+      proxy: {settings: {get: async () => ({levelOfControl: 'controllable_by_this_extension'}),
+        set: async () => {}, clear: async () => {}}},
+      storage: {session: {get: async () => structuredClone(state), set: async value => Object.assign(state, value),
+        remove: async keys => {for (const key of Array.isArray(keys) ? keys : [keys]) delete state[key];}}},
+      webRequest: {onAuthRequired: {addListener() {}}, onCompleted: {addListener() {}}, onErrorOccurred: {addListener() {}}},
+    };
+    vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../extension/league-signup/background.js'), 'utf8'), {
+      chrome, Set, Map, URL, AbortSignal,
+      fetch: async (url, options) => {
+        let data;
+        if (url.endsWith('/api/state')) data = {ok: true, active: session};
+        else if (url.endsWith('/api/proxy/prepare')) data = {ok: true, ticket: 'proof', proxy: {scheme: 'http', host: 'proxy.test', port: 6060}};
+        else if (url.endsWith('/api/resume')) {
+          resumeBody = JSON.parse(options.body);
+          data = {ok: true, session: {...session, autoSubmit: resumeBody.autoSubmit}};
+        } else throw Error('Unexpected route');
+        return {ok: true, json: async () => data};
+      },
+    });
+    const call = (message, sender) => new Promise(resolve => listener(message, sender, resolve));
+    const localSender = {id: 'ext', frameId: 0, tab: {id: 2}, url: 'http://127.0.0.1:4112/'};
+    assert.equal((await call({type: 'resume', autoSubmit: selectedAutoSubmit, country: 'US', requestedServer: 'NA1'}, localSender)).ok, true);
+    assert.equal(state.pending.autoSubmit, selectedAutoSubmit);
+    assert.equal(state.pending.country, 'JP');
+    assert.equal(state.pending.requestedServer, 'JP1');
+    const proxySender = {id: 'ext', frameId: 0, tab: {id: 9}, url: 'https://ipwho.is/'};
+    assert.equal((await call({type: 'proxy-observed', location: {country: 'JP', ip: '203.0.113.3'}}, proxySender)).ok, true);
+    assert.equal(resumeBody.autoSubmit, selectedAutoSubmit);
+    assert.equal(state.active.session.autoSubmit, selectedAutoSubmit);
+  }
+});
+
+test('queue status remains busy until completed-window cleanup finishes', async () => {
+  let listener, releaseWindow;
+  const cleanup = new Promise(resolve => {releaseWindow = resolve;});
+  const state = {localToken: 'token', active: {session: {id: 'one', username: 'fixture'}, tabId: 7, windowId: 3}};
+  const chrome = {
+    runtime: {id: 'ext', onMessage: {addListener: callback => {listener = callback;}}},
+    action: {onClicked: {addListener() {}}},
+    windows: {remove: async () => cleanup, onRemoved: {addListener() {}}},
+    proxy: {settings: {clear: async () => {}}},
+    storage: {session: {get: async () => structuredClone(state), set: async value => Object.assign(state, value),
+      remove: async keys => {for (const key of Array.isArray(keys) ? keys : [keys]) delete state[key];}}},
+    webRequest: {onAuthRequired: {addListener() {}}, onCompleted: {addListener() {}}, onErrorOccurred: {addListener() {}}},
+  };
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../extension/league-signup/background.js'), 'utf8'), {
+    chrome, Set, Map, URL, AbortSignal, fetch: async () => ({ok: true, json: async () => ({ok: true})}),
+  });
+  const call = (message, sender) => new Promise(resolve => listener(message, sender, resolve));
+  const riotSender = {id: 'ext', frameId: 0, tab: {id: 7}, url: 'https://authenticate.riotgames.com/'};
+  const completion = call({type: 'riot-result', receipt: {requestType: 'signup', type: 'success', username: 'fixture'}}, riotSender);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(state.active, undefined);
+  const localSender = {id: 'ext', frameId: 0, tab: {id: 2}, url: 'http://127.0.0.1:4112/'};
+  assert.equal((await call({type: 'status'}, localSender)).busy, true);
+  releaseWindow();
+  await completion;
+  assert.equal((await call({type: 'status'}, localSender)).busy, false);
+});

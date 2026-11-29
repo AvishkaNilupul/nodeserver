@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="local-token" content="__TOKEN__">
+  <title>League Account Creator</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<main>
+  <h1>League Account Creator</h1>
+  <p>Create Riot accounts through League’s signup flow. Each account gets an exclusive cloud inbox and encrypted storage on this Mac.</p>
+  <section>
+    <h2>Create an account</h2>
+    <p id="connection">Checking cloud Outlook…</p>
+    <p id="extension">Connect the League Signup extension in your testing profile.</p>
+    <label for="server">Intended League server</label>
+    <select id="server"></select>
+    <label for="country">Signup country</label>
+    <select id="country"></select>
+    <p class="hint">Complete the first League client sign-in to choose and verify the actual game server.</p>
+    <label><input id="automatic" type="checkbox" checked> Automatically submit the signup forms</label>
+    <div class="actions">
+      <button id="test">Test selected proxy</button>
+      <button id="connect">Connect extension</button>
+      <button id="start" disabled>Start signup</button>
+      <button id="resume" disabled>Resume signup</button>
+      <button id="park" disabled>Set aside</button>
+    </div>
+    <p id="proxyResult" role="status"></p>
+    <p id="active"></p>
+    <div id="parked"></div>
+    <p id="message" role="status"></p>
+    <p class="hint">Automatic signup accepts the required <a href="https://www.riotgames.com/en/terms-of-service" target="_blank" rel="noopener">Riot terms</a> for the generated adult identity and verifies its email. Complete any visual challenge in the private window. Manual mode fills the forms and leaves submission to you.</p>
+  </section>
+  <section>
+    <h2>Regional queue</h2>
+    <label for="regions">Intended servers</label>
+    <select id="regions" multiple size="7"></select>
+    <label for="count">Accounts per server</label>
+    <input id="count" type="number" min="1" max="10" value="1">
+    <div class="actions">
+      <button id="queue" disabled>Start regional queue</button>
+      <button id="stop" disabled>Stop after current</button>
+    </div>
+    <p id="queueStatus">No queue running.</p>
+  </section>
+  <section>
+    <h2>Saved accounts</h2>
+    <p>Created accounts await League client setup. The server stock page records game setup, verified server and level separately.</p>
+    <div class="actions"><button id="retryUpload">Retry server upload</button></div>
+    <div id="accounts"></div>
+  </section>
+  <footer>Close other private windows before starting. Every signup checks its residential exit in both the browser and server before reserving an inbox. Reloading this page stops the queue.</footer>
+</main>
+<script src="/ui.js"></script>
+</body>
+</html>

@@ -326,6 +326,12 @@
           superOnly: true,
         },
         {
+          href: "/league-accounts.html",
+          label: "League accounts",
+          icon: ICONS.steamAccounts,
+          superOnly: true,
+        },
+        {
           href: "/rivals-accounts.html",
           label: "Rivals accounts",
           icon: ICONS.steamAccounts,

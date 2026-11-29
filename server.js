@@ -72,6 +72,7 @@ const epicAccountRoutes = require("./routes/epicAccountRoutes");
 const skinAccountRoutes = require("./routes/skinAccountRoutes");
 const steamAccountRoutes = require("./routes/steamAccountRoutes");
 const valorantAccountRoutes = require("./routes/valorantAccountRoutes");
+const leagueAccountRoutes = require("./routes/leagueAccountRoutes");
 const rivalsAccountRoutes = require("./routes/rivalsAccountRoutes");
 const steamSalesRoutes = require("./routes/steamSalesRoutes");
 const twitchFollowRoutes = require("./routes/twitchFollowRoutes");
@@ -590,6 +591,10 @@ app.get("/steam-accounts.html", requireSuperadmin, enforce2fa, (req, res) => {
 app.get("/valorant-accounts.html", requireSuperadmin, enforce2fa, (req, res) => {
   res.sendFile(path.join(__dirname, "public", "valorant-accounts.html"));
 });
+
+app.get("/league-accounts.html", requireSuperadmin, enforce2fa, (req, res) => {
+  res.sendFile(path.join(__dirname, "public", "league-accounts.html"));
+});
 app.get("/rivals-accounts.html", requireSuperadmin, enforce2fa, (req, res) => {
   res.sendFile(path.join(__dirname, "public", "rivals-accounts.html"));
 });
@@ -865,6 +870,7 @@ app.use(enforce2fa, epicAccountRoutes);
 app.use("/api/skin-accounts", enforce2fa, skinAccountRoutes);
 app.use(enforce2fa, steamAccountRoutes);
 app.use(enforce2fa, valorantAccountRoutes);
+app.use(enforce2fa, leagueAccountRoutes);
 app.use(enforce2fa, rivalsAccountRoutes);
 app.use(enforce2fa, steamSalesRoutes);
 app.use(enforce2fa, twitchFollowRoutes);
