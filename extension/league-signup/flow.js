@@ -9,7 +9,36 @@
     return true;
   }
 
-  function create({document, autoSubmit = false, now = Date.now, visible = element => isVisible(element, document)} = {}) {
+  function createCaptchaReadiness(document) {
+    const loaded = new WeakSet();
+    function isCheckboxFrame(element) {
+      if (element?.tagName !== 'IFRAME') return false;
+      try {
+        const url = new URL(element.src, document.location?.href);
+        return (url.hostname === 'hcaptcha.com' || url.hostname.endsWith('.hcaptcha.com')) &&
+          /(?:^|[&#])frame=checkbox(?:&|$)/.test(url.hash);
+      } catch {return false;}
+    }
+    // Register before Riot mounts its asynchronously loaded widget. A disabled
+    // native button alone does not represent the widget's readiness.
+    document.addEventListener('load', event => {
+      if (isCheckboxFrame(event.target)) loaded.add(event.target);
+    }, true);
+    function ready() {
+      let config;
+      try {config = JSON.parse(document.getElementById('config')?.textContent || '{}');}
+      catch {return false;}
+      if (config.captcha?.enabled === false) return true;
+      const frames = [...document.querySelectorAll('iframe')].filter(isCheckboxFrame);
+      if (frames.length) return frames.every(frame => loaded.has(frame));
+      // Riot omits the widget for configurations without CAPTCHA. The emitted
+      // configuration distinguishes that case from a widget still loading.
+      return config.captcha?.enabled !== true;
+    }
+    return {ready};
+  }
+
+  function create({document, autoSubmit = false, captchaReady = () => true, now = Date.now, visible = element => isVisible(element, document)} = {}) {
     const query = selector => [...document.querySelectorAll(selector)].find(visible);
     const submissions = new Map();
     let readyKey = '', readyAt = 0, paused = false;
@@ -90,6 +119,7 @@
         if (optional.checked) optional.click();
       }
       if (!autoSubmit) return {stage};
+      if (['email', 'password', 'terms'].includes(stage) && !captchaReady()) return {stage};
       // A new mail code may be tried once even after the previous code failed.
       // Other rejected steps remain manual until the saved signup is resumed.
       if (paused && stage !== 'verification') return {stage: 'needs-action'};
@@ -130,6 +160,6 @@
 
     return {step, set, pause: () => {paused = true;}};
   }
-  if (typeof module === 'object' && module.exports) module.exports = {create, isVisible};
-  else root.LeagueSignupFlow = {create};
+  if (typeof module === 'object' && module.exports) module.exports = {create, isVisible, createCaptchaReadiness};
+  else root.LeagueSignupFlow = {create, createCaptchaReadiness};
 })(globalThis);

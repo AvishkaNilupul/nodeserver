@@ -1,6 +1,7 @@
 (() => {
   let identity, flow, busy = false, stage = '', lastMail = 0, code = null;
   const send = message => chrome.runtime.sendMessage(message);
+  const captchaReadiness = LeagueSignupFlow.createCaptchaReadiness(document);
   window.addEventListener('league-riot-result', event => {
     try {
       const receipt = JSON.parse(event.detail);
@@ -17,7 +18,7 @@
         const result = await send({type: 'identity'});
         if (!result?.ok) return;
         identity = result.identity;
-        flow = LeagueSignupFlow.create({document, autoSubmit: identity.autoSubmit === true});
+        flow = LeagueSignupFlow.create({document, autoSubmit: identity.autoSubmit === true, captchaReady: captchaReadiness.ready});
       }
       const result = flow.step(identity, code);
       if (result.stage !== stage) {

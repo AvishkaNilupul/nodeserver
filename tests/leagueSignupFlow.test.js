@@ -301,3 +301,50 @@ test('current Riot cookie banner rejects optional cookies before any form submis
     assert.equal(f.clicks(), autoSubmit ? 1 : 0);
   }
 });
+
+test('email submission waits for the asynchronous hCaptcha iframe load and then clicks once', () => {
+  const {createCaptchaReadiness} = require('../extension/league-signup/flow.js');
+  const f = fixture();
+  let onLoad;
+  const frame = {tagName: 'IFRAME', src: 'https://newassets.hcaptcha.com/captcha/v1/widget.html#frame=checkbox&id=widget'};
+  f.document.location = {href: 'https://authenticate.riotgames.com/'};
+  f.document.addEventListener = (type, callback, capture) => {
+    assert.equal(type, 'load'); assert.equal(capture, true); onLoad = callback;
+  };
+  f.document.getElementById = () => ({textContent: JSON.stringify({captcha: {enabled: true}})});
+  f.fields['input[name="email_address"]'] = [element()];
+  const readiness = createCaptchaReadiness(f.document);
+  const flow = create({document: f.document, autoSubmit: true, captchaReady: readiness.ready, now: f.now, visible: () => true});
+  flow.step({email: 'fixture@outlook.com'});
+  f.advance(10000);
+  flow.step({email: 'fixture@outlook.com'});
+  assert.equal(f.clicks(), 0);
+  f.fields.iframe = [frame];
+  flow.step({email: 'fixture@outlook.com'});
+  f.advance(10000);
+  flow.step({email: 'fixture@outlook.com'});
+  assert.equal(f.clicks(), 0);
+  onLoad({target: {tagName: 'IFRAME', src: 'https://attacker.test/#frame=checkbox'}});
+  assert.equal(readiness.ready(), false);
+  onLoad({target: frame});
+  assert.equal(readiness.ready(), true);
+  flow.step({email: 'fixture@outlook.com'});
+  f.advance(1300);
+  flow.step({email: 'fixture@outlook.com'});
+  flow.step({email: 'fixture@outlook.com'});
+  assert.equal(f.clicks(), 1);
+});
+
+test('captcha-disabled Riot configuration progresses without waiting for an iframe', () => {
+  const {createCaptchaReadiness} = require('../extension/league-signup/flow.js');
+  const f = fixture();
+  f.document.addEventListener = () => {};
+  f.document.getElementById = () => ({textContent: JSON.stringify({captcha: {enabled: false}})});
+  f.fields['input[name="email_address"]'] = [element()];
+  const readiness = createCaptchaReadiness(f.document);
+  const flow = create({document: f.document, autoSubmit: true, captchaReady: readiness.ready, now: f.now, visible: () => true});
+  flow.step({email: 'fixture@outlook.com'});
+  f.advance(1300);
+  flow.step({email: 'fixture@outlook.com'});
+  assert.equal(f.clicks(), 1);
+});
