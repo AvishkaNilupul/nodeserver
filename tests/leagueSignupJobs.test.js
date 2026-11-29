@@ -48,6 +48,14 @@ test('same request key cannot be reused for a different region', async () => {
   const f = fixture();
   await assert.rejects(enqueue({...f, input: {requestKey: 'request-1', requestedServer: 'JP1', requestedCountry: 'JP'}}), /mismatch/);
 });
+test('all producers honor the bounded queue slot index', async () => {
+  const f = fixture();
+  let attempted = 0;
+  f.Job.findOne = () => query(null);
+  f.Job.updateOne = async (filter, update) => { assert.equal(update.$setOnInsert.queueSlot, attempted++); throw Object.assign(Error('slot occupied'), {code: 11000}); };
+  await assert.rejects(enqueue({...f, input: {requestKey: 'request-full', requestedServer: 'EUW1', requestedCountry: 'FR'}}), /at most 20/);
+  assert.equal(attempted, 20);
+});
 test('foreign lease and identity changes never modify a job', async () => {
   const f = fixture();
   const input = {jobId: f.row._id, workerId: f.row.workerId, leaseToken: 'b'.repeat(64), state: 'running'};

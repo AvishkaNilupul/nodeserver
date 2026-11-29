@@ -25,11 +25,16 @@ function publicJob(row, includeLease = false) {
 async function enqueue({Job, input}) {
   const requestKey = identifier(input.requestKey, 'request key');
   const desired = target(input);
-  // Idempotent owner requests never create another identity after an uncertain reply.
-  try {
-    await Job.updateOne({requestKey}, {$setOnInsert: {requestKey, ...desired}}, {upsert: true});
-  } catch (error) { if (error.code !== 11000) throw error; }
-  const row = await Job.findOne({requestKey}).lean();
+  let row = await Job.findOne({requestKey}).lean();
+  // The unique partial slot index bounds active work across every producer,
+  // including concurrent HTTP requests and the SSH command-line interface.
+  for (let queueSlot = 0; !row && queueSlot < 20; queueSlot++) {
+    try {
+      await Job.updateOne({requestKey}, {$setOnInsert: {requestKey, ...desired, state: 'queued', queueSlot}}, {upsert: true});
+    } catch (error) { if (error.code !== 11000) throw error; }
+    row = await Job.findOne({requestKey}).lean();
+  }
+  if (!row) throw Error('Queue at most 20 accounts');
   if (row.requestedServer !== desired.requestedServer || row.requestedCountry !== desired.requestedCountry) throw Error('Request key target mismatch');
   return {success: true, job: publicJob(row)};
 }
