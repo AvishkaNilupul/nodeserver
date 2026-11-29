@@ -43,8 +43,10 @@
     <div class="actions">
       <button id="queue" disabled>Start regional queue</button>
       <button id="stop" disabled>Stop after current</button>
+      <button id="continueQueue" disabled>Continue saved queue</button>
     </div>
     <p id="queueStatus">No queue running.</p>
+    <p class="hint">The encrypted queue survives closing this page and restarting the service. Keep Chrome running with the extension enabled. Queued work waits for direct agreement or visual challenge actions; a stopped signup keeps its original identity and inbox.</p>
   </section>
   <section>
     <h2>Saved accounts</h2>
@@ -52,7 +54,7 @@
     <div class="actions"><button id="retryUpload">Retry server upload</button></div>
     <div id="accounts"></div>
   </section>
-  <footer>Close other private windows before starting. Every signup checks its residential exit in both the browser and server before reserving an inbox. Reloading this page stops the queue.</footer>
+  <footer>Close other private windows before starting. Every signup checks its residential exit in both the browser and server before reserving an inbox. Saved work continues through the background extension when this page is closed.</footer>
 </main>
 <script src="/ui.js"></script>
 </body>

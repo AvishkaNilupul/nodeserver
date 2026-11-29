@@ -21,7 +21,8 @@
         const result = await send({type: 'identity'});
         if (!result?.ok) return;
         identity = result.identity;
-        flow = LeagueSignupFlow.create({document, autoSubmit: identity.autoSubmit === true, captchaReady: captchaReadiness.ready});
+        flow = LeagueSignupFlow.create({document, autoSubmit: identity.autoSubmit === true,
+          manualAgreements: identity.manualAgreements === true, captchaReady: captchaReadiness.ready});
       }
       const result = flow.step(identity, code);
       if (result.stage !== stage) {

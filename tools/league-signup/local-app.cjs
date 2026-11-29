@@ -8,6 +8,8 @@ const {createMail} = require('./mail.cjs');
 const {CloudSync, createUploader, loadCloudTarget} = require('./cloud-sync.cjs');
 const {SERVERS, countries, serverOf, cleanCountry} = require('./regions.cjs');
 const {prepareProxy, browserLocation} = require('../steam-signup/regions.cjs');
+const {DurableQueue} = require('./queue.cjs');
+const {CloudJobs, createJobsRpc} = require('./cloud-jobs-client.cjs');
 
 const DEFAULT_DIR = path.join(os.homedir(), 'Library', 'Application Support', 'LeagueAccountGenerator');
 const STAGES = new Set(['email', 'birthdate', 'username', 'password', 'terms', 'verification', 'submitted', 'challenge', 'needs-action', 'failed']);
@@ -40,13 +42,15 @@ function publicAccount(session) {
   };
 }
 
-function createApp({dataDir = DEFAULT_DIR, port = 4112, mail = createMail(), prepare = prepareProxy, cloudUploader = null} = {}) {
+function createApp({dataDir = DEFAULT_DIR, port = 4112, mail = createMail(), prepare = prepareProxy, cloudUploader = null, jobsRpc = null} = {}) {
   const app = express();
   const vault = new LocalVault(dataDir);
   const tickets = new Map();
   const finishing = new Set();
   const token = crypto.randomBytes(32).toString('base64url');
   const cloudSync = cloudUploader ? new CloudSync({vault, upload: cloudUploader}) : null;
+  const queue = new DurableQueue(vault);
+  const cloudJobs = jobsRpc ? new CloudJobs({queue, rpc: jobsRpc}) : null;
   let starting = false;
   let preparing = false;
   const active = () => vault.data.sessions.find(session => !['created', 'cancelled', 'parked'].includes(session.status));
@@ -106,8 +110,35 @@ function createApp({dataDir = DEFAULT_DIR, port = 4112, mail = createMail(), pre
         parked: vault.data.sessions.filter(session => session.status === 'parked').map(publicAccount),
         accounts: vault.data.accounts.map(publicAccount),
         cloudEnabled: !!cloudSync,
+        queue: queue.publicState(),
+        jobsEnabled: !!cloudJobs,
+        jobsError: cloudJobs?.error || '',
       });
     } catch (error) { next(error); }
+  });
+  app.post('/api/queue', auth, async (req, res, next) => {
+    try {
+      if (queue.tasks.some(task => task.requestKey === req.body.requestKey)) {
+        return res.json({ok: true, queue: queue.publicState()});
+      }
+      const pool = await mail.status();
+      if (!pool.exclusiveReady || !Array.isArray(req.body.targets) || req.body.targets.length > pool.unused) {
+        return res.status(409).json({ok: false, error: 'Not enough unused exclusive cloud inboxes for this queue'});
+      }
+      queue.enqueue({targets: req.body.targets, autoSubmit: req.body.autoSubmit, requestKey: req.body.requestKey});
+      res.json({ok: true, queue: queue.publicState()});
+    } catch (error) {next(error);}
+  });
+  app.post('/api/queue/stop', auth, (_req, res) => {queue.pause(); res.json({ok: true, queue: queue.publicState()});});
+  app.post('/api/queue/continue', auth, (_req, res, next) => {
+    try {queue.continue(); res.json({ok: true, queue: queue.publicState()});} catch (error) {next(error);}
+  });
+  app.post('/api/worker/poll', auth, (req, res) => {
+    if (typeof req.body.busy !== 'boolean' || typeof req.body.lastError !== 'boolean') return res.sendStatus(400);
+    res.json({ok: true, task: queue.poll(req.body)});
+  });
+  app.post('/api/worker/failure', auth, (req, res, next) => {
+    try {queue.failed(req.body.taskId, req.body.leaseToken); res.json({ok: true});} catch (error) {next(error);}
   });
   app.post('/api/proxy/prepare', auth, async (req, res, next) => {
     if (preparing) return res.status(409).json({ok: false, error: 'A proxy check is already running'});
@@ -131,6 +162,8 @@ function createApp({dataDir = DEFAULT_DIR, port = 4112, mail = createMail(), pre
     starting = true;
     try {
       const server = serverOf(req.body.requestedServer);
+      const task = req.body.queueTaskId ? queue.task(req.body.queueTaskId, req.body.queueLease) : null;
+      if (queue.current() && !task) return res.status(409).json({ok: false, error: 'Finish or stop the saved queue before starting another identity'});
       if (req.body.autoSubmit !== undefined && typeof req.body.autoSubmit !== 'boolean') {
         return res.status(400).json({ok: false, error: 'Invalid signup mode'});
       }
@@ -148,15 +181,23 @@ function createApp({dataDir = DEFAULT_DIR, port = 4112, mail = createMail(), pre
         creationLocation: location,
         proxy,
         autoSubmit: req.body.autoSubmit === true,
+        manualAgreements: !!task,
         status: 'reserved',
         stage: 'reserved',
         createdAt: new Date().toISOString(),
       };
+      if (task) {
+        if (task.autoSubmit !== identity.autoSubmit) throw Error('Queue mode does not match');
+        queue.bind(task.id, req.body.queueLease, identity);
+      }
       identity.email = await mail.reserve();
       vault.data.sessions.push(identity);
       vault.save();
       res.json({ok: true, session: identity});
-    } catch (error) { next(error); }
+    } catch (error) {
+      if (req.body.queueTaskId) {try {queue.failed(req.body.queueTaskId, req.body.queueLease);} catch {}}
+      next(error);
+    }
     finally { starting = false; }
   });
   app.post('/api/resume', auth, (req, res, next) => {
@@ -170,7 +211,8 @@ function createApp({dataDir = DEFAULT_DIR, port = 4112, mail = createMail(), pre
       session.lastResumedAt = new Date().toISOString();
       // A resumed signup asks for a fresh code using this new mail cutoff.
       session.verificationCheck = null;
-      session.autoSubmit = req.body.autoSubmit === true;
+      session.autoSubmit = queue.bySession(session.id)?.remote ? false : req.body.autoSubmit === true;
+      queue.resume(session);
       vault.save();
       res.json({ok: true, session});
     } catch (error) { next(error); }
@@ -194,6 +236,7 @@ function createApp({dataDir = DEFAULT_DIR, port = 4112, mail = createMail(), pre
     if (!session || session.id !== req.params.id) return res.sendStatus(404);
     if (!STAGES.has(req.body.stage)) return res.sendStatus(400);
     session.stage = req.body.stage;
+    queue.stage(session);
     vault.save();
     res.json({ok: true});
   });
@@ -218,6 +261,10 @@ function createApp({dataDir = DEFAULT_DIR, port = 4112, mail = createMail(), pre
       return res.status(409).json({ok: false, error: 'Signup resumed. Check its current verification request.'});
     }
     session.verificationCheck = {state, startedAt, lastCheckedAt: new Date().toISOString()};
+    if (state === 'read-error' || (state === 'waiting' && Date.now() - Date.parse(startedAt) >= 300000)) {
+      const task = queue.bySession(session.id);
+      if (task) queue.mark(task, 'waiting-for-user', 'Mail needs attention. This reserved identity keeps polling.');
+    }
     vault.save();
     if (state === 'read-error') {
       return res.status(503).json({ok: false, error: 'Mail reader could not check this inbox. This signup and its inbox are preserved.'});
@@ -230,6 +277,7 @@ function createApp({dataDir = DEFAULT_DIR, port = 4112, mail = createMail(), pre
     await mail.complete(session);
     session.mailPending = false;
     vault.data.accounts.find(account => account.id === session.id).mailPending = false;
+    queue.complete(session);
     vault.save();
   }
 
@@ -285,14 +333,16 @@ function createApp({dataDir = DEFAULT_DIR, port = 4112, mail = createMail(), pre
     error: /^(Choose a supported|Test the regional|Browser proxy|Resume must|The proxy exit|Cloud Outlook needs)/.test(error.message)
       ? error.message : 'Signup operation failed. Resume the same signup; its inbox stays reserved.',
   }));
-  return {app, vault, token, cloudSync};
+  return {app, vault, token, cloudSync, queue, cloudJobs};
 }
 
 if (require.main === module) {
   const target = loadCloudTarget(DEFAULT_DIR);
-  const {app, cloudSync} = createApp({cloudUploader: target ? createUploader(target) : null});
+  const {app, cloudSync, cloudJobs} = createApp({cloudUploader: target ? createUploader(target) : null,
+    jobsRpc: target ? createJobsRpc(target) : null});
   app.listen(4112, '127.0.0.1', () => {
     cloudSync?.start();
+    cloudJobs?.start();
     console.log('League creator available at http://127.0.0.1:4112');
   });
 }

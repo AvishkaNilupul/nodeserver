@@ -374,82 +374,58 @@ test('a read from an earlier signup attempt cannot restore diagnostics or return
   assert.equal(app.vault.data.accounts.length, 0);
 });
 
-test('the normal queue stops future work on verification read errors or delay while keeping the current signup', async () => {
-  const elements = new Map();
-  const posted = [];
-  const fetched = [];
-  const now = Date.parse('2026-11-29T18:00:00Z');
+test('the queue page renders durable service work and preserves worker-error priority without scheduling locally', async () => {
+  const elements = new Map(), posted = [];
   function element(id) {
-    if (!elements.has(id)) elements.set(id, {
-      value: '', checked: false, disabled: false, textContent: '', selectedOptions: [],
-      replaceChildren() {}, append() {}, querySelector() {return null;},
-    });
+    if (!elements.has(id)) elements.set(id, {value: '', checked: false, disabled: false, textContent: '', selectedOptions: [],
+      replaceChildren() {}, append() {}, querySelector() {return null;}});
     return elements.get(id);
   }
-  const document = {
-    querySelector: () => ({content: 'fixture-local-token'}),
-    getElementById: element,
-    addEventListener() {},
-  };
-  const context = {document,
-    window: {addEventListener() {}, removeEventListener() {}, postMessage: message => posted.push(message)},
-    fetch: url => {fetched.push(url); return new Promise(() => {});},
-    Date: {now: () => now, parse: Date.parse},
-    setInterval() {},
-  };
+  const document = {querySelector: () => ({content: 'fixture-local-token'}), getElementById: element, addEventListener() {}};
+  const context = {document, window: {addEventListener() {}, removeEventListener() {}, postMessage: value => posted.push(value)},
+    fetch: () => new Promise(() => {}), Date, setInterval() {}};
   vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../tools/league-signup/ui.js'), 'utf8') + `
-    globalThis.queueTest = {
-      set(value, work) {current = value; queue = work;},
-      advance,
-      load,
-      status(value) {connected = true; extension = async () => value;},
-      state() {return {queue, active: current.active, message: $('message').textContent};},
-      message: verificationMessage,
-    };
+    globalThis.queueTest = {load, status(value) {connected = true; extension = async () => value;},
+      state() {return {queue, active: current.active, message: $('message').textContent};}};
   `, context);
+  const active = {id: 'retained-signup', stage: 'verification', verificationCheck: {state: 'read-error', startedAt: new Date().toISOString()}};
+  const queue = {paused: false, tasks: [{id: 'saved-task', state: 'waiting-for-user', requestedServer: 'EUW1'}]};
+  const requests = [];
+  context.fetch = async route => {requests.push(route); return {status: 200, ok: true, json: async () => ({ok: true,
+    active, queue, accounts: [], parked: [], pool: {exclusiveReady: true, unused: 10, riotUsed: 1}})};};
   const ui = context.queueTest;
-  for (const check of [
-    {state: 'read-error', startedAt: new Date(now - 10000).toISOString()},
-    {state: 'waiting', startedAt: new Date(now - 360000).toISOString()},
-  ]) {
-    const active = {id: 'retained-signup', stage: 'verification', verificationCheck: check};
-    const work = {current: {server: 'EUW1'}, remaining: [{server: 'JP1'}], done: 0, accountCount: 0};
-    ui.set({active, pool: {exclusiveReady: true}, accounts: []}, work);
-    await ui.advance({busy: true});
-    const state = ui.state();
-    assert.equal(state.queue, null);
-    assert.equal(state.active, active);
-    assert.equal(state.active.stage, 'verification');
-    assert.match(state.message, check.state === 'read-error' ? /Mail reader could not check/ : /Verification delayed/);
-  }
-  const recent = {state: 'waiting', startedAt: new Date(now - 60000).toISOString()};
-  const active = {id: 'retained-signup', stage: 'verification', verificationCheck: recent};
-  const work = {current: {server: 'EUW1'}, remaining: [{server: 'JP1'}], done: 0, accountCount: 0};
-  ui.set({active, pool: {exclusiveReady: true}, accounts: []}, work);
-  await ui.advance({busy: true});
-  assert.equal(ui.state().queue, work);
-  assert.match(ui.message(recent), /No matching verification code found/);
-  assert.equal(ui.message({state: 'code-found'}), 'Matching verification code found.');
-  assert.equal(posted.length, 0);
-  assert.deepEqual(fetched, ['/api/regions']);
+  ui.status({busy: false, lastError: 'Worker needs attention'}); await ui.load();
+  assert.equal(ui.state().queue, queue); assert.equal(ui.state().active, active);
+  assert.equal(ui.state().message, 'Worker needs attention');
+  ui.status({busy: true, lastError: ''}); await ui.load();
+  assert.match(ui.state().message, /Mail reader could not check/);
+  assert.equal(ui.state().queue.tasks[0].state, 'waiting-for-user');
+  assert.deepEqual(requests, ['/api/state', '/api/state']); assert.equal(posted.length, 0);
+});
 
-  const workerError = 'Proxy verification failed. Resume this signup.';
-  active.verificationCheck.startedAt = new Date(now - 360000).toISOString();
-  ui.set({active, pool: {exclusiveReady: true}, accounts: []}, work);
-  await ui.advance({busy: false, lastError: workerError});
-  assert.equal(ui.state().queue, null);
-  assert.equal(ui.state().message, workerError);
-
-  // Exercise the real load/render path with a stale mail wait and a newer
-  // worker failure, then recover the worker and display the mail diagnostic.
-  context.fetch = async () => ({status: 200, ok: true, json: async () => ({
-    ok: true, active, accounts: [], parked: [], pool: {exclusiveReady: true, unused: 10, riotUsed: 1},
-  })});
-  ui.status({busy: false, lastError: workerError});
-  await ui.load();
-  assert.equal(ui.state().message, workerError);
-  ui.status({busy: true, lastError: ''});
-  await ui.load();
-  assert.match(ui.state().message, /Verification delayed/);
-  assert.equal(ui.state().active, active);
+test('durable queue HTTP claims bind the original identity and never allocate on a duplicate worker poll', async t => {
+  let reservations = 0;
+  const app = await runtime(t, {mail: {reserve: async () => {reservations++; return 'fixture@outlook.com';}}});
+  const body = {requestKey: 'fixture-queue-123', autoSubmit: true, targets: [
+    {requestedServer: 'EUW1', requestedCountry: 'FR'}, {requestedServer: 'JP1', requestedCountry: 'JP'},
+  ]};
+  assert.equal((await app.request('/api/queue', body, {'X-Local-Token': 'wrong'})).status, 403);
+  assert.equal((await app.request('/api/queue', body)).status, 200);
+  assert.equal((await app.request('/api/queue', body)).json().queue.tasks.length, 2);
+  const claim = (await app.request('/api/worker/poll', {busy: false, lastError: false})).json().task;
+  assert.ok(claim); assert.equal(reservations, 0);
+  assert.equal((await app.request('/api/worker/poll', {busy: false, lastError: false})).json().task, null);
+  assert.equal((await app.request('/api/start', {...await app.ticket(), requestedServer: 'EUW1'})).status, 409);
+  const created = await app.request('/api/start', {...await app.ticket(), requestedServer: claim.requestedServer,
+    autoSubmit: claim.autoSubmit, queueTaskId: claim.taskId, queueLease: claim.leaseToken});
+  assert.equal(created.status, 200); const session = created.json().session;
+  assert.equal(session.manualAgreements, true); assert.equal(reservations, 1);
+  assert.equal((await app.request('/api/worker/poll', {busy: false, lastError: false})).json().task, null);
+  assert.equal(app.queue.bySession(session.id).state, 'waiting-for-user');
+  assert.equal((await app.request('/api/session/' + session.id + '/complete', {evidence: {source: 'riot-signup-response', type: 'success', username: 'wrong'}})).status, 400);
+  assert.equal(app.queue.bySession(session.id).state, 'waiting-for-user');
+  assert.equal((await app.request('/api/session/' + session.id + '/complete', {evidence: {source: 'riot-signup-response', type: 'success', username: session.username}})).status, 200);
+  assert.equal(app.queue.bySession(session.id).state, 'completed');
+  const next = (await app.request('/api/worker/poll', {busy: false, lastError: false})).json().task;
+  assert.equal(next.requestedServer, 'JP1'); assert.equal(reservations, 1);
 });

@@ -1,10 +1,10 @@
 {
   "manifest_version": 3,
   "name": "League Signup — Cloud Outlook",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "incognito": "spanning",
   "description": "Regional Riot signup with exclusive cloud Outlook inboxes and encrypted local accounts.",
-  "permissions": ["storage", "tabs", "proxy", "webRequest", "webRequestAuthProvider"],
+  "permissions": ["storage", "tabs", "proxy", "webRequest", "webRequestAuthProvider", "alarms"],
   "host_permissions": ["http://127.0.0.1/*", "https://*.riotgames.com/*", "https://*.leagueoflegends.com/*", "https://*.hcaptcha.com/*", "https://lolstatic-a.akamaihd.net/*", "https://ipwho.is/*"],
   "background": {"service_worker": "background.js"},
   "action": {"default_title": "Open League Creator"},

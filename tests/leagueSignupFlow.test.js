@@ -63,6 +63,16 @@ test('automatic progression submits a ready step once and preserves that guard a
   assert.equal(f.clicks(), 2);
 });
 
+test('queued automatic work leaves the agreement and final terms submission for a direct action', () => {
+  const f = fixture(), agreement = element({click() {this.checked = true;}});
+  f.fields['input#tos-checkbox, input[name="tou_agree"]'] = [agreement];
+  f.fields['[data-testid="btn-accept-tos"], input#tos-checkbox, input[name="tou_agree"]'] = [agreement];
+  const flow = create({document: f.document, autoSubmit: true, manualAgreements: true, now: f.now, visible: () => true});
+  assert.equal(flow.step({}).stage, 'terms'); f.advance(10000);
+  assert.equal(flow.step({}).stage, 'terms');
+  assert.equal(agreement.checked, false); assert.equal(f.clicks(), 0);
+});
+
 test('current Riot birthdate inputs fill and submit without a parent test ID', () => {
   for (const identifyBy of ['name', 'testid']) {
     const f = fixture();

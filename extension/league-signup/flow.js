@@ -42,7 +42,7 @@
     return {ready, observePrompt};
   }
 
-  function create({document, autoSubmit = false, captchaReady = () => true, now = Date.now, visible = element => isVisible(element, document)} = {}) {
+  function create({document, autoSubmit = false, manualAgreements = false, captchaReady = () => true, now = Date.now, visible = element => isVisible(element, document)} = {}) {
     const query = selector => [...document.querySelectorAll(selector)].find(visible);
     const submissions = new Map();
     let readyKey = '', readyAt = 0, paused = false;
@@ -166,6 +166,7 @@
         if (optional.checked) optional.click();
       }
       if (!autoSubmit) return {stage};
+      if (stage === 'terms' && manualAgreements) return {stage};
       if (['email', 'password', 'terms'].includes(stage) && !captchaReady()) return {stage};
       // A new mail code may be tried once even after the previous code failed.
       // Other rejected steps remain manual until the saved signup is resumed.

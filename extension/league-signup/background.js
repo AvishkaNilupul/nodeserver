@@ -4,14 +4,25 @@ const inflight = new Set();
 const authAttempts = new Map();
 
 async function api(path, body) {
-  const {localToken} = await chrome.storage.session.get('localToken');
-  if (!localToken) throw Error('Open the local generator and connect the extension');
-  const response = await fetch(BASE + path, {
+  let {localToken} = await chrome.storage.session.get('localToken');
+  async function reconnect() {
+    const response = await fetch(BASE + '/', {signal: AbortSignal.timeout(10000)});
+    const html = await response.text();
+    const token = html.length <= 65536 && html.match(/name="local-token" content="([A-Za-z0-9_-]{43})"/)?.[1];
+    if (!response.ok || !token) throw Error('Local creator unavailable');
+    localToken = token; await chrome.storage.session.set({localToken});
+  }
+  if (!localToken) await reconnect();
+  const request = () => fetch(BASE + path, {
     method: body === undefined ? 'GET' : 'POST',
     headers: {'X-Local-Token': localToken, 'Content-Type': 'application/json'},
     body: body === undefined ? undefined : JSON.stringify(body),
     signal: AbortSignal.timeout(25000),
   });
+  let response = await request();
+  // A 403 is rejected before route execution, so only that response may be
+  // retried after refreshing the service's per-process token.
+  if (response.status === 403) {await reconnect(); response = await request();}
   let result;
   try {result = await response.json();} catch {}
   if (!response.ok || !result?.ok) throw Error(result?.error || 'Local generator rejected the request. Reopen its page or resume the signup.');
@@ -34,6 +45,7 @@ async function finish(active) {
     await clearProxy();
   } finally {
     inflight.delete('finish');
+    if (chrome.alarms) queueMicrotask(() => pollWorker().catch(() => {}));
   }
 }
 
@@ -73,6 +85,7 @@ async function openSignup(message) {
     }});
     await chrome.storage.session.set({pending: {
       ...prepared, country, requestedServer, autoSubmit, mode: message.type,
+      queueTaskId: message.queueTaskId, queueLease: message.queueLease,
       tabId: window.tabs[0].id, windowId: window.id,
     }, lastError: ''});
     await chrome.storage.session.remove('active');
@@ -97,6 +110,7 @@ async function observeProxy(pending, location) {
     const result = await api(pending.mode === 'resume' ? '/api/resume' : '/api/start', {
       ticket: pending.ticket, browserLocation: location,
       requestedServer: pending.requestedServer, autoSubmit: pending.autoSubmit,
+      ...(pending.queueTaskId ? {queueTaskId: pending.queueTaskId, queueLease: pending.queueLease} : {}),
     });
     await chrome.storage.session.set({active: {
       session: result.session, proxy: pending.proxy, tabId: pending.tabId, windowId: pending.windowId,
@@ -106,6 +120,7 @@ async function observeProxy(pending, location) {
     return {ok: true};
   } catch (error) {
     await chrome.storage.session.set({lastError: error.message});
+    if (pending.queueTaskId) await api('/api/worker/failure', {taskId: pending.queueTaskId, leaseToken: pending.queueLease}).catch(() => {});
     await chrome.storage.session.remove('pending');
     await chrome.windows.remove(pending.windowId).catch(() => {});
     await clearProxy();
@@ -113,6 +128,26 @@ async function observeProxy(pending, location) {
   } finally {
     inflight.delete('probe');
   }
+}
+
+async function pollWorker() {
+  if (inflight.has('worker')) return;
+  inflight.add('worker');
+  let task;
+  try {
+    let {active, pending, lastError} = await chrome.storage.session.get(['active', 'pending', 'lastError']);
+    if (active?.completionEvidence) {await finish(active); active = null; lastError = '';}
+    const result = await api('/api/worker/poll', {busy: !!(active || pending || inflight.size > 1), lastError: !!lastError});
+    task = result.task;
+    if (!task) return;
+    await openSignup({type: 'start', country: task.requestedCountry, requestedServer: task.requestedServer,
+      autoSubmit: task.autoSubmit, queueTaskId: task.taskId, queueLease: task.leaseToken});
+  } catch {
+    if (task) {
+      await api('/api/worker/failure', {taskId: task.taskId, leaseToken: task.leaseToken}).catch(() => {});
+      await chrome.storage.session.set({lastError: 'Saved queue needs attention. Open the League creator.'});
+    }
+  } finally {inflight.delete('worker');}
 }
 
 async function recordReceipt(active, receipt) {
@@ -195,5 +230,12 @@ chrome.windows.onRemoved.addListener(async id => {
   if (active?.windowId === id || pending?.windowId === id) {
     await chrome.storage.session.remove(['active', 'pending']);
     await clearProxy();
+    if (chrome.alarms) pollWorker().catch(() => {});
   }
 });
+if (chrome.alarms) {
+  chrome.alarms.create('league-queue', {periodInMinutes: 1});
+  chrome.alarms.onAlarm.addListener(alarm => {if (alarm.name === 'league-queue') pollWorker().catch(() => {});});
+  chrome.runtime.onStartup?.addListener(() => pollWorker().catch(() => {}));
+  pollWorker().catch(() => {});
+}

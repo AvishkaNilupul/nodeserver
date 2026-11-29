@@ -45,16 +45,21 @@ function extension(type, options = {}) {
 }
 
 function controls() {
-  const ready = connected && !launching && !privateBusy && !current?.active && !queue && current?.pool.exclusiveReady;
+  const pending = (queue?.tasks || []).filter(task => !['completed', 'failed'].includes(task.state));
+  const hasQueue = pending.length > 0;
+  const ready = connected && !launching && !privateBusy && !current?.active && !hasQueue && current?.pool.exclusiveReady;
   $('start').disabled = !ready;
   $('queue').disabled = !ready;
-  $('resume').disabled = !connected || launching || privateBusy || !current?.active || !!queue;
-  $('park').disabled = launching || privateBusy || !current?.active || !!queue;
-  for (const id of ['server', 'country', 'count', 'regions', 'automatic']) $(id).disabled = launching || !!queue;
-  $('stop').disabled = !queue;
+  $('resume').disabled = !connected || launching || privateBusy || !current?.active;
+  $('park').disabled = launching || privateBusy || !current?.active || hasQueue;
+  for (const id of ['server', 'country', 'count', 'regions', 'automatic']) $(id).disabled = launching || hasQueue;
+  $('stop').disabled = !hasQueue || queue.paused;
+  $('continueQueue').disabled = !queue?.paused || pending.some(task => ['running', 'waiting-for-user'].includes(task.state));
   $('retryUpload').disabled = !current?.cloudEnabled;
-  $('queueStatus').textContent = queue
-    ? `${queue.done} saved · ${queue.remaining.length} waiting${queue.current ? ' · current ' + queue.current.server : ''}`
+  const tasks = queue?.tasks || [];
+  $('queueStatus').textContent = tasks.length
+    ? `${tasks.filter(task => task.state === 'completed').length} saved · ${tasks.filter(task => task.state === 'queued').length} queued${queue.paused ? ' · paused' : ''}` +
+      pending.filter(task => task.state !== 'queued').map(task => ` · ${task.requestedServer}: ${task.state}`).join('')
     : 'No queue running.';
 }
 
@@ -116,7 +121,7 @@ function renderParked() {
     const line = document.createElement('p');
     line.textContent = `Set aside · ${session.requestedServer} · ${session.email} `;
     const restore = document.createElement('button'); restore.textContent = 'Restore signup';
-    restore.disabled = !!current.active || privateBusy || launching || !!queue;
+    restore.disabled = !!current.active || privateBusy || launching || !!queue?.tasks?.some(task => !['failed', 'completed'].includes(task.state));
     restore.onclick = async () => {
       try { await api('/api/session/' + session.id + '/restore', {}); await load(); }
       catch (error) { $('message').textContent = error.message; }
@@ -134,11 +139,6 @@ async function launch(type, target = {server: $('server').value, country: $('cou
   } finally { launching = false; controls(); }
 }
 
-function stop(message) {
-  queue = null; controls();
-  if (message) $('message').textContent = message;
-}
-
 function verificationMessage(check) {
   if (!check) return '';
   if (check.state === 'read-error') return 'Mail reader could not check this inbox. This signup and its inbox are preserved.';
@@ -149,29 +149,6 @@ function verificationMessage(check) {
     : `No matching verification code found · waiting ${minutes}m.`;
 }
 
-async function advance(status) {
-  if (!queue || launching) return;
-  if (status?.lastError) { stop(status.lastError); return; }
-  const check = current.active?.verificationCheck;
-  if (check?.state === 'read-error' || (check?.state === 'waiting' && Date.now() - Date.parse(check.startedAt) >= 5 * 60000)) {
-    stop(verificationMessage(check));
-    return;
-  }
-  if (queue.current) {
-    if (current.active && !status?.busy) { stop('Signup window closed. Resume the existing identity.'); return; }
-    if (status?.busy || current.active) return;
-    if (current.accounts.length <= queue.accountCount) { stop('Signup interrupted. Resume the existing identity.'); return; }
-    if (current.accounts.some(account => account.mailPending)) { stop('Account saved. Finish mail sync before continuing.'); return; }
-    queue.done++; queue.current = null;
-  }
-  if (!queue.remaining.length) { const done = queue.done; stop(`Regional queue finished · ${done} saved.`); return; }
-  if (!current.pool.exclusiveReady) { stop('Cloud Riot inbox reservations are unavailable.'); return; }
-  queue.current = queue.remaining.shift();
-  queue.accountCount = current.accounts.length;
-  try { await launch('start', queue.current); }
-  catch (error) { stop(error.message); }
-}
-
 async function load() {
   if (loading) return;
   loading = true;
@@ -179,6 +156,7 @@ async function load() {
     let status;
     if (connected) { status = await extension('status'); privateBusy = status.busy; }
     current = await api('/api/state');
+    queue = current.queue;
     $('connection').textContent = current.pool.error || (current.pool.exclusiveReady
       ? `Cloud Outlook · ${current.pool.unused} unused · ${current.pool.riotUsed} reserved for Riot`
       : 'Cloud pool needs exclusive Riot reservations enabled.');
@@ -187,17 +165,17 @@ async function load() {
     const mailMessage = verificationMessage(current.active?.verificationCheck);
     if (status?.lastError) $('message').textContent = status.lastError;
     else if (mailMessage) $('message').textContent = mailMessage;
-    renderAccounts(); renderParked(); controls(); await advance(status);
+    else if (current.jobsError) $('message').textContent = current.jobsError;
+    renderAccounts(); renderParked(); controls();
   } catch (error) {
     $('message').textContent = error.message;
-    if (queue) stop(error.message);
   } finally { loading = false; }
 }
 
 async function connect() {
   try {
     const result = await extension('connect');
-    if (result.version !== '0.1.0') throw Error('Reload the current League extension.');
+    if (result.version !== '0.2.0') throw Error('Reload the current League extension.');
     connected = true; $('extension').textContent = 'League extension connected · ' + result.version;
     await load();
   } catch (error) { connected = false; $('extension').textContent = error.message; controls(); }
@@ -234,12 +212,16 @@ $('queue').onclick = async () => {
   if (!Number.isInteger(count) || count < 1 || count > 10 || !selected.length) {
     $('message').textContent = 'Choose servers and 1 to 10 accounts per server.'; return;
   }
-  const remaining = selected.flatMap(server => Array.from({length: count}, () => ({server: server.code, country: server.country})));
+  const remaining = selected.flatMap(server => Array.from({length: count}, () => ({requestedServer: server.code, requestedCountry: server.country})));
   if (remaining.length > (current.pool.unused || 0)) { $('message').textContent = 'Not enough unused inboxes for this queue.'; return; }
-  queue = {remaining, done: 0, current: null, accountCount: current.accounts.length};
-  controls(); await load();
+  if (remaining.length > 20) { $('message').textContent = 'Queue at most 20 accounts.'; return; }
+  launching = true; controls();
+  try {await api('/api/queue', {targets: remaining, autoSubmit: $('automatic').checked, requestKey: crypto.randomUUID()});}
+  catch (error) {$('message').textContent = error.message;}
+  finally {launching = false; await load();}
 };
-$('stop').onclick = () => { if (queue) { queue.remaining = []; controls(); } };
+$('stop').onclick = async () => {try {await api('/api/queue/stop', {}); await load();} catch (error) {$('message').textContent = error.message;}};
+$('continueQueue').onclick = async () => {try {await api('/api/queue/continue', {}); await load();} catch (error) {$('message').textContent = error.message;}};
 
 (async () => {
   try {
