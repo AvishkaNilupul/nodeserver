@@ -2925,9 +2925,34 @@ function g2gTokenMsLeft(token) {
   }
 }
 
-// Exchange the stored refresh trio for a fresh access token and save whatever
-// came back. G2G MAY rotate the refresh token on each call, so every value the
-// response carries is written back — that is safe whether it rotates or not.
+const G2G_EXPIRED_SESSION_RETRY_MS = 10 * 60 * 1000;
+let g2gSessionState;
+
+function g2gSessionExpired() {
+  const err = new Error(
+    "G2G refresh failed (HTTP 440): seller session token expired. Sign in to G2G and save the new " +
+      "session under Listings > Marketplace keys > G2G.",
+  );
+  err.__g2g = true;
+  err.status = 440;
+  return err;
+}
+
+function g2gSessionFingerprint(keys) {
+  return crypto.createHash("sha256").update(JSON.stringify(keys)).digest("hex");
+}
+
+function g2gCheckSession(keys) {
+  const fingerprint = g2gSessionFingerprint(keys);
+  if (g2gSessionState?.fingerprint !== fingerprint) {
+    g2gSessionState = { fingerprint, retryAt: 0, pending: null };
+  }
+  if (Date.now() < g2gSessionState.retryAt) throw g2gSessionExpired();
+  return g2gSessionState;
+}
+
+// Concurrent workers share one renewal for the same saved session. A new
+// sign-in gets its own state immediately, even during an expiry cooldown.
 async function g2gRefreshAccess() {
   const keys = getKeys("g2g");
   if (!keys.refreshToken || !keys.userId) {
@@ -2936,6 +2961,16 @@ async function g2gRefreshAccess() {
         "(Marketplace keys -> G2G) to enable auto-refresh",
     );
   }
+  const state = g2gCheckSession(keys);
+  if (!state.pending) {
+    state.pending = g2gExchangeAccess(keys, state).finally(() => {
+      state.pending = null;
+    });
+  }
+  return state.pending;
+}
+
+async function g2gExchangeAccess(keys, state) {
   let body;
   try {
     const r = await axios.post(
@@ -2958,15 +2993,19 @@ async function g2gRefreshAccess() {
     );
     body = r.data || {};
   } catch (e) {
+    if (e.response?.status === 440) {
+      state.retryAt = Date.now() + G2G_EXPIRED_SESSION_RETRY_MS;
+      throw g2gSessionExpired();
+    }
     g2gError("G2G refresh", e);
   }
   const d = body.payload || body.data || body;
   const access = d.access_token || d.accessToken;
   if (!access) {
-    throw new Error(
-      "G2G refresh: no access_token in response: " +
-        JSON.stringify(body).slice(0, 200),
-    );
+    throw new Error("G2G refresh: no access_token in response");
+  }
+  if (g2gSessionFingerprint(getKeys("g2g")) !== state.fingerprint) {
+    throw new Error("G2G refresh failed: session changed during refresh. Retry with the saved session.");
   }
   const next = { accessToken: access };
   if (d.refresh_token) next.refreshToken = d.refresh_token;
@@ -2994,6 +3033,7 @@ async function g2gEnsureFreshToken(withinMs) {
 // probe races that and loses (the same lesson eldRequest learned).
 async function g2gRequest(method, path, opts = {}) {
   const keys = requireKeys("g2g");
+  g2gCheckSession(keys);
   const send = async (token) => {
     return axios({
       method,
@@ -3022,7 +3062,18 @@ async function g2gRequest(method, path, opts = {}) {
       let fresh;
       try {
         fresh = await g2gRefreshAccess();
-      } catch {
+      } catch (refreshError) {
+        if (refreshError.status === 440) {
+          // The publisher uses this prefix and status to distinguish a
+          // rejected write from one that might have reached the marketplace.
+          const err = new Error(
+            (opts.what || "G2G") + " failed (HTTP 401): " + refreshError.message,
+            { cause: refreshError },
+          );
+          err.__g2g = true;
+          err.status = 401;
+          throw err;
+        }
         g2gError(opts.what || "G2G", e);
       }
       try {

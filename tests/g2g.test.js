@@ -194,7 +194,7 @@ test("a second 401 gives up instead of refreshing forever", async () => {
   assert.strictEqual(calls.length, 3);
 });
 
-test("a refresh that itself fails surfaces the original 401", async () => {
+test("an ordinary refresh failure surfaces the original 401 and can be retried", async () => {
   const { mp, calls } = loadG2G({
     respond: (call) => {
       if (/refresh_access/.test(call.url)) throw httpError(400, { message: "bad" });
@@ -203,6 +203,102 @@ test("a refresh that itself fails surfaces the original 401", async () => {
   });
   await assert.rejects(mp.g2gOrderCounts(), /401/);
   assert.strictEqual(sellerCalls(calls).length, 1, "no retry on a dead session");
+  await assert.rejects(mp.g2gOrderCounts(), /401/);
+  assert.strictEqual(refreshCalls(calls).length, 2);
+});
+
+test("a refresh 440 stops seller and refresh traffic until the cooldown expires", async (t) => {
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  let expired = true;
+  const { mp, calls } = loadG2G({
+    respond(call) {
+      if (call.url.endsWith("/refresh_access")) {
+        if (expired) throw httpError(440, { message: "sensitive upstream detail" });
+        return okBody({ access_token: FRESH_TOKEN });
+      }
+      if (call.headers.authorization !== FRESH_TOKEN) throw httpError(401, {});
+      return okBody({ preparing: 2 });
+    },
+  });
+  const isRefreshExpiry = (err) => {
+    assert.strictEqual(err.status, 440);
+    assert.match(
+      err.message,
+      /^G2G refresh failed \(HTTP 440\).*token expired.*Sign in.*Listings > Marketplace keys > G2G/i,
+    );
+    assert.doesNotMatch(err.message, /sensitive upstream detail/);
+    return true;
+  };
+  await assert.rejects(mp.g2gOrderCounts(), (err) => {
+    assert.strictEqual(err.status, 401);
+    assert.match(err.message, /^G2G order counts failed \(HTTP 401\): G2G refresh failed \(HTTP 440\)/);
+    return isRefreshExpiry(err.cause);
+  });
+  assert.strictEqual(calls.length, 2);
+  now += 10 * 60 * 1000 - 1;
+  await assert.rejects(mp.g2gRefreshAccess(), isRefreshExpiry);
+  await assert.rejects(mp.g2gSetQuantity("G178", 1), isRefreshExpiry);
+  assert.strictEqual(calls.length, 2, "cooldown is local, including stock writes");
+  now += 1;
+  expired = false;
+  assert.deepStrictEqual(await mp.g2gOrderCounts(), { preparing: 2 });
+  assert.strictEqual(refreshCalls(calls).length, 2);
+});
+
+test("saving a replacement session bypasses the 440 cooldown immediately", async () => {
+  const { mp, calls } = loadG2G({
+    respond(call) {
+      if (call.url.endsWith("/refresh_access")) {
+        if (call.body.refresh_token === "rt-original") throw httpError(440, {});
+        return okBody({ access_token: FRESH_TOKEN });
+      }
+      if (call.headers.authorization !== FRESH_TOKEN) throw httpError(401, {});
+      return okBody({ preparing: 1 });
+    },
+  });
+  await assert.rejects(mp.g2gRefreshAccess(), { status: 440 });
+  await mp.setKeys("g2g", { refreshToken: "replacement-session" });
+  assert.deepStrictEqual(await mp.g2gOrderCounts(), { preparing: 1 });
+  assert.strictEqual(refreshCalls(calls).length, 2);
+});
+
+test("an expired refresh preserves the rejected publish step without repeating the draft create", async () => {
+  const { mp, calls } = loadG2G({
+    respond(call) {
+      if (call.url.endsWith("/refresh_access")) throw httpError(440, {});
+      if (call.method === "post") return okBody({ offer_id: "draft" });
+      throw httpError(401, {});
+    },
+  });
+  const offer = {
+    brandId: "test-brand", relationId: "test-product", priceUsd: 1,
+    offerAttributes: [{ id: "attribute" }], deliveryMethodIds: ["manual"],
+  };
+  await assert.rejects(mp.g2gPublish(offer), (err) => {
+    assert.match(err.message, /^G2G publish offer failed \(HTTP 401\)/);
+    assert.strictEqual(err.status, 401);
+    assert.strictEqual(err.cause.status, 440);
+    return true;
+  });
+  await assert.rejects(mp.g2gPublish(offer), /^Error: G2G refresh failed \(HTTP 440\)/);
+  assert.deepStrictEqual(calls.map(call => call.method), ["post", "put", "post"]);
+});
+
+test("overlapping renewals share one request and leave a new sign-in intact", async () => {
+  let release;
+  const { mp, calls, g2g } = loadG2G({
+    respond: () => new Promise(resolve => { release = resolve; }),
+  });
+  const first = mp.g2gRefreshAccess();
+  const second = mp.g2gRefreshAccess();
+  assert.strictEqual(refreshCalls(calls).length, 1);
+  await mp.setKeys("g2g", { refreshToken: "new-login", accessToken: FRESH_TOKEN });
+  release(okBody({ access_token: "old-session", refresh_token: "rotated-old-login" }));
+  await assert.rejects(first, /session changed during refresh/);
+  await assert.rejects(second, /session changed during refresh/);
+  assert.strictEqual(g2g().refreshToken, "new-login");
+  assert.strictEqual(g2g().accessToken, FRESH_TOKEN);
 });
 
 /* ------------------- 3. what a refresh writes back ---------------------- */
