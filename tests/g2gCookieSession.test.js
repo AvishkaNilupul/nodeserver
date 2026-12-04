@@ -1,0 +1,302 @@
+// G2G's new website (~2026-12-01) moved the seller login into cookies. The
+// browser renews through POST www.g2g.com/api/authenticate-user with every
+// g2g.com cookie and gets {payload:{accessToken}}; the old trio alone is
+// refused by both that route and sls /user/refresh_access (prod, 2026-12-04:
+// HTTP 401 code 4001 plus Set-Cookie Max-Age=0 on the six login cookies).
+// These tests pin the cookie-line path the connector now prefers.
+//
+// No network and no DB: axios, utils/settings and utils/secretBox are replaced
+// at require time (same harness as tests/g2g.test.js).
+const test = require("node:test");
+const assert = require("node:assert");
+const Module = require("module");
+
+const SELLER = "5700688";
+
+function jwt(secondsFromNow, extra) {
+  const body = Buffer.from(
+    JSON.stringify({ exp: Math.floor(Date.now() / 1000) + secondsFromNow, ...(extra || {}) }),
+  ).toString("base64");
+  return "hdr." + body + ".sig";
+}
+
+const STALE_TOKEN = jwt(-60);
+const FRESH_TOKEN = jwt(900, { sub: SELLER });
+
+const COOKIE =
+  "G2GSSRSESID=ssr-1; refresh_token=5700688.rt-cookie; active_device_token=adt-cookie; " +
+  "long_lived_token=llt-cookie; G2GSESID_V4=v4-1; S3ID=s3; S3RM=s3rm";
+
+function okBody(payload, headers) {
+  return { data: { code: 2000, payload }, headers: headers || {} };
+}
+
+function httpError(status, data) {
+  const e = new Error("Request failed with status code " + status);
+  e.response = { status, data, headers: {} };
+  return e;
+}
+
+function loadG2G({ respond, keys } = {}) {
+  const calls = [];
+  const store = {
+    marketplaces: {
+      g2g: {
+        userId: SELLER,
+        accessToken: STALE_TOKEN,
+        refreshToken: "rt-original",
+        activeDeviceToken: "adt-original",
+        ...(keys || {}),
+      },
+    },
+  };
+  const record = async (call) => {
+    calls.push(call);
+    if (!respond) return okBody({});
+    return respond(call, calls.length);
+  };
+  const fakeAxios = async (cfg) =>
+    record({
+      method: String(cfg.method || "get").toLowerCase(),
+      url: cfg.url,
+      params: cfg.params || {},
+      body: cfg.data,
+      headers: cfg.headers || {},
+    });
+  for (const verb of ["get", "post", "put", "patch", "delete"]) {
+    fakeAxios[verb] = async (url, a, b) => {
+      const cfg = (verb === "get" || verb === "delete" ? a : b) || {};
+      return record({
+        method: verb,
+        url,
+        params: cfg.params || {},
+        body: verb === "get" || verb === "delete" ? undefined : a,
+        headers: cfg.headers || {},
+      });
+    };
+  }
+  const mpPath = require.resolve("../utils/marketplaces");
+  const settingsPath = require.resolve("../utils/settings");
+  const secretPath = require.resolve("../utils/secretBox");
+  const origLoad = Module._load;
+  Module._load = function (request, parent, isMain) {
+    if (request === "axios") return fakeAxios;
+    try {
+      const file = Module._resolveFilename(request, parent, isMain);
+      if (file === settingsPath) {
+        return { loadSettings: () => store, saveSettings: async () => {} };
+      }
+      if (file === secretPath) {
+        const same = (v) => (v == null ? "" : String(v));
+        return { encrypt: same, decrypt: same, isEncrypted: () => false };
+      }
+    } catch {
+      /* not resolvable — fall through */
+    }
+    return origLoad.apply(this, arguments);
+  };
+  delete require.cache[mpPath];
+  delete require.cache[settingsPath];
+  delete require.cache[secretPath];
+  let mp;
+  try {
+    mp = require(mpPath);
+  } finally {
+    Module._load = origLoad;
+    delete require.cache[mpPath];
+    delete require.cache[settingsPath];
+    delete require.cache[secretPath];
+  }
+  return { mp, calls, store, g2g: () => store.marketplaces.g2g };
+}
+
+const AUTH_URL = "https://www.g2g.com/api/authenticate-user";
+const isAuth = (c) => c.url === AUTH_URL;
+
+/* ------------------------- 1. the renewal request ------------------------ */
+
+test("with a cookie line stored, renewal goes to /api/authenticate-user, never refresh_access", async () => {
+  const { mp, calls, g2g } = loadG2G({
+    keys: { cookie: COOKIE },
+    respond: (c) => (isAuth(c) ? okBody({ accessToken: FRESH_TOKEN }) : okBody({})),
+  });
+
+  assert.strictEqual(await mp.g2gRefreshAccess(), FRESH_TOKEN);
+  assert.strictEqual(calls.length, 1);
+  const c = calls[0];
+  assert.strictEqual(c.method, "post");
+  assert.strictEqual(c.url, AUTH_URL);
+  // Akamai answers 411 to a POST without Content-Length: the body must be "".
+  assert.strictEqual(c.body, "");
+  assert.strictEqual(c.headers.Cookie, COOKIE, "the whole stored line, untouched");
+  assert.strictEqual(c.headers.Origin, "https://www.g2g.com");
+  assert.ok(!calls.some((x) => /refresh_access/.test(x.url)));
+  assert.strictEqual(g2g().accessToken, FRESH_TOKEN);
+  assert.strictEqual(g2g().cookie, COOKIE, "no Set-Cookie, so the line is left alone");
+});
+
+test("without a cookie line the old trio path is still used", async () => {
+  const { mp, calls } = loadG2G({
+    respond: () => okBody({ access_token: FRESH_TOKEN }),
+  });
+  await mp.g2gRefreshAccess();
+  assert.strictEqual(calls.length, 1);
+  assert.match(calls[0].url, /sls\.g2g\.com\/user\/refresh_access$/);
+});
+
+/* ---------------------- 2. cookies G2G sends back ------------------------ */
+
+test("a successful renewal folds Set-Cookie back in: replaced, added and expired cookies", async () => {
+  const { mp, g2g } = loadG2G({
+    keys: { cookie: COOKIE },
+    respond: () =>
+      okBody(
+        { accessToken: FRESH_TOKEN },
+        {
+          "set-cookie": [
+            "G2GSSRSESID=ssr-2; Domain=.g2g.com; Path=/; HttpOnly; Secure",
+            "refresh_token=5700688.rt-rotated; Domain=.g2g.com; Path=/",
+            "NEWONE=n1; Path=/",
+            "S3RM=; Max-Age=0; Domain=.g2g.com; Path=/",
+            "S3ID=old; Expires=Thu, 01 Jan 1970 00:00:00 GMT",
+          ],
+        },
+      ),
+  });
+
+  await mp.g2gRefreshAccess();
+  const jar = new Map(g2g().cookie.split("; ").map((p) => p.split("=")));
+  assert.strictEqual(jar.get("G2GSSRSESID"), "ssr-2");
+  assert.strictEqual(jar.get("refresh_token"), "5700688.rt-rotated");
+  assert.strictEqual(jar.get("NEWONE"), "n1");
+  assert.ok(!jar.has("S3RM"), "Max-Age=0 removes the cookie");
+  assert.ok(!jar.has("S3ID"), "an expired cookie is removed");
+  assert.strictEqual(jar.get("G2GSESID_V4"), "v4-1", "untouched cookies stay");
+  // The trio follows the cookie line, so the fallback path and `configured`
+  // never point at a session the cookie line has already moved past.
+  assert.strictEqual(g2g().refreshToken, "5700688.rt-rotated");
+  assert.strictEqual(g2g().activeDeviceToken, "adt-cookie");
+  assert.strictEqual(g2g().accessToken, FRESH_TOKEN);
+});
+
+/* ------------------------ 3. a refused session -------------------------- */
+
+test("a refused cookie session is the 440 sentinel, keeps the stored line and cools down", async (t) => {
+  let now = 1_800_000_000_000;
+  t.mock.method(Date, "now", () => now);
+  const { mp, calls, g2g } = loadG2G({
+    keys: { cookie: COOKIE },
+    respond: (c) => {
+      if (isAuth(c)) {
+        const e = httpError(401, { code: 4001, messages: [{ text: "Unauthorized" }], payload: {} });
+        e.response.headers = {
+          "set-cookie": [
+            "refresh_token=; Max-Age=0; Domain=.g2g.com; Path=/",
+            "G2GSSRSESID=; Max-Age=0; Domain=.g2g.com; Path=/; HttpOnly",
+          ],
+        };
+        throw e;
+      }
+      return okBody({});
+    },
+  });
+
+  await assert.rejects(mp.g2gRefreshAccess(), (err) => {
+    assert.strictEqual(err.status, 440);
+    assert.match(err.message, /^G2G refresh failed \(HTTP 440\).*Sign in.*cookie line.*Marketplace keys > G2G/);
+    return true;
+  });
+  // The logout Set-Cookie of a refused session must never wipe what is stored.
+  assert.strictEqual(g2g().cookie, COOKIE);
+  assert.strictEqual(g2g().refreshToken, "rt-original");
+
+  // Inside the cooldown nothing goes out.
+  await assert.rejects(mp.g2gRefreshAccess(), { status: 440 });
+  assert.strictEqual(calls.filter(isAuth).length, 1);
+
+  // A new paste is tried at once, cooldown or not.
+  await mp.setKeys("g2g", { cookie: COOKIE.replace("ssr-1", "ssr-9") });
+  await assert.rejects(mp.g2gRefreshAccess(), { status: 440 });
+  assert.strictEqual(calls.filter(isAuth).length, 2);
+
+  now += 11 * 60 * 1000;
+  await assert.rejects(mp.g2gRefreshAccess(), { status: 440 });
+  assert.strictEqual(calls.filter(isAuth).length, 3);
+});
+
+test("a 200 that says code 4001 in-band is treated as the same dead session", async () => {
+  const { mp } = loadG2G({
+    keys: { cookie: COOKIE },
+    respond: () => ({ data: { code: 4001, messages: [{ text: "Unauthorized" }], payload: {} } }),
+  });
+  await assert.rejects(mp.g2gRefreshAccess(), { status: 440 });
+});
+
+/* -------------------- 4. seller calls on top of it ----------------------- */
+
+test("a seller call with a stale token renews via the cookie line and retries with the raw token", async () => {
+  const { mp, calls } = loadG2G({
+    keys: { cookie: COOKIE },
+    respond: (c) => {
+      if (isAuth(c)) return okBody({ accessToken: FRESH_TOKEN });
+      if (c.headers.authorization === STALE_TOKEN) throw httpError(401, { message: "Unauthorized" });
+      return okBody({ preparing: 2, delivering: 1 });
+    },
+  });
+
+  const r = await mp.g2gTest();
+  assert.match(r.detail, /Connected as seller 5700688/);
+  const seller = calls.filter((c) => !isAuth(c));
+  assert.strictEqual(seller.length, 2);
+  assert.strictEqual(seller[1].headers.authorization, FRESH_TOKEN, "raw token, no Bearer");
+  assert.strictEqual(calls.filter(isAuth).length, 1);
+});
+
+test("the refresher renews a near-expiry token with only a cookie line stored", async () => {
+  const { mp, calls } = loadG2G({
+    keys: { cookie: COOKIE, refreshToken: "" },
+    respond: () => okBody({ accessToken: FRESH_TOKEN }),
+  });
+  assert.strictEqual(await mp.g2gEnsureFreshToken(), true);
+  assert.strictEqual(calls.filter(isAuth).length, 1);
+});
+
+/* ------------------------- 5. what a paste stores ------------------------ */
+
+test("pasting the cookie line alone fills the seller id and the trio", async () => {
+  const { mp, g2g } = loadG2G({
+    keys: { userId: "", refreshToken: "", activeDeviceToken: "", accessToken: "" },
+  });
+  assert.strictEqual(mp.keyStatus().g2g.configured, false);
+
+  await mp.setKeys("g2g", { cookie: "cookie: " + COOKIE.replace(/; /g, ";\n ") + "\n" });
+
+  assert.strictEqual(g2g().cookie, COOKIE, "prefix and line breaks are cleaned up");
+  assert.strictEqual(g2g().userId, SELLER);
+  assert.strictEqual(g2g().refreshToken, "5700688.rt-cookie");
+  assert.strictEqual(g2g().activeDeviceToken, "adt-cookie");
+  assert.strictEqual(g2g().longLivedToken, "llt-cookie");
+  const st = mp.keyStatus().g2g;
+  assert.strictEqual(st.configured, true);
+  assert.ok(st.fields.cookie, "the masked cookie is shown as saved");
+  assert.ok(!st.fields.cookie.includes("rt-cookie"), "only a masked value leaves the server");
+});
+
+test("values typed in their own boxes win over the ones read from the cookie line", async () => {
+  const { mp, g2g } = loadG2G();
+  await mp.setKeys("g2g", { cookie: COOKIE, userId: "123", activeDeviceToken: "typed-adt" });
+  assert.strictEqual(g2g().userId, "123");
+  assert.strictEqual(g2g().activeDeviceToken, "typed-adt");
+  assert.strictEqual(g2g().refreshToken, "5700688.rt-cookie");
+});
+
+test("a cookie-editor JSON export is turned into a header, other domains dropped", () => {
+  const { mp } = loadG2G();
+  const json = JSON.stringify([
+    { name: "refresh_token", value: "5700688.x", domain: ".g2g.com" },
+    { name: "G2GSSRSESID", value: "s", domain: "www.g2g.com" },
+    { name: "_ga", value: "tracker", domain: ".google.com" },
+  ]);
+  assert.strictEqual(mp.g2gNormalizeCookie(json), "refresh_token=5700688.x; G2GSSRSESID=s");
+  assert.strictEqual(mp.g2gNormalizeCookie('"a=1; b=2"'), "a=1; b=2");
+});

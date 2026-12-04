@@ -65,7 +65,15 @@ const OPTIONAL_FIELDS = {
   // supplied, ignored if not.
   // long_lived_token is genuinely optional: a session that was never
   // "remember me"-d does not have one, and /user/refresh_access works without.
-  g2g: ["accessToken", "longLivedToken"],
+  //
+  // `cookie` is the whole Cookie header of a signed-in www.g2g.com request.
+  // Since G2G's new website (~2026-12-01) the session also lives in G2GSSRSESID
+  // (HttpOnly), G2GSESID_V4, S3ID and S3RM, and the trio alone is refused by
+  // both /user/refresh_access and the site's own /api/authenticate-user (proved
+  // on prod 2026-12-04). When a cookie is stored, renewal goes through
+  // /api/authenticate-user exactly as the browser does; see g2gExchangeViaCookie.
+  // It stays optional so the old trio path keeps working for a store without one.
+  g2g: ["accessToken", "longLivedToken", "cookie"],
 };
 
 const MARKETPLACES = Object.keys(FIELDS);
@@ -89,6 +97,7 @@ function getKeys(marketplace) {
 
 async function setKeys(marketplace, values) {
   if (!FIELDS[marketplace]) throw new Error("Unknown marketplace");
+  if (marketplace === "g2g") values = g2gWithCookieDerived(values || {});
   const s = loadSettings();
   s.marketplaces = s.marketplaces || {};
   const cur = s.marketplaces[marketplace] || {};
@@ -119,6 +128,11 @@ function keyStatus() {
     for (const f of FIELDS[mp]) {
       fields[f] = mask(keys[f]);
       if (!keys[f]) configured = false;
+    }
+    // Optional fields are shown (masked) so the keys modal can say "saved",
+    // but they never decide `configured`.
+    for (const f of OPTIONAL_FIELDS[mp] || []) {
+      if (keys[f]) fields[f] = mask(keys[f]);
     }
     out[mp] = { configured, fields };
   }
@@ -2931,7 +2945,7 @@ let g2gSessionState;
 function g2gSessionExpired() {
   const err = new Error(
     "G2G refresh failed (HTTP 440): seller session token expired. Sign in to G2G and save the new " +
-      "session under Listings > Marketplace keys > G2G.",
+      "session (the whole cookie line) under Listings > Marketplace keys > G2G.",
   );
   err.__g2g = true;
   err.status = 440;
@@ -2955,7 +2969,7 @@ function g2gCheckSession(keys) {
 // sign-in gets its own state immediately, even during an expiry cooldown.
 async function g2gRefreshAccess() {
   const keys = getKeys("g2g");
-  if (!keys.refreshToken || !keys.userId) {
+  if (!(keys.cookie || keys.refreshToken) || !keys.userId) {
     throw new Error(
       "G2G refresh: no session stored — paste a G2G session once " +
         "(Marketplace keys -> G2G) to enable auto-refresh",
@@ -2963,7 +2977,10 @@ async function g2gRefreshAccess() {
   }
   const state = g2gCheckSession(keys);
   if (!state.pending) {
-    state.pending = g2gExchangeAccess(keys, state).finally(() => {
+    // A stored cookie line is the current G2G login; the bare trio is the
+    // pre-2026-12 one and is only used when no cookie has been pasted.
+    const exchange = keys.cookie ? g2gExchangeViaCookie : g2gExchangeAccess;
+    state.pending = exchange(keys, state).finally(() => {
       state.pending = null;
     });
   }
@@ -3015,11 +3032,170 @@ async function g2gExchangeAccess(keys, state) {
   return access;
 }
 
+// ---- cookie-line session (G2G's new website, ~2026-12-01) ----------------
+//
+// The rebuilt g2g.com (SvelteKit, /marketplace-ssr/) no longer calls
+// /user/refresh_access from the browser. Its auth client POSTs, with no body,
+// to the same-origin route /api/authenticate-user; the browser sends every
+// g2g.com cookie, and the answer is {payload:{accessToken}}. That access token
+// is the same raw JWT the sls.g2g.com seller API has always taken. The client
+// treats 401, 440 and code 4401 as "logged out", and a refused session comes
+// back as HTTP 401 code 4001 with Set-Cookie Max-Age=0 on refresh_token,
+// long_lived_token, G2GSSRSESID, S3ID, S3RM and G2GSESID_V4 (prod, 2026-12-04).
+//
+// Traps:
+//  - Akamai answers 411 to a POST without Content-Length, so send "" as the body.
+//  - Set-Cookie is folded back ONLY after a success. A refused session's
+//    Max-Age=0 lines are the server telling a browser to forget it; applying
+//    them would wipe the stored line, so the next paste would not even show
+//    what had been there.
+const G2G_AUTH_PATH = "/api/authenticate-user";
+const G2G_TRIO_COOKIES = {
+  refresh_token: "refreshToken",
+  active_device_token: "activeDeviceToken",
+  long_lived_token: "longLivedToken",
+};
+
+function g2gCookieJar(str) {
+  const jar = new Map();
+  for (const part of String(str || "").split(/;\s*/)) {
+    const i = part.indexOf("=");
+    if (i < 1) continue;
+    jar.set(part.slice(0, i).trim(), part.slice(i + 1).trim());
+  }
+  return jar;
+}
+
+function g2gJarHeader(jar) {
+  return [...jar.entries()].map(([k, v]) => k + "=" + v).join("; ");
+}
+
+// Turn whatever the operator pasted into a plain "a=1; b=2" Cookie header:
+// a raw header value, the same with a leading "cookie:", text wrapped over
+// several lines or in quotes, or a cookie-editor JSON export (an array of
+// {name, value, domain}) — the owner has pasted that shape before.
+function g2gNormalizeCookie(raw) {
+  let s = String(raw || "").replace(/[\r\n]+/g, " ").trim();
+  if (s.startsWith("[")) {
+    try {
+      const arr = JSON.parse(s);
+      if (Array.isArray(arr)) {
+        return arr
+          .filter((c) => c && c.name && (!c.domain || /g2g\.com$/i.test(String(c.domain))))
+          .map((c) => String(c.name).trim() + "=" + String(c.value == null ? "" : c.value).trim())
+          .join("; ");
+      }
+    } catch {
+      /* not JSON after all — treat it as a header below */
+    }
+  }
+  s = s.replace(/^cookie\s*:\s*/i, "");
+  if (/^(["']).*\1$/.test(s)) s = s.slice(1, -1).trim();
+  return g2gJarHeader(g2gCookieJar(s));
+}
+
+// setKeys hook: a pasted cookie line is normalised, and the trio plus the
+// seller id are read out of it, so pasting the cookie alone is a complete
+// G2G setup (keyStatus `configured`, requireKeys and the refresher all still
+// look at the trio). A value the caller supplied explicitly always wins.
+function g2gWithCookieDerived(values) {
+  if (typeof values.cookie !== "string" || !values.cookie.trim()) return values;
+  const cookie = g2gNormalizeCookie(values.cookie);
+  const out = { ...values, cookie };
+  const jar = g2gCookieJar(cookie);
+  for (const [name, field] of Object.entries(G2G_TRIO_COOKIES)) {
+    const v = jar.get(name);
+    if (v && typeof values[field] !== "string") out[field] = v;
+  }
+  const rt = jar.get("refresh_token") || "";
+  const seller = /^(\d+)\./.exec(rt);
+  if (seller && typeof values.userId !== "string") out.userId = seller[1];
+  return out;
+}
+
+// Fold a SUCCESSFUL response's Set-Cookie into the jar: new values replace old
+// ones, and an emptied / Max-Age=0 / already-expired cookie is removed.
+// Returns true when anything changed (worth persisting).
+function g2gAbsorbCookies(jar, setCookie) {
+  const arr = Array.isArray(setCookie) ? setCookie : setCookie ? [setCookie] : [];
+  let changed = false;
+  for (const line of arr) {
+    const [pair, ...attrs] = String(line).split(";");
+    const i = pair.indexOf("=");
+    if (i < 1) continue;
+    const k = pair.slice(0, i).trim();
+    const v = pair.slice(i + 1).trim();
+    const gone =
+      !v ||
+      attrs.some((a) => {
+        const [an, av] = a.split("=").map((x) => String(x || "").trim());
+        if (/^max-age$/i.test(an)) return Number(av) <= 0;
+        if (/^expires$/i.test(an)) {
+          const t = Date.parse(av);
+          return Number.isFinite(t) && t <= Date.now();
+        }
+        return false;
+      });
+    if (gone) {
+      if (jar.delete(k)) changed = true;
+    } else if (jar.get(k) !== v) {
+      jar.set(k, v);
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+async function g2gExchangeViaCookie(keys, state) {
+  let r;
+  try {
+    r = await axios.post(G2G_WEB + G2G_AUTH_PATH, "", {
+      headers: {
+        Cookie: keys.cookie,
+        Accept: "application/json",
+        "Content-Type": "application/json",
+        Origin: G2G_WEB,
+        Referer: G2G_WEB + "/",
+        "User-Agent": G2G_UA,
+      },
+      timeout: 20000,
+    });
+  } catch (e) {
+    const status = e.response?.status;
+    if (status === 401 || status === 440) {
+      state.retryAt = Date.now() + G2G_EXPIRED_SESSION_RETRY_MS;
+      throw g2gSessionExpired();
+    }
+    g2gError("G2G refresh", e);
+  }
+  const body = (r && r.data) || {};
+  const d = body.payload || body.data || body;
+  const access = d.accessToken || d.access_token;
+  if (!access) {
+    // A 200 that still says "logged out" in-band is the same dead session.
+    if (Number(body.code) === 4001 || Number(body.code) === 4401) {
+      state.retryAt = Date.now() + G2G_EXPIRED_SESSION_RETRY_MS;
+      throw g2gSessionExpired();
+    }
+    throw new Error("G2G refresh: no accessToken in response");
+  }
+  if (g2gSessionFingerprint(getKeys("g2g")) !== state.fingerprint) {
+    throw new Error("G2G refresh failed: session changed during refresh. Retry with the saved session.");
+  }
+  const next = { accessToken: access };
+  const jar = g2gCookieJar(keys.cookie);
+  if (g2gAbsorbCookies(jar, r.headers && r.headers["set-cookie"])) {
+    next.cookie = g2gJarHeader(jar);
+  }
+  await setKeys("g2g", next);
+  return access;
+}
+
 // Refresh proactively when the access token is within `withinMs` of expiry.
 // Returns true if it actually refreshed. Cheap to call often.
 async function g2gEnsureFreshToken(withinMs) {
   const keys = getKeys("g2g");
-  if (!keys.refreshToken) return false;
+  if (!keys.refreshToken && !keys.cookie) return false;
   const margin = Number(withinMs) || 10 * 60 * 1000; // default 10 minutes
   if (keys.accessToken && g2gTokenMsLeft(keys.accessToken) > margin) {
     return false;
@@ -7060,6 +7236,7 @@ module.exports = {
   G2G_ITEMS_SERVICE,
   G2G_STATUS,
   g2gRefreshAccess,
+  g2gNormalizeCookie,
   g2gEnsureFreshToken,
   g2gTokenMsLeft,
   g2gTest,

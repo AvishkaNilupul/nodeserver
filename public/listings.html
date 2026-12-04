@@ -3790,10 +3790,14 @@ Reliable Daily Rewards</textarea
         // Game Items category the drops live in, so the automation drives the
         // seller session instead — the same values the g2g.com app keeps in
         // local storage. The server refreshes them in place from then on.
+        // Since G2G's new website (~2026-12-01) the trio alone is refused; the
+        // whole Cookie line is what keeps the server signed in. The seller id
+        // and the trio are read out of the cookie line when left blank.
         g2g: {
-          userId: "Seller / account ID (numeric)",
-          refreshToken: "refresh_token",
-          activeDeviceToken: "active_device_token",
+          cookie: "Cookie line — the WHOLE cookie header (this is what the server uses now)",
+          userId: "Seller / account ID (numeric) — read from the cookie line if blank",
+          refreshToken: "refresh_token — read from the cookie line if blank",
+          activeDeviceToken: "active_device_token — read from the cookie line if blank",
           longLivedToken: "long_lived_token — OPTIONAL, blank is fine",
           accessToken: "accessToken — OPTIONAL, the server mints its own",
         },
@@ -3815,20 +3819,22 @@ Reliable Daily Rewards</textarea
       // utils/marketplaces.js): blank is a valid answer, so the modal must not
       // read as if something is missing.
       var MP_OPTIONAL_KEYS = {
-        g2g: ["longLivedToken", "accessToken"],
+        g2g: ["userId", "refreshToken", "activeDeviceToken", "longLivedToken", "accessToken"],
       };
       // Where to actually find each credential. One line per paragraph, shown
       // under the marketplace heading in the keys modal.
       var MP_KEY_NOTES = {
         g2g: [
-          "Sign in on g2g.com, then DevTools → Application → Cookies → " +
-            "www.g2g.com and copy refresh_token and active_device_token (plus " +
-            "long_lived_token if it is there). They are also in Local Storage " +
-            "if you prefer. The seller id is the number before the dot in " +
-            "refresh_token, and is shown in the account menu as Account ID.",
+          "Sign in on g2g.com (tick “remember me” if offered), open your Orders " +
+            "page, then DevTools → Network → click any www.g2g.com request → " +
+            "Request Headers → copy the WHOLE value of “cookie” into Cookie line. " +
+            "The Network tab gives every login cookie in one line (including " +
+            "G2GSSRSESID and G2GSESID_V4); picking them one by one is easy to get wrong.",
+          "The seller id, refresh_token and active_device_token are read out of " +
+            "the cookie line, so the other boxes can stay blank. Press Test after " +
+            "saving. Do not sign out of G2G in that browser afterwards.",
           "Do not send these through chat or email — paste them straight into " +
-            "this form. The server refreshes them in place from then on, so " +
-            "this is a one-time step.",
+            "this form. The server renews the session in place from then on.",
           "Separate from these: “Export G2G bulk file” and the G2G catalog " +
             "dropdowns still call the legacy G2G Open API, which needs its own " +
             "API key/secret — this account no longer has one.",
