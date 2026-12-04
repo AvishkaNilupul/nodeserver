@@ -5201,20 +5201,41 @@ async function eldoradoPublish({
   };
   let created;
   try {
-    created = await eldRequest("POST", "/api/v1/item-management/me/offers/item", {
+    // Eldorado moved item offers ~2026-12-01: create is POST me/offers (the old
+    // me/offers/item answers 405). Same {details, augmentedGame} body.
+    created = await eldRequest("POST", ELD_ITEM_OFFERS, {
       data: { details, augmentedGame },
     });
   } catch (e) {
     eldError("Eldorado publish", e);
   }
+  const id = eldCreatedOfferId(created);
   return {
     // `externalId` is the name every other connector returns and the shared
     // publish route reads; `id` is kept for callers that already use it.
-    externalId: created && created.id,
-    id: created && created.id,
-    url: eldoradoOfferUrl(created),
+    externalId: id,
+    id,
+    url: eldoradoOfferUrl(id ? { id } : null),
     raw: created,
   };
+}
+
+// Seller item-offer endpoints (moved by Eldorado ~2026-12-01; the old
+// `/private` read, `/item/{id}/details` edit, `/item` create and `/me/search`
+// list all 404/405 since). pause, resume, price, quantity, DELETE and
+// state-count kept their paths.
+const ELD_ITEM_OFFERS = "/api/v1/item-management/me/offers";
+function eldItemOfferPath(offerId) {
+  return ELD_ITEM_OFFERS + "/" + encodeURIComponent(offerId);
+}
+
+// The new offer's id out of the create answer, whatever wrapper it comes in.
+// A create that succeeded but whose id we cannot read would leave an offer no
+// listing row tracks, and the publishers would make it again next tick.
+function eldCreatedOfferId(created) {
+  if (!created) return undefined;
+  if (typeof created === "string") return created.replace(/"/g, "").trim() || undefined;
+  return created.id || (created.offer && created.offer.id) || created.offerId || undefined;
 }
 
 function eldoradoOfferUrl(offer) {
@@ -5222,13 +5243,11 @@ function eldoradoOfferUrl(offer) {
   return ELD_BASE + "/twitch-drops/i/" + ELD_GAME_ID + "?offerId=" + offer.id;
 }
 
-// Read an offer back. NOTE the endpoint is `/private`; `/details` is PUT-only.
+// Read an offer back: GET me/offers/{id} (was `/private` until ~2026-12-01).
+// Same { offer, … } body, same offer fields.
 async function eldoradoOffer(offerId) {
   try {
-    const r = await eldRequest(
-      "GET",
-      "/api/v1/item-management/me/offers/" + encodeURIComponent(offerId) + "/private",
-    );
+    const r = await eldRequest("GET", eldItemOfferPath(offerId));
     return (r && r.offer) || null;
   } catch (e) {
     eldError("Eldorado offer", e);
@@ -5286,11 +5305,10 @@ async function eldoradoUpdateOffer(offerId, patch = {}) {
   // re-creating it, which is what the publisher scripts do when they treat a
   // closed/expired offer as absent.
   try {
+    // PUT me/offers/{id} (was me/offers/item/{id}/details until ~2026-12-01).
     await eldRequest(
       "PUT",
-      "/api/v1/item-management/me/offers/item/" +
-        encodeURIComponent(offerId) +
-        "/details",
+      eldItemOfferPath(offerId),
       {
         data: {
           details,
@@ -5440,9 +5458,12 @@ async function eldoradoDeleteOffer(offerId) {
 
 async function eldoradoMyListings(pageIndex = 1, pageSize = 50) {
   try {
+    // GET me/offers (was me/offers/me/search until ~2026-12-01). Same
+    // { pageIndex, totalPages, recordCount, pageSize, results } page; each
+    // result is a flat offer.
     return await eldRequest(
       "GET",
-      "/api/v1/item-management/me/offers/me/search?pageIndex=" +
+      ELD_ITEM_OFFERS + "?pageIndex=" +
         (parseInt(pageIndex, 10) || 1) +
         "&pageSize=" +
         (parseInt(pageSize, 10) || 50),
@@ -7077,6 +7098,7 @@ module.exports = {
   eldoradoUpdateOffer,
   eldoradoSetQuantity,
   eldSetQuantityVia,
+  eldCreatedOfferId,
   eldDiscountRefusal,
   eldoradoReprice,
   eldoradoDelist,
