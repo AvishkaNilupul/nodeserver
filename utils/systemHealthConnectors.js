@@ -189,12 +189,8 @@ function callWithBudget(fn, budgetMs) {
 }
 
 // The HTTP status behind an error, wherever the connector happened to leave it.
-// apiError/g2gError/eldError/paError all set `err.status`, but zxError builds a
-// message and drops it — so ZeusX 401s arrive only as axios's own "Request
-// failed with status code 401" text, and eldoradoTest/playerauctionsTest hand
-// back "(HTTP 401)" inside a plain `{ ok: false, detail }` string with no Error
-// at all. Reading all three shapes is what stops a ZeusX auth refusal being
-// filed as a generic failure.
+// Some connectors preserve the status directly, some return an axios error,
+// and others include "(HTTP 401)" in a plain `{ ok: false, detail }` result.
 function httpStatusOf(err) {
   const direct = Number(err && err.status);
   if (Number.isFinite(direct) && direct >= 100 && direct < 600) return direct;
@@ -206,14 +202,13 @@ function httpStatusOf(err) {
   return m ? Number(m[1]) : 0;
 }
 
-// Which of the four buckets a failure belongs in. Only "auth" is the market
-// telling us no; everything else either never reached the market or never
-// asked it anything.
 function classify(err) {
   const status = httpStatusOf(err);
   const code = String((err && err.code) || "").toUpperCase();
   const message = String((err && err.message) || "");
 
+  if (code === "ZEUSX_EDGE_CHALLENGE") return { kind: "challenge", status };
+  if (code === "ZEUSX_INVALID_RESPONSE") return { kind: "invalidResponse", status };
   if (UNCONFIGURED_MESSAGE_RE.test(message)) {
     return { kind: "unconfigured", status };
   }
@@ -369,6 +364,20 @@ function describeOutcome({ market, outcome, err, detail, elapsedMs, live, budget
 
   const { kind, status } = classify(err);
   const message = trim((err && err.message) || "unknown error");
+
+  if (kind === "challenge" || kind === "invalidResponse") {
+    const summary = kind === "challenge"
+      ? "Cloudflare blocked the ZeusX seller API request"
+      : "The ZeusX seller API returned an unexpected response";
+    return connectorCheck(market, {
+      ...base,
+      status: "unknown",
+      severity: severityFor("unknown", kind, live),
+      summary: summary + statusSuffix(status),
+      measured: "Seller session unverified (" + offers + ")",
+      detail: message,
+    });
+  }
 
   if (kind === "unconfigured") {
     return connectorCheck(market, {

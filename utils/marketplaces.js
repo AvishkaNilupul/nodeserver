@@ -4121,8 +4121,8 @@ async function usdRate(currency) {
 // ------------------------------------------------------------------
 // ZeusX (no public API — the seller panel's own JSON endpoints)
 //
-// zeusx.com itself sits behind Cloudflare, but api.zeusx.com answers a plain
-// bearer token (the seller session's access_token). A listing needs the game's
+// The API uses the seller's bearer token. Cloudflare can challenge the request
+// before the API gets to authenticate it. A listing needs the game's
 // "service category base" id plus that base's required attributes, which are
 // per game and are configured under autoFarm.zeusxGames.
 // ------------------------------------------------------------------
@@ -4140,8 +4140,41 @@ function zxHeaders(keys) {
   };
 }
 
+function zxInvalidResponse(what, response, reason) {
+  const err = new Error(what + ": " + reason);
+  err.code = "ZEUSX_INVALID_RESPONSE";
+  err.status = response.status;
+  return err;
+}
+
+function zxPageError(what, response) {
+  if (!response) return null;
+  const headers = response.headers || {};
+  const text = typeof response.data === "string" ? response.data : "";
+  const html =
+    /^text\/html\b/i.test(headers["content-type"] || "") ||
+    /^\s*<(?:!doctype\s+html|html|head|body)\b/i.test(text);
+  if (
+    String(headers["cf-mitigated"] || "").toLowerCase() === "challenge" ||
+    (html && /\/cdn-cgi\/challenge-platform\//i.test(text))
+  ) {
+    const err = new Error(
+      what + ": Cloudflare challenged the server request before ZeusX could authenticate it",
+    );
+    err.code = "ZEUSX_EDGE_CHALLENGE";
+    err.status = response.status;
+    return err;
+  }
+  if (html) return zxInvalidResponse(what, response, "expected ZeusX JSON, received HTML");
+  return null;
+}
+
 function zxError(what, e) {
-  if (e && e.__zeusx) return e;
+  if (e.__zeusx || e.code === "ZEUSX_EDGE_CHALLENGE" || e.code === "ZEUSX_INVALID_RESPONSE") {
+    return e;
+  }
+  const pageError = zxPageError(what, e.response);
+  if (pageError) return pageError;
   const body = e.response && e.response.data;
   const msg =
     (body && body.error && (body.error.description || body.error.message)) ||
@@ -4156,8 +4189,14 @@ function zxError(what, e) {
 }
 
 // The API answers 200 with { isSuccess: false, error } for business failures.
-function zxData(what, r) {
-  const body = r.data || {};
+function zxBody(what, r, allowEmpty = false) {
+  const pageError = zxPageError(what, r);
+  if (pageError) throw pageError;
+  const body = r.data;
+  if (allowEmpty && (body == null || body === "")) return null;
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    throw zxInvalidResponse(what, r, "expected a ZeusX JSON response");
+  }
   if (body.isSuccess === false) {
     const err = body.error || {};
     const out = new Error(
@@ -4167,6 +4206,15 @@ function zxData(what, r) {
     );
     out.__zeusx = true;
     throw out;
+  }
+  return body;
+}
+
+function zxData(what, r, allowEmpty = false) {
+  const body = zxBody(what, r, allowEmpty);
+  if (body === null) return;
+  if (body.data == null && !(allowEmpty && body.isSuccess === true)) {
+    throw zxInvalidResponse(what, r, "missing data in the ZeusX response");
   }
   return body.data;
 }
@@ -4214,19 +4262,19 @@ async function zeusxRefreshAccessToken() {
         timeout: 20000,
       },
     );
-    body = r.data || {};
+    body = zxBody("ZeusX refresh", r);
   } catch (e) {
     throw zxError("ZeusX refresh", e);
-  }
-  if (body.isSuccess === false) {
-    throw new Error(
-      "ZeusX refresh: " + JSON.stringify(body.error || {}).slice(0, 200),
-    );
   }
   const data = body.data || body;
   const access = data.access_token || data.accessToken || data.token;
   const refresh = data.refresh_token || data.refreshToken || keys.refreshToken;
-  if (!access) throw new Error("ZeusX refresh: no access_token in response");
+  if (
+    typeof access !== "string" || !access.trim() ||
+    typeof refresh !== "string" || !refresh.trim()
+  ) {
+    throw new Error("ZeusX refresh: invalid token response");
+  }
   await setKeys("zeusx", { accessToken: access, refreshToken: refresh });
   return access;
 }
@@ -4250,11 +4298,14 @@ async function zeusxTest() {
       headers: zxHeaders(keys),
       timeout: 20000,
     });
-    const me = zxData("ZeusX", r) || {};
+    const me = zxData("ZeusX test", r);
+    const identity = me.username || me.display_name || me.id;
+    if (!(typeof identity === "string" && identity.trim()) && !Number.isFinite(identity)) {
+      throw zxInvalidResponse("ZeusX test", r, "seller identity missing from the response");
+    }
     return {
       ok: true,
-      detail:
-        "Signed in as " + (me.username || me.display_name || me.id || "seller"),
+      detail: "Signed in as " + identity,
     };
   } catch (e) {
     throw zxError("ZeusX test", e);
@@ -4271,7 +4322,11 @@ async function zeusxBaseAttributes(serviceCategoryBaseId) {
         encodeURIComponent(serviceCategoryBaseId),
       { headers: zxHeaders(keys), timeout: 20000 },
     );
-    return zxData("ZeusX attributes", r) || [];
+    const attrs = zxData("ZeusX attributes", r);
+    if (!Array.isArray(attrs)) {
+      throw zxInvalidResponse("ZeusX attributes", r, "expected an attribute list");
+    }
+    return attrs;
   } catch (e) {
     throw zxError("ZeusX attributes", e);
   }
@@ -4662,6 +4717,7 @@ async function zeusxPublish({
     try {
       photos.push(await zeusxUploadPhoto(coverImagePath));
     } catch (e) {
+      if (e.code === "ZEUSX_EDGE_CHALLENGE") throw e;
       console.error("zeusx cover upload failed:", e.message);
     }
   }
@@ -4700,16 +4756,13 @@ async function zeusxPublish({
       { offer },
       { headers: zxHeaders(keys), timeout: 60000 },
     );
-    created = zxData("ZeusX create", r) || {};
+    created = zxData("ZeusX create", r);
   } catch (e) {
     throw zxError("ZeusX create", e);
   }
   const id = created.id || created.offer_id || created.offer_code || "";
   if (!id) {
-    throw new Error(
-      "ZeusX create: no offer id in response: " +
-        JSON.stringify(created).slice(0, 300),
-    );
+    throw new Error("ZeusX create: no offer id in response");
   }
   return {
     externalId: String(id),
@@ -4729,7 +4782,11 @@ async function zeusxOffer(offerId) {
         timeout: 20000,
       },
     );
-    return zxData("ZeusX offer", r) || {};
+    const offer = zxData("ZeusX offer", r);
+    if (typeof offer !== "object" || Array.isArray(offer) || !Object.keys(offer).length) {
+      throw zxInvalidResponse("ZeusX offer", r, "missing offer in the response");
+    }
+    return offer;
   } catch (e) {
     throw zxError("ZeusX offer", e);
   }
@@ -4781,7 +4838,7 @@ async function zeusxUpdateOffer(
       { offer },
       { headers: zxHeaders(keys), timeout: 60000 },
     );
-    return zxData("ZeusX update", r);
+    return zxData("ZeusX update", r, true);
   } catch (e) {
     throw zxError("ZeusX update", e);
   }
@@ -4789,36 +4846,33 @@ async function zeusxUpdateOffer(
 
 // Hiding takes the offer off the storefront and is reversible; cancelling
 // (DELETE) is permanent, so delisting hides.
-async function zeusxDelist(offerId) {
+async function zxSetOfferHidden(offerId, hidden) {
+  const what = hidden ? "ZeusX delist" : "ZeusX relist";
   const keys = requireKeys("zeusx");
-  const current = await zeusxOffer(offerId).catch(() => null);
-  if (current && current.is_hidden) return;
+  const current = await zeusxOffer(offerId);
+  const state = current.is_hidden;
+  if (typeof state !== "boolean" && state !== 0 && state !== 1) {
+    throw new Error(what + ": offer visibility is unknown");
+  }
+  if (Boolean(state) === hidden) return;
   try {
     const r = await axios.put(
       ZX_API + "/offer/" + encodeURIComponent(offerId) + "/toggle-offer-hidden",
       {},
       { headers: zxHeaders(keys), timeout: 20000 },
     );
-    zxData("ZeusX delist", r);
+    zxData(what, r, true);
   } catch (e) {
-    throw zxError("ZeusX delist", e);
+    throw zxError(what, e);
   }
 }
 
-async function zeusxRelist(offerId) {
-  const keys = requireKeys("zeusx");
-  const current = await zeusxOffer(offerId).catch(() => null);
-  if (current && !current.is_hidden) return;
-  try {
-    const r = await axios.put(
-      ZX_API + "/offer/" + encodeURIComponent(offerId) + "/toggle-offer-hidden",
-      {},
-      { headers: zxHeaders(keys), timeout: 20000 },
-    );
-    zxData("ZeusX relist", r);
-  } catch (e) {
-    throw zxError("ZeusX relist", e);
-  }
+function zeusxDelist(offerId) {
+  return zxSetOfferHidden(offerId, true);
+}
+
+function zeusxRelist(offerId) {
+  return zxSetOfferHidden(offerId, false);
 }
 
 async function zeusxMyListings(pageIndex) {
@@ -4830,7 +4884,11 @@ async function zeusxMyListings(pageIndex) {
         (parseInt(pageIndex, 10) || 0),
       { headers: zxHeaders(keys), timeout: 20000 },
     );
-    return zxData("ZeusX listings", r) || { sales: [] };
+    const page = zxData("ZeusX listings", r);
+    const hasRows = Array.isArray(page) ||
+      ["sales", "offers", "items", "results", "data"].some((key) => Array.isArray(page[key]));
+    if (!hasRows) throw zxInvalidResponse("ZeusX listings", r, "expected a sales list");
+    return page;
   } catch (e) {
     throw zxError("ZeusX listings", e);
   }
