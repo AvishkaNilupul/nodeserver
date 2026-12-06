@@ -172,6 +172,12 @@ function readyReason(g, cfg, now) {
   return "";
 }
 
+// The name utils/soop/i18n.js stands in when it knows no name for a game.
+const STAND_IN_NAME_RE = /^\s*(?:game\s*#\s*\d*|other)\s*$/i;
+function isStandInName(s) {
+  return STAND_IN_NAME_RE.test(text(s));
+}
+
 function createPlanner(deps = {}) {
   const models = deps.models || {};
   const CodeStock = () => models.CodeStock || require("../../models/CodeStock");
@@ -402,11 +408,14 @@ function createPlanner(deps = {}) {
   // A game the settings never named, the first time it has a bundle to offer.
   // Its name becomes its title and Eldorado game when it is clean English (it
   // then sells); otherwise it is added switched off and the owner is told once.
+  // A stand-in name ("Game #477", "Other": utils/soop/i18n.js gives one when
+  // SOOP's game list does not know the game) is no name: on 2026-12-06 three
+  // games were on sale titled "Game #441/#473/#477".
   // -> the entry now in the settings (and in this pass's cfg).
   async function registerGame(g, cfg, ctx) {
     const no = text(g.gameNo);
     const sourceWords = Array.isArray(cfg.sourceWords) ? cfg.sourceWords : DEFAULTS.sourceWords;
-    const name = cleanLabel(g.gameName, { sourceWords });
+    const name = isStandInName(g.gameName) ? "" : cleanLabel(g.gameName, { sourceWords });
     const entry = name ? { sell: true, marketGame: name, displayName: name } : { sell: false, marketGame: "", displayName: "" };
     try {
       const c = getConfig();
@@ -419,7 +428,9 @@ function createPlanner(deps = {}) {
     ctx.extra.newGames += 1;
     const msg = name
       ? `New game "${name}" (#${no}) now sells by itself; switch it off in Sales > Settings if it should not`
-      : `New game #${no}${g.gameName ? ` ("${text(g.gameName).slice(0, 60)}")` : ""} has codes but no English name; give it one in Sales > Settings to sell it`;
+      : `New game #${no}${g.gameName && !isStandInName(g.gameName) ? ` ("${text(g.gameName).slice(0, 60)}")` : ""}` +
+        `${g.campaignTitle ? ` (campaign "${text(g.campaignTitle).slice(0, 80)}")` : ""}` +
+        ` has codes but no English name; give it one in Sales > Settings to sell it`;
     let fresh = true;
     try {
       fresh = await getEvents().stamp("new-game:" + no, { kind: "planner", msg });

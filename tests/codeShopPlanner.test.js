@@ -766,6 +766,24 @@ test("sellNewGames: a new game with an English name is added and drafted; a Kore
   assert.equal(sets.length, 2);
 });
 
+test("sellNewGames: a stand-in name (\"Game #477\") is no name: added switched off, never drafted, owner told with the campaign", async () => {
+  await reset();
+  await addSlot({ gameNo: "477", groupKey: "477:15625", gameName: "Game #477", campaignTitle: "[Day 1] Embers Category Drops", nameRaw: "30 Lesser Enhancement Stones", count: 5 });
+  await addSlot({ gameNo: "478", groupKey: "478:1", gameName: "Other", nameRaw: "Gold Crate", count: 5 });
+  const { planner, config, telegram } = setupWith();
+  const res = await planner.run();
+  assert.equal(res.created, 0);
+  assert.equal(res.newGames, 2);
+  assert.deepEqual(await drafts(), []);
+  assert.deepEqual(config.value.games["477"], { sell: false, marketGame: "", displayName: "" });
+  assert.equal(config.value.games["478"].sell, false);
+  const told = telegram.sent.filter((t) => /New game #477/.test(t));
+  assert.equal(told.length, 1);
+  assert.match(told[0], /campaign "\[Day 1\] Embers Category Drops"/);
+  assert.match(told[0], /no English name/);
+  assert.doesNotMatch(told[0], /"Game #477"/);
+});
+
 test("sellNewGames off: a game the settings never named is not read; a game switched off by name never is", async () => {
   await reset();
   await addSlot({ gameNo: "777", groupKey: "777:1", gameName: "Brand New Game", nameRaw: "Gold Crate", count: 5 });
