@@ -62,6 +62,7 @@ function loadG2G({ respond, keys } = {}) {
       params: cfg.params || {},
       body: cfg.data,
       headers: cfg.headers || {},
+      transport: { httpAgent: cfg.httpAgent, httpsAgent: cfg.httpsAgent, proxy: cfg.proxy },
     });
   for (const verb of ["get", "post", "put", "patch", "delete"]) {
     fakeAxios[verb] = async (url, a, b) => {
@@ -72,6 +73,7 @@ function loadG2G({ respond, keys } = {}) {
         params: cfg.params || {},
         body: verb === "get" || verb === "delete" ? undefined : a,
         headers: cfg.headers || {},
+        transport: { httpAgent: cfg.httpAgent, httpsAgent: cfg.httpsAgent, proxy: cfg.proxy },
       });
     };
   }
@@ -299,4 +301,41 @@ test("a cookie-editor JSON export is turned into a header, other domains dropped
   ]);
   assert.strictEqual(mp.g2gNormalizeCookie(json), "refresh_token=5700688.x; G2GSSRSESID=s");
   assert.strictEqual(mp.g2gNormalizeCookie('"a=1; b=2"'), "a=1; b=2");
+});
+
+test('configured login egress applies to renewal while seller order reads stay direct', async () => {
+  const original = process.env.G2G_AUTH_PROXY_URL;
+  process.env.G2G_AUTH_PROXY_URL = 'socks5h://127.0.0.1:1080';
+  try {
+    const { mp, calls } = loadG2G({
+      keys: { cookie: COOKIE },
+      respond: c => isAuth(c)
+        ? okBody({ accessToken: FRESH_TOKEN })
+        : c.headers.authorization === STALE_TOKEN
+          ? Promise.reject(httpError(401, {}))
+          : okBody({ preparing: 0, delivering: 0 }),
+    });
+    await mp.g2gOrderCounts();
+    const auth = calls.find(isAuth);
+    assert.ok(auth.transport.httpsAgent);
+    assert.strictEqual(auth.transport.httpAgent, auth.transport.httpsAgent);
+    assert.strictEqual(auth.transport.proxy, false);
+    assert.ok(calls.filter(c => !isAuth(c)).every(c => !c.transport.httpsAgent));
+  } finally {
+    if (original === undefined) delete process.env.G2G_AUTH_PROXY_URL;
+    else process.env.G2G_AUTH_PROXY_URL = original;
+  }
+});
+
+test('invalid login egress refuses renewal without an unproxied fallback', async () => {
+  const original = process.env.G2G_AUTH_PROXY_URL;
+  process.env.G2G_AUTH_PROXY_URL = 'invalid-proxy-url';
+  try {
+    const { mp, calls } = loadG2G({ keys: { cookie: COOKIE } });
+    await assert.rejects(mp.g2gRefreshAccess(), /proxy configuration is invalid/);
+    assert.strictEqual(calls.length, 0);
+  } finally {
+    if (original === undefined) delete process.env.G2G_AUTH_PROXY_URL;
+    else process.env.G2G_AUTH_PROXY_URL = original;
+  }
 });

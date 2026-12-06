@@ -2941,6 +2941,24 @@ function g2gTokenMsLeft(token) {
 
 const G2G_EXPIRED_SESSION_RETRY_MS = 10 * 60 * 1000;
 let g2gSessionState;
+let g2gAuthProxy;
+
+// G2G can serve a cached SSR access token from another IP while refusing the
+// underlying login renewal there. Use the configured seller-login egress for
+// authentication only; order, offer and chat requests keep their usual route.
+function g2gAuthTransport() {
+  const url = process.env.G2G_AUTH_PROXY_URL;
+  if (!url) return {};
+  if (!g2gAuthProxy || g2gAuthProxy.url !== url) {
+    try {
+      const { SocksProxyAgent } = require("socks-proxy-agent");
+      g2gAuthProxy = { url, agent: new SocksProxyAgent(url) };
+    } catch {
+      throw new Error("G2G authentication proxy configuration is invalid");
+    }
+  }
+  return { httpAgent: g2gAuthProxy.agent, httpsAgent: g2gAuthProxy.agent, proxy: false };
+}
 
 function g2gSessionExpired() {
   const err = new Error(
@@ -2999,6 +3017,7 @@ async function g2gExchangeAccess(keys, state) {
         long_lived_token: keys.longLivedToken || "",
       },
       {
+        ...g2gAuthTransport(),
         headers: {
           "Content-Type": "application/json",
           Origin: G2G_WEB,
@@ -3150,6 +3169,7 @@ async function g2gExchangeViaCookie(keys, state) {
   let r;
   try {
     r = await axios.post(G2G_WEB + G2G_AUTH_PATH, "", {
+      ...g2gAuthTransport(),
       headers: {
         Cookie: keys.cookie,
         Accept: "application/json",
