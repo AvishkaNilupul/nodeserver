@@ -90,7 +90,7 @@ test("REGRESSION: a reserved-but-unsent order retries the send", () => {
     FULFILLER.indexOf("const stock = await pickStock"),
   );
   assert.match(branch, /chat\.canSend\(\)/, "must check whether chat can send now");
-  assert.match(branch, /chat\.sendToBuyer\(/, "must actually retry the send");
+  assert.match(branch, /sendDeliveryMessages\(/, "must resume the verified handover");
   assert.match(branch, /confirmOnG2g\(listing, orderId, mine\.length, "retry-send"\)/);
 });
 
@@ -257,11 +257,11 @@ test("messagedAt is only stamped after a verified send", () => {
   // unverified send is how a paid order looked served while the buyer had
   // nothing.
   const retry = FULFILLER.slice(
-    FULFILLER.indexOf("// Reserved, but nothing has reached the buyer"),
-    FULFILLER.indexOf("const stock = await pickStock"),
+    FULFILLER.indexOf("async function sendDeliveryMessages("),
+    FULFILLER.indexOf("// Resolve the accounts backing one order"),
   );
   const sendAt = retry.indexOf("chat.sendToBuyer(");
-  const stampAt = retry.indexOf("u.messagedAt = sentAt");
+  const stampAt = retry.indexOf("units[i].messagedAt = stamp");
   assert.ok(sendAt > 0 && stampAt > 0, "both should be present");
   assert.ok(sendAt < stampAt, "the send (which throws unless verified) must come first");
 });

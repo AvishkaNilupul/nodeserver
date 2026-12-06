@@ -277,6 +277,53 @@ function buildMessage(order, blocks) {
   return "Order " + order.orderItemId + "\n\n" + body;
 }
 
+// Keep each account intact. A long order is one independently verified message
+// per account, numbered against the original order even on a partial retry.
+function deliveryMessages(order, blocks, { splitAccounts = false } = {}) {
+  const whole = buildMessage(order, blocks);
+  const limit = chat.MAX_MESSAGE_CHARS || 5000;
+  const parts =
+    whole.length <= limit && !splitAccounts
+      ? [{ text: whole, indexes: blocks.map((_, i) => i) }]
+      : blocks.map((block, i) => ({
+          text:
+            "Order " +
+            order.orderItemId +
+            "\n\n=== ACCOUNT " +
+            (i + 1) +
+            " of " +
+            blocks.length +
+            " ===\n\n" +
+            block,
+          indexes: [i],
+        }));
+  if (parts.some((part) => part.text.length > limit)) {
+    throw new Error(
+      "G2G delivery: an individual account handover exceeds 5,000 characters",
+    );
+  }
+  return parts;
+}
+
+async function sendDeliveryMessages(listing, order, blocks) {
+  const units = unitsForOrder(listing, order.orderItemId);
+  if (units.length !== blocks.length)
+    throw new Error("G2G delivery: unit/message count mismatch");
+  // Validate every part before disclosing the first credential.
+  const parts = deliveryMessages(order, blocks, {
+    splitAccounts: units.some((u) => u.messagedAt),
+  });
+  for (const part of parts) {
+    const pending = part.indexes.filter((i) => !units[i].messagedAt);
+    if (!pending.length) continue;
+    await chat.sendToBuyer(order.buyerId, part.text);
+    const stamp = new Date();
+    for (const i of pending) units[i].messagedAt = stamp;
+    listing.markModified("units");
+    await listing.save();
+  }
+}
+
 // Resolve the accounts backing one order, from whichever of the three stock
 // sources this listing uses. Returns {picked:[{login,password,accountId,ledgerId}]}
 // or {error} — never a short shipment: a buyer waiting is recoverable, an
@@ -634,17 +681,12 @@ async function deliverOrder(order, { dryRun }) {
       if (retryOffer && retryBlocks.some((b) => !String(b || "").trim())) {
         return { orderId, error: "delivery text rendered empty for this offer" };
       }
-      const retryMessage = buildMessage(order, retryBlocks);
       try {
         await mp.g2gStartDeliver(orderId).catch(() => {});
         await mp.g2gMarkDelivering(orderId).catch(() => {});
         // Throws unless the message is verifiably IN the channel, so the stamp
         // below can only ever follow a delivery that really happened.
-        await chat.sendToBuyer(order.buyerId, retryMessage);
-        const sentAt = new Date();
-        for (const u of mine) u.messagedAt = sentAt;
-        listing.markModified("units");
-        await listing.save();
+        await sendDeliveryMessages(listing, order, retryBlocks);
         await markNoclaimSold(listing, order, mine);
         return await confirmOnG2g(listing, orderId, mine.length, "retry-send");
       } catch (e) {
@@ -838,7 +880,7 @@ async function deliverOrder(order, { dryRun }) {
 
   let handedOver = "sendbird";
   try {
-    await chat.sendToBuyer(order.buyerId, message);
+    await sendDeliveryMessages(listing, order, blocks);
   } catch (e) {
     // `__g2gChatDropped` means the SDK accepted the message and G2G silently
     // binned it — its moderation blocks credential-shaped text in chat, which is
@@ -1847,6 +1889,8 @@ module.exports = {
   start,
   g2gDeliveryCode,
   buildMessage,
+  deliveryMessages,
+  sendDeliveryMessages,
   undeliveredUnits,
   unitsForOrder,
   pickStock,

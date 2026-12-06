@@ -27,6 +27,7 @@
 const mp = require("./marketplaces");
 
 const G2G_SENDBIRD_APP_ID = "34201740-152E-401E-AD8F-5C72EEABA386";
+const MAX_MESSAGE_CHARS = 5000;
 
 // The SendBird SDK is a BROWSER library: it opens its realtime connection with
 // a bare `new WebSocket(...)` off the global. Node only exposes a global
@@ -185,6 +186,10 @@ async function sendToBuyer(buyerId, text, { dryRun } = {}) {
   if (!buyer) throw new Error("G2G chat: no buyer id");
   const body = String(text || "");
   if (!body.trim()) throw new Error("G2G chat: refusing to send an empty message");
+
+  if (body.length > MAX_MESSAGE_CHARS) {
+    throw new Error("G2G chat: message exceeds the 5,000-character limit; split the handover before sending");
+  }
 
   if (dryRun) {
     return { dryRun: true, buyerId: buyer, chars: body.length };
@@ -349,6 +354,7 @@ async function sendToBuyer(buyerId, text, { dryRun } = {}) {
 }
 
 module.exports = {
+  MAX_MESSAGE_CHARS,
   G2G_SENDBIRD_APP_ID,
   chatSessionToken,
   sdkAvailable,

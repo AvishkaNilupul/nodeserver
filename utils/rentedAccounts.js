@@ -29,14 +29,28 @@ function lower(v) {
 
 async function loadIndex() {
   const RenterAccount = require("../models/RenterAccount");
-  const rows = await RenterAccount.find({}, { clientSecret: 1, login: 1 }).lean();
+  const rows = await RenterAccount.find(
+    {},
+    { clientSecret: 1, login: 1 },
+  ).lean();
+  // Removing a renter inventory row does not return its pool account. Keep
+  // an unresolved rental claim excluded until the pool records a handback.
+  const AvailableAccount = require("../models/AvailableAccount");
+  const held = await AvailableAccount.find(
+    { status: "claimed", claimedNote: /^rented to\b/i },
+    { clientSecret: 1, username: 1 },
+  ).lean();
   const secrets = new Set();
   const logins = new Set();
   for (const r of rows || []) {
     if (r.clientSecret) secrets.add(String(r.clientSecret));
     if (r.login) logins.add(lower(r.login));
   }
-  return { secrets, logins, size: (rows || []).length };
+  for (const r of held || []) {
+    if (r.clientSecret) secrets.add(String(r.clientSecret));
+    if (r.username) logins.add(lower(r.username));
+  }
+  return { secrets, logins, size: (rows || []).length + (held || []).length };
 }
 
 // { secrets:Set, logins:Set } of every account in a renter stack.
