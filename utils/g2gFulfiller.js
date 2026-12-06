@@ -28,7 +28,12 @@ const mp = require("./marketplaces");
 const chat = require("./g2gChat");
 const eld = require("./eldoradoFulfiller");
 const farmService = require("./g2gFarmService");
-const { packSizeOf, accountsForUnits, packsFor, packMismatch } = require("./bulkPacks/packMath");
+const {
+  packSizeOf,
+  accountsForUnits,
+  packsFor,
+  packMismatch,
+} = require("./bulkPacks/packMath");
 
 // Distinct from every other platform's tag so one account can never be handed
 // out twice across marketplaces. Must be listed in utils/marketClaimTags.js.
@@ -84,12 +89,125 @@ const shouted = new Set();
 // Orders we have already asked the owner to confirm on G2G after a verified
 // chat send (see alertSentAwaitingConfirm).
 const confirmAsked = new Set();
-const operatorNotices = new Set();
 
-function notify(text) {
-  return require("./telegram")
-    .sendTelegram(text)
-    .catch(() => {});
+async function notify(text) {
+  const result = await require("./telegram").sendTelegram(text);
+  if (!result || !(Number(result.sent) > 0))
+    throw new Error("Telegram did not deliver the operator notice");
+  return result;
+}
+
+// Reject corrupt or contradictory marketplace quantities before touching stock.
+function orderQuantities(order) {
+  const integer = (value, name, fallback) => {
+    const n =
+      value == null
+        ? fallback
+        : typeof value === "boolean" || String(value).trim() === ""
+          ? NaN
+          : Number(value);
+    if (!Number.isSafeInteger(n) || n < 0)
+      throw new Error("G2G invalid " + name + " quantity");
+    return n;
+  };
+  const purchased = integer(order.purchasedQty, "purchased", NaN);
+  const delivered = integer(order.deliveredQty, "delivered", 0);
+  const refunded = integer(
+    order.refundedQty ?? order.raw?.refunded_qty,
+    "refunded",
+    0,
+  );
+  if (!purchased || delivered > purchased || refunded > purchased)
+    throw new Error(
+      "G2G contradictory order quantities; operator review required",
+    );
+  return { purchased, delivered, refunded, target: purchased - refunded };
+}
+
+// The external baseline is fixed before the first claim. Remote quantity alone
+// never identifies WHICH locally reserved credentials a human handed over.
+async function reconcileDeliveryAllocation(listing, order, mine, dryRun) {
+  const q = orderQuantities(order);
+  const canonical = String(order.orderItemId).replace(/-R\d+$/i, "");
+  const escaped = canonical.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const aliases = new RegExp("^" + escaped + "(?:-R\\d+)?$", "i");
+  if (
+    (listing.units || []).some(
+      (u) =>
+        u.orderId !== String(order.orderItemId) &&
+        aliases.test(String(u.orderId || "")),
+    )
+  )
+    throw new Error(
+      "G2G order has supplemental reservations; operator review required",
+    );
+  const other = await MarketplaceListing.findOne({
+    marketplace: "g2g",
+    _id: { $ne: listing._id },
+    "units.orderId": aliases,
+  });
+  if (other && String(other._id) !== String(listing._id))
+    throw new Error(
+      "G2G order has reservations on another listing; operator review required",
+    );
+  let progress = (listing.g2gOrderProgress || []).find(
+    (p) => p.orderId === String(order.orderItemId),
+  );
+  if (progress) {
+    if (
+      progress.purchasedQty !== q.purchased ||
+      progress.refundedQty !== q.refunded ||
+      progress.initialDeliveredQty > q.delivered
+    )
+      throw new Error(
+        "G2G order quantities changed after allocation; operator review required",
+      );
+  } else {
+    if (
+      mine.length &&
+      (mine.length !== accountsForOrder(listing, q.target) ||
+        accountsForOrder(listing, q.delivered) >
+          mine.filter((u) => u.messagedAt).length)
+    )
+      throw new Error(
+        "G2G delivered quantity cannot be mapped to reserved identities; operator review required",
+      );
+    progress = {
+      orderId: String(order.orderItemId),
+      purchasedQty: q.purchased,
+      refundedQty: q.refunded,
+      initialDeliveredQty: mine.length ? 0 : q.delivered,
+      recordedAt: new Date(),
+    };
+    if (!dryRun) {
+      listing.g2gOrderProgress = (listing.g2gOrderProgress || []).concat(
+        progress,
+      );
+      listing.markModified("g2gOrderProgress");
+      await listing.save();
+    }
+  }
+  const allocated = accountsForOrder(
+    listing,
+    q.target - progress.initialDeliveredQty,
+  );
+  if (mine.length && mine.length !== allocated)
+    throw new Error(
+      "G2G reserved quantity does not match the outstanding allocation; operator review required",
+    );
+  if (
+    mine.length &&
+    mine.filter((u) => !u.messagedAt).length >
+      accountsForOrder(listing, q.target - q.delivered)
+  )
+    throw new Error(
+      "G2G external handover cannot be mapped to outstanding identities; operator review required",
+    );
+  if (!mine.length && q.delivered !== progress.initialDeliveredQty)
+    throw new Error(
+      "G2G delivered quantity changed before reservation; operator review required",
+    );
+  return { ...q, baseline: progress.initialDeliveredQty, allocated };
 }
 
 // Units on a listing that have been reserved but not yet confirmed to G2G.
@@ -206,7 +324,9 @@ async function markNoclaimSold(listing, order, units) {
     const n = packSizeOf(listing);
     const priceUsd =
       usd && Number(order.amount) > 0
-        ? Math.round((Number(order.amount) / accountsForOrder(listing, qty)) * 100) / 100
+        ? Math.round(
+            (Number(order.amount) / accountsForOrder(listing, qty)) * 100,
+          ) / 100
         : n > 1
           ? Math.round(((Number(listing.price) || 0) / n) * 100) / 100
           : Number(listing.price) || 0;
@@ -248,7 +368,9 @@ async function confirmOnG2g(listing, orderId, accounts, source) {
       source,
       detail:
         "the account IS in the buyer's chat, but G2G refused the delivered " +
-        "count (" + e.message + ")",
+        "count (" +
+        e.message +
+        ")",
     };
   }
   const now = new Date();
@@ -268,7 +390,9 @@ function buildMessage(order, blocks) {
   const body =
     qty > 1
       ? blocks
-          .map((b, i) => "=== ACCOUNT " + (i + 1) + " of " + qty + " ===\n\n" + b)
+          .map(
+            (b, i) => "=== ACCOUNT " + (i + 1) + " of " + qty + " ===\n\n" + b,
+          )
           .join("\n\n")
       : blocks[0];
   return "Order " + order.orderItemId + "\n\n" + body;
@@ -276,77 +400,153 @@ function buildMessage(order, blocks) {
 
 // Keep each account intact. A long order is one independently verified message
 // per account, numbered against the original order even on a partial retry.
-function deliveryMessages(order, blocks, { splitAccounts = false, maxChars = chat.MAX_MESSAGE_CHARS || 5000 } = {}) {
-  const whole = buildMessage(order, blocks);
+function deliveryMessages(
+  order,
+  blocks,
+  {
+    maxChars = chat.MAX_MESSAGE_CHARS || 5000,
+    offset = 0,
+    total = offset + blocks.length,
+  } = {},
+) {
   const limit = Math.min(maxChars, chat.MAX_MESSAGE_CHARS || 5000);
-  const indexes = blocks.map((block, i) => block == null ? null : i).filter((i) => i !== null);
-  const parts =
-    whole.length <= limit && !splitAccounts && indexes.length === blocks.length
-      ? [{ text: whole, indexes: blocks.map((_, i) => i) }]
-      : indexes.map((i) => ({
-          text:
-            "Order " +
-            order.orderItemId +
-            "\n\n=== ACCOUNT " +
-            (i + 1) +
-            " of " +
-            blocks.length +
-            " ===\n\n" +
-            blocks[i],
-          indexes: [i],
-        }));
-  if (parts.some((part) => part.text.length > limit)) {
+  const parts = blocks.flatMap((block, i) =>
+    block == null
+      ? []
+      : [
+          {
+            text:
+              "Order " +
+              order.orderItemId +
+              "\n\n=== ACCOUNT " +
+              (offset + i + 1) +
+              " of " +
+              total +
+              " ===\n\n" +
+              block,
+            indexes: [i],
+            ordinal: offset + i + 1,
+            total,
+          },
+        ],
+  );
+  if (parts.some((part) => part.text.length > limit))
     throw new Error(
-      "G2G delivery: an individual account handover exceeds 5,000 characters",
+      "G2G delivery: an individual account handover exceeds the message limit",
     );
-  }
   return parts;
 }
 
-async function sendDeliveryMessages(listing, order, blocks) {
+async function plannedMessages(listing, order, blocks, { maxChars } = {}) {
   const units = unitsForOrder(listing, order.orderItemId);
   if (units.length !== blocks.length)
     throw new Error("G2G delivery: unit/message count mismatch");
-  // Validate every part before disclosing the first credential.
-  if (units.some((u, i) => !u.messagedAt && !String(blocks[i] || "").trim())) {
+  if (units.some((u, i) => !u.messagedAt && !String(blocks[i] || "").trim()))
     throw new Error("G2G delivery: outstanding account has no handover text");
-  }
-  const parts = deliveryMessages(order, blocks.map((b, i) => units[i].messagedAt ? null : b), {
-    splitAccounts: units.some((u) => u.messagedAt),
-  });
+  const progress = (listing.g2gOrderProgress || []).find(
+    (p) => p.orderId === String(order.orderItemId),
+  );
+  const offset = progress
+    ? accountsForOrder(listing, progress.initialDeliveredQty)
+    : 0;
+  const total = progress
+    ? accountsForOrder(listing, progress.purchasedQty - progress.refundedQty)
+    : offset + units.length;
+  const parts = deliveryMessages(
+    order,
+    blocks.map((b, i) => (units[i].messagedAt ? null : b)),
+    { maxChars, offset, total },
+  );
+  let changed = false;
   for (const part of parts) {
-    const pending = part.indexes.filter((i) => !units[i].messagedAt);
-    if (!pending.length) continue;
-    await chat.sendToBuyer(order.buyerId, part.text);
-    const stamp = new Date();
-    for (const i of pending) units[i].messagedAt = stamp;
+    const u = units[part.indexes[0]];
+    const hash = require("crypto")
+      .createHash("sha256")
+      .update(part.text)
+      .digest("hex");
+    if (
+      u.g2gHandoverHash &&
+      (u.g2gHandoverHash !== hash ||
+        u.g2gHandoverVersion !== 1 ||
+        u.g2gHandoverOrdinal !== part.ordinal ||
+        u.g2gHandoverTotal !== part.total)
+    )
+      throw new Error(
+        "G2G handover changed after preparation; operator review required",
+      );
+    if (!u.g2gHandoverHash) {
+      u.g2gHandoverVersion = 1;
+      u.g2gHandoverOrdinal = part.ordinal;
+      u.g2gHandoverTotal = part.total;
+      u.g2gHandoverHash = hash;
+      // Include earlier manual pastes of legacy reservations in the scan.
+      u.g2gHandoverCreatedAt = u.addedAt || new Date();
+      changed = true;
+    }
+  }
+  if (changed) {
+    listing.markModified("units");
+    await listing.save();
+  }
+  return { units, parts };
+}
+
+async function sendDeliveryMessages(listing, order, blocks) {
+  const { units, parts } = await plannedMessages(listing, order, blocks);
+  for (const part of parts) {
+    const u = units[part.indexes[0]];
+    if (u.messagedAt) continue;
+    await chat.sendToBuyer(order.buyerId, part.text, {
+      since: u.g2gHandoverCreatedAt,
+      beforeSend: () =>
+        require("./g2gDeliveryOwnership").assertOutstandingOwnership(
+          listing,
+          u,
+          String(order.orderItemId),
+        ),
+    });
+    u.messagedAt = new Date();
     listing.markModified("units");
     await listing.save();
   }
 }
 
 async function operatorHandover(listing, order, blocks) {
-  const mine = unitsForOrder(listing, order.orderItemId);
+  const { units: mine, parts } = await plannedMessages(listing, order, blocks);
   const pending = mine.filter((u) => !u.messagedAt).length;
   if (!pending) return 0;
-  const intro = "G2G order " + order.orderItemId + ": " + pending + " of " +
-    mine.length + " accounts still need handing over. " +
-    "Do not resend the " + (mine.length - pending) + " already sent.\n\n";
-  // Leave room for Telegram's own 4,096-character envelope. Each payload is
-  // also a complete G2G-safe account message, with its original ordinal.
-  let parts;
-  try {
-    parts = deliveryMessages(order, blocks.map((b, i) => mine[i].messagedAt ? null : b),
-      { splitAccounts: true, maxChars: 3500 });
-  } catch {
-    await notify(intro + "The handover text is too long for this alert. Open the reserved accounts for this order in Listings and send only the outstanding accounts.");
-    return pending;
-  }
+  const intro =
+    "G2G order " +
+    order.orderItemId +
+    ": " +
+    pending +
+    " of " +
+    mine.length +
+    " reserved accounts still need handing over. Send only the outstanding numbered accounts.\n\n";
   for (const part of parts) {
-    const key = require("crypto").createHash("sha256").update(intro + part.text).digest("hex");
-    if (operatorNotices.has(key)) continue;
-    await require("./telegram").sendTelegram(intro + "Paste this outstanding account into the buyer's G2G chat; mark the order delivered after all remaining accounts are handed over.\n\n" + part.text);
-    operatorNotices.add(key);
+    const u = mine[part.indexes[0]];
+    if (u.g2gOperatorNotifiedAt) continue;
+    if (part.text.length > 3500) {
+      await notify(
+        intro +
+          "The handover is too long for Telegram. Open this order's reserved accounts in Listings and send only the outstanding accounts.",
+      );
+    } else {
+      await require("./g2gDeliveryOwnership").assertOutstandingOwnership(
+        listing,
+        u,
+        String(order.orderItemId),
+      );
+      await notify(
+        intro +
+          "Paste this account into the buyer's G2G chat; confirm delivered only after every outstanding account reaches the buyer.\n\n" +
+          part.text,
+      );
+    }
+    // Notice acknowledgement is not a buyer handover and must not stamp messagedAt.
+    u.g2gOperatorNotifiedAt = new Date();
+    listing.markModified("units");
+    await listing.save();
   }
   return pending;
 }
@@ -366,7 +566,8 @@ async function pickStock(listing, order, { dryRun }) {
     return {
       error:
         "bulk pack: could not read how many packs this order bought (" +
-        String(order.purchasedQty) + ")",
+        String(order.purchasedQty) +
+        ")",
     };
   }
 
@@ -399,7 +600,10 @@ async function pickStock(listing, order, { dryRun }) {
       // No note on a full pick, so the rehearsal names the accounts it would send.
       const note =
         picked.length < want
-          ? "only " + picked.length + " of " + want +
+          ? "only " +
+            picked.length +
+            " of " +
+            want +
             " free no-claim account(s) hold this bundle"
           : "";
       return { picked, source, note };
@@ -412,7 +616,11 @@ async function pickStock(listing, order, { dryRun }) {
       return {
         error:
           (listing.bulkOfferId ? "bulk pack short: " : "") +
-          "only " + picked.length + " of " + want + " no-claim account(s) " +
+          "only " +
+          picked.length +
+          " of " +
+          want +
+          " no-claim account(s) " +
           "claimed — no free no-claim account holds all " +
           ((listing.requiredDrops || []).length || (set.items || []).length) +
           " advertised item(s)",
@@ -435,9 +643,18 @@ async function pickStock(listing, order, { dryRun }) {
     if (picked.length < qty) {
       return {
         error:
-          "no sellable stock on this by-game " + listing.unclaimedGame + " offer" +
-          (picked.length ? " (" + picked.length + " of " + qty + " account(s) already taken for this order)" : "") +
-          " — " + (shortfall.detail || "by-game offers are retired"),
+          "no sellable stock on this by-game " +
+          listing.unclaimedGame +
+          " offer" +
+          (picked.length
+            ? " (" +
+              picked.length +
+              " of " +
+              qty +
+              " account(s) already taken for this order)"
+            : "") +
+          " — " +
+          (shortfall.detail || "by-game offers are retired"),
       };
     }
     return { picked, source: "unclaimed:" + listing.unclaimedGame };
@@ -463,7 +680,10 @@ async function pickStock(listing, order, { dryRun }) {
       await releaseAccounts(claimed.map((c) => c.accountId)).catch(() => {});
       return {
         error:
-          "only " + claimed.length + " of " + qty +
+          "only " +
+          claimed.length +
+          " of " +
+          qty +
           " accounts still held the full set at delivery time",
       };
     }
@@ -507,7 +727,10 @@ async function pickStock(listing, order, { dryRun }) {
       ).catch(() => {});
       return {
         error:
-          "only " + picked.length + " of " + qty +
+          "only " +
+          picked.length +
+          " of " +
+          qty +
           " supplied account(s) left in this account listing" +
           // A claim of zero can also be the offer's OWN auto-deliver switch,
           // which claimForListing enforces through suppliedStock.deliveryEnabled
@@ -540,7 +763,12 @@ async function pickStock(listing, order, { dryRun }) {
 // that refusal, or "" for every order that may be delivered — which is every
 // order on a row that was never rewritten, and every order placed since.
 function orderPredatesRewrite(listing, order) {
-  if (!listing || !(listing.autoClaimSet && listing.set) || !listing.rebundledAt) return "";
+  if (
+    !listing ||
+    !(listing.autoClaimSet && listing.set) ||
+    !listing.rebundledAt
+  )
+    return "";
   const rewritten = new Date(listing.rebundledAt).getTime();
   if (!Number.isFinite(rewritten)) return "";
   const placed = orderPlacedAt(order);
@@ -551,12 +779,16 @@ function orderPredatesRewrite(listing, order) {
   if (!placed) {
     return (
       "this offer was rewritten to another bundle and the order's time could not be read — check it is for \"" +
-      String(listing.title || "").slice(0, 110) + "\" (the order says \"" + paidFor + "\"), then deliver it by hand"
+      String(listing.title || "").slice(0, 110) +
+      '" (the order says "' +
+      paidFor +
+      '"), then deliver it by hand'
     );
   }
   return (
-    "placed before this offer was rewritten to another bundle — the buyer paid for \"" +
-    paidFor + "\": deliver that by hand, or refund it"
+    'placed before this offer was rewritten to another bundle — the buyer paid for "' +
+    paidFor +
+    '": deliver that by hand, or refund it'
   );
 }
 
@@ -568,7 +800,12 @@ function orderPlacedAt(order) {
   const raw = (order && order.raw) || {};
   const ms = (v) => {
     if (v == null || v === "") return 0;
-    let n = typeof v === "number" ? v : /^\d+(\.\d+)?$/.test(String(v).trim()) ? Number(v) : new Date(v).getTime();
+    let n =
+      typeof v === "number"
+        ? v
+        : /^\d+(\.\d+)?$/.test(String(v).trim())
+          ? Number(v)
+          : new Date(v).getTime();
     if (!Number.isFinite(n) || n <= 0) return 0;
     if (n < 1e11) n *= 1000; // seconds
     return n > 1e12 && n < 4e12 ? n : 0;
@@ -577,7 +814,11 @@ function orderPlacedAt(order) {
     const t = ms(v);
     if (t) return t;
   }
-  for (const id of [order && order.orderItemId, order && order.orderId, raw.order_id]) {
+  for (const id of [
+    order && order.orderItemId,
+    order && order.orderId,
+    raw.order_id,
+  ]) {
     const m = /^(\d{13})/.exec(String(id || ""));
     if (m && ms(m[1])) return ms(m[1]);
   }
@@ -588,7 +829,20 @@ function orderPlacedAt(order) {
 async function deliverOrder(order, { dryRun }) {
   const orderId = String(order.orderItemId || "");
   const offerId = String(order.offerId || "");
-  const qty = Math.max(1, order.purchasedQty || 1);
+  let quantity;
+  try {
+    quantity = orderQuantities(order);
+  } catch (e) {
+    return { orderId, error: e.message };
+  }
+  const status = String(
+    order.status || order.raw?.order_item_status || "",
+  ).toLowerCase();
+  if (/cancel|refund/.test(status))
+    return { orderId, skipped: "cancelled or refunded order" };
+  if (!quantity.target || quantity.delivered >= quantity.target)
+    return { orderId, skipped: "no outstanding paid quantity" };
+  const qty = quantity.target;
 
   const listing = await MarketplaceListing.findOne({
     marketplace: "g2g",
@@ -606,7 +860,9 @@ async function deliverOrder(order, { dryRun }) {
     return {
       orderId,
       error:
-        "bulk pack short: " + packProblem + " — nothing was sent; deliver it by hand",
+        "bulk pack short: " +
+        packProblem +
+        " — nothing was sent; deliver it by hand",
     };
   }
 
@@ -614,51 +870,38 @@ async function deliverOrder(order, { dryRun }) {
   // so the credential must never be re-picked — only the tail of the hand-over
   // can still be outstanding.
   const mine = unitsForOrder(listing, orderId);
+  let allocation;
+  try {
+    allocation = await reconcileDeliveryAllocation(
+      listing,
+      order,
+      mine,
+      dryRun,
+    );
+  } catch (e) {
+    return { orderId, error: e.message };
+  }
   if (mine.length) {
     if (mine.every((u) => u.deliveredAt)) {
       return { orderId, skipped: "already delivered" };
-    }
-    // G2G is the source of truth for whether the buyer has been served. If the
-    // operator completed the hand-over by hand, catch our records up rather
-    // than leaving the units dangling forever.
-    if (order.deliveredQty >= order.purchasedQty) {
-      // A unit the bot never messaged was handed over by a human, so its sale
-      // has not been recorded yet (a bot send records it straight away).
-      const byHand = mine.filter((u) => !u.messagedAt);
-      const now = new Date();
-      for (const u of mine) {
-        if (!u.messagedAt) u.messagedAt = now;
-        if (!u.deliveredAt) u.deliveredAt = now;
-      }
-      listing.markModified("units");
-      await listing.save();
-      await markSuppliedDelivered(listing, orderId);
-      await markNoclaimSold(listing, order, byHand);
-      // In G2G's units: whole packs on a bulk pack row (PACKS-2 §2).
-      return { orderId, delivered: unitsFor(listing, mine.length), source: "confirmed-on-g2g" };
-    }
-    // A bulk pack row reserves an order's whole packs at once (PACKS-2 §2), so
-    // fewer accounts than that under this order id is a short pack: it is never
-    // re-sent or confirmed as if it were whole — it pages, and a human checks
-    // the order. Unreachable through the paths that reserve (they take every
-    // account the order needs, or none); a guard, not a flow.
-    if (packSizeOf(listing) > 1 && mine.length < accountsForOrder(listing, qty)) {
-      return {
-        orderId,
-        error:
-          "bulk pack short: only " + mine.length + " of " +
-          accountsForOrder(listing, qty) + " account(s) are reserved for this " +
-          "order — nothing re-sent or confirmed; check the order by hand",
-      };
     }
     if (mine.every((u) => u.messagedAt)) {
       // The credential really reached the buyer (only the chat send stamps
       // messagedAt), so all that is left is telling G2G the count. A confirm
       // that failed last tick re-confirms here instead of re-sending.
       if (dryRun) {
-        return { orderId, dryRun: true, wouldSend: "confirm only (already sent)" };
+        return {
+          orderId,
+          dryRun: true,
+          wouldSend: "confirm only (already sent)",
+        };
       }
-      return confirmOnG2g(listing, orderId, mine.length, "confirm-only");
+      return confirmOnG2g(
+        listing,
+        orderId,
+        accountsForOrder(listing, qty),
+        "confirm-only",
+      );
     }
     // Reserved, but nothing has reached the buyer. The send lives further down,
     // in the stock-picking path — which this early return skips — so an order
@@ -680,7 +923,11 @@ async function deliverOrder(order, { dryRun }) {
       const retryCreds = listing.noclaimStock
         ? await noclaimCredentialsFor(listing, outstanding, orderId)
         : await credentialsFor(
-            outstanding.map((u) => ({ login: u.login, accountId: u.accountId, ledgerId: u.contentId })),
+            outstanding.map((u) => ({
+              login: u.login,
+              accountId: u.accountId,
+              ledgerId: u.contentId,
+            })),
             { listing, orderId },
           );
       const unreadableRetry = retryCreds.filter((c) => !c.password);
@@ -688,7 +935,8 @@ async function deliverOrder(order, { dryRun }) {
         return {
           orderId,
           error:
-            unreadableRetry.length + " reserved account(s) have no readable " +
+            unreadableRetry.length +
+            " reserved account(s) have no readable " +
             "password — cannot re-send, needs a human",
         };
       }
@@ -700,21 +948,31 @@ async function deliverOrder(order, { dryRun }) {
       if (listing.accountOffer && !retryOffer) {
         return {
           orderId,
-          error: "the listing's AccountOffer is gone — cannot render the hand-over",
+          error:
+            "the listing's AccountOffer is gone — cannot render the hand-over",
         };
       }
       const pendingBlocks = retryCreds.map((c) =>
         deliveryBlock(c, retryOffer, { unclaimed: !!listing.noclaimStock }),
       );
       if (retryOffer && pendingBlocks.some((b) => !String(b || "").trim())) {
-        return { orderId, error: "delivery text rendered empty for this offer" };
+        return {
+          orderId,
+          error: "delivery text rendered empty for this offer",
+        };
       }
       let pendingIndex = 0;
-      const retryBlocks = mine.map((u) => u.messagedAt ? null : pendingBlocks[pendingIndex++]);
+      const retryBlocks = mine.map((u) =>
+        u.messagedAt ? null : pendingBlocks[pendingIndex++],
+      );
       try {
         if (!chat.canSend || !chat.canSend()) {
           const pending = await operatorHandover(listing, order, retryBlocks);
-          return { orderId, pending, detail: "outstanding credentials prepared for the operator" };
+          return {
+            orderId,
+            pending,
+            detail: "outstanding credentials prepared for the operator",
+          };
         }
         await mp.g2gStartDeliver(orderId).catch(() => {});
         await mp.g2gMarkDelivering(orderId).catch(() => {});
@@ -722,7 +980,12 @@ async function deliverOrder(order, { dryRun }) {
         // below can only ever follow a delivery that really happened.
         await sendDeliveryMessages(listing, order, retryBlocks);
         await markNoclaimSold(listing, order, mine);
-        return await confirmOnG2g(listing, orderId, mine.length, "retry-send");
+        return await confirmOnG2g(
+          listing,
+          orderId,
+          accountsForOrder(listing, qty),
+          "retry-send",
+        );
       } catch (e) {
         // Units stay reserved to THIS order, so the next retry goes to the same
         // buyer rather than spending fresh stock. A moderated-away message is
@@ -747,19 +1010,24 @@ async function deliverOrder(order, { dryRun }) {
     return {
       orderId,
       pending: mine.filter((u) => !u.messagedAt).length,
-      detail: "waiting for the operator to hand the credential over in G2G chat",
+      detail:
+        "waiting for the operator to hand the credential over in G2G chat",
     };
   }
 
   // The accounts this order takes: `qty` on an ordinary row, qty × N on a bulk
   // pack row (PACKS-2 §2). G2G itself is only ever told units (confirmOnG2g).
-  const want = accountsForOrder(listing, qty);
+  const want = allocation.allocated;
   // No account is picked for an order that paid for a text this offer no
   // longer carries (see orderPredatesRewrite).
   const oldText = orderPredatesRewrite(listing, order);
   if (oldText) return { orderId, error: oldText };
 
-  const stock = await pickStock(listing, order, { dryRun });
+  const stock = await pickStock(
+    listing,
+    { ...order, purchasedQty: qty - allocation.baseline },
+    { dryRun },
+  );
   if (stock === null) {
     // A bulk pack row (docs/bulk-packs/FIXES-1.md L5) is never a hand-filled
     // listing: no pick there means a PAID order short of free units, and any
@@ -770,7 +1038,9 @@ async function deliverOrder(order, { dryRun }) {
         error:
           "bulk pack short: not enough reserved stock (" +
           undeliveredUnits(listing).filter((u) => !u.orderId).length +
-          " of " + want + ") — restock the offer, then this order will " +
+          " of " +
+          want +
+          ") — restock the offer, then this order will " +
           "deliver on the next tick",
       };
     }
@@ -784,7 +1054,8 @@ async function deliverOrder(order, { dryRun }) {
         error:
           "out of reserved stock: this offer has " +
           (await freshFreeUnits(listing).catch(() => [])).length +
-          " deliverable account(s) (expired ones excluded) and the order needs " + want +
+          " deliverable account(s) (expired ones excluded) and the order needs " +
+          want +
           " — deliver it by hand or refund it",
       };
     }
@@ -794,7 +1065,8 @@ async function deliverOrder(order, { dryRun }) {
     // meant to deliver.
     return {
       orderId,
-      skipped: "manual-delivery listing (no stock source and no reserved units)",
+      skipped:
+        "manual-delivery listing (no stock source and no reserved units)",
     };
   }
   if (stock.error) return { orderId, error: stock.error };
@@ -829,7 +1101,10 @@ async function deliverOrder(order, { dryRun }) {
     return {
       orderId,
       error:
-        "bulk pack: " + unreadable.length + " of " + want +
+        "bulk pack: " +
+        unreadable.length +
+        " of " +
+        want +
         " account(s) had no readable password — not shipped, left for the " +
         "bulk check to retire",
     };
@@ -848,7 +1123,9 @@ async function deliverOrder(order, { dryRun }) {
     return {
       orderId,
       error:
-        unreadable.length + " of " + qty +
+        unreadable.length +
+        " of " +
+        qty +
         " account(s) had no readable password — released, not shipped",
     };
   }
@@ -859,10 +1136,10 @@ async function deliverOrder(order, { dryRun }) {
   // be rendered refuses with its stock handed back rather than shipping
   // boilerplate against an offer that promised something else.
   const releaseSupplied = () =>
-    releaseAccounts(
-      creds.map((c) => c.ledgerId).filter(Boolean),
-      { listing, orderId },
-    ).catch(() => {});
+    releaseAccounts(creds.map((c) => c.ledgerId).filter(Boolean), {
+      listing,
+      orderId,
+    }).catch(() => {});
   const offer = await offerForListing(listing).catch(() => null);
   if (listing.accountOffer && !offer) {
     await releaseSupplied();
@@ -882,7 +1159,8 @@ async function deliverOrder(order, { dryRun }) {
     await releaseSupplied();
     return {
       orderId,
-      error: "delivery text rendered empty for this offer — released, not shipped",
+      error:
+        "delivery text rendered empty for this offer — released, not shipped",
     };
   }
 
@@ -943,7 +1221,8 @@ async function deliverOrder(order, { dryRun }) {
     // complete once G2G itself reports the delivered quantity.
     return {
       orderId,
-      pending: unitsForOrder(listing, orderId).filter((u) => !u.messagedAt).length,
+      pending: unitsForOrder(listing, orderId).filter((u) => !u.messagedAt)
+        .length,
       source: stock.source,
       detail: "credential pushed to the operator for a manual paste",
     };
@@ -958,7 +1237,12 @@ async function deliverOrder(order, { dryRun }) {
   await markNoclaimSold(listing, order, unitsForOrder(listing, orderId));
 
   // `want` accounts went out; confirmOnG2g tells G2G the units (packs).
-  return confirmOnG2g(listing, orderId, want, stock.source);
+  return confirmOnG2g(
+    listing,
+    orderId,
+    accountsForOrder(listing, qty),
+    stock.source,
+  );
 }
 
 // The shape every caller of credentialsFor consumes: the four fields pickStock
@@ -1025,27 +1309,46 @@ async function suppliedCredentialsFor(listing, picked, orderId) {
     // fresh stock if an old ledger row had disappeared.
     const offer = await supplied.offerFor(listing);
     if (!supplied.deliveryEnabled(offer)) return picked.map((p) => unit(p, ""));
-    const rows = await require("../models/SuppliedAccount").find({
-      _id: { $in: picked.map((p) => p.ledgerId || p.contentId).filter(Boolean) },
-      offer: listing.accountOffer, orderId, market: G2G_CLAIM_TAG,
-      status: { $in: ["sold", "fed"] },
-    }).lean();
+    const rows = await require("../models/SuppliedAccount")
+      .find({
+        _id: {
+          $in: picked.map((p) => p.ledgerId || p.contentId).filter(Boolean),
+        },
+        offer: listing.accountOffer,
+        orderId,
+        market: G2G_CLAIM_TAG,
+        status: { $in: ["sold", "fed"] },
+      })
+      .lean();
     const byId = new Map(rows.map((r) => [String(r._id), r]));
     const { decrypt } = require("./secretBox");
     return picked.map((p) => {
       const r = byId.get(String(p.ledgerId || p.contentId || ""));
       if (!r) return unit(p, "");
-      return unit({ login: r.login, accountId: p.accountId, ledgerId: String(r._id),
-        clientSecret: decrypt(r.clientSecret || ""), email: decrypt(r.email || ""), extra: decrypt(r.extra || "") }, decrypt(r.password || ""));
+      return unit(
+        {
+          login: r.login,
+          accountId: p.accountId,
+          ledgerId: String(r._id),
+          clientSecret: decrypt(r.clientSecret || ""),
+          email: decrypt(r.email || ""),
+          extra: decrypt(r.extra || ""),
+        },
+        decrypt(r.password || ""),
+      );
     });
   }
   const reserved = new Set(
     picked.map((p) => String(p.ledgerId || p.contentId || "")).filter(Boolean),
   );
-  const rows = await supplied.claimForListing(listing, unitsForOrder(listing, orderId).length || picked.length, {
-    orderId,
-    market: G2G_CLAIM_TAG,
-  });
+  const rows = await supplied.claimForListing(
+    listing,
+    unitsForOrder(listing, orderId).length || picked.length,
+    {
+      orderId,
+      market: G2G_CLAIM_TAG,
+    },
+  );
   // Resume is meant to hand back exactly the rows this order already holds.
   // Anything else means the reserved row has gone, and quietly shipping a FRESH
   // account against an order that already reserved one gives the buyer two for
@@ -1104,17 +1407,31 @@ async function noclaimCredentialsFor(listing, units, orderId) {
   const DropSet = require("../models/DropSet");
   const set = listing.set ? await DropSet.findById(listing.set).lean() : null;
   if (unitsForOrder(listing, orderId).some((u) => u.messagedAt)) {
-    const rows = set && orderId ? await require("../models/UnclaimedAccount").find({
-      _id: { $in: units.map((u) => u.contentId).filter(Boolean) },
-      source: "noclaim", status: "sold", manualListing: String(listing._id),
-      note: ncs.orderNote(G2G_CLAIM_TAG, orderId),
-    }).lean() : [];
+    const rows =
+      set && orderId
+        ? await require("../models/UnclaimedAccount")
+            .find({
+              _id: { $in: units.map((u) => u.contentId).filter(Boolean) },
+              source: "noclaim",
+              status: "sold",
+              manualListing: String(listing._id),
+              note: ncs.orderNote(G2G_CLAIM_TAG, orderId),
+            })
+            .lean()
+        : [];
     const byId = new Map(rows.map((r) => [String(r._id), r]));
     const out = [];
     for (const u of units) {
       const r = byId.get(String(u.contentId || ""));
-      const cred = r ? await require("./unclaimedAutoList").credentialForLedger(r) : null;
-      out.push(unit({ login: (cred && cred.login) || u.login, ledgerId: u.contentId }, (cred && cred.password) || ""));
+      const cred = r
+        ? await require("./unclaimedAutoList").credentialForLedger(r)
+        : null;
+      out.push(
+        unit(
+          { login: (cred && cred.login) || u.login, ledgerId: u.contentId },
+          (cred && cred.password) || "",
+        ),
+      );
     }
     return out;
   }
@@ -1122,12 +1439,16 @@ async function noclaimCredentialsFor(listing, units, orderId) {
   // would sell a SECOND account to an order that already reserved one.
   const rows =
     set && orderId
-      ? await ncs.claimForSet(set, unitsForOrder(listing, orderId).length || units.length, {
-          market: G2G_CLAIM_TAG,
-          listingId: String(listing._id),
-          orderId,
-          mode: "sold",
-        })
+      ? await ncs.claimForSet(
+          set,
+          unitsForOrder(listing, orderId).length || units.length,
+          {
+            market: G2G_CLAIM_TAG,
+            listingId: String(listing._id),
+            orderId,
+            mode: "sold",
+          },
+        )
       : [];
   const byId = new Map(rows.map((r) => [String(r.ledgerId || ""), r]));
   // Field by field: `units` are Mongoose sub-documents (see unit()).
@@ -1186,7 +1507,7 @@ async function credentialsFor(picked, opts = {}) {
     // A unit's accountId is NOT one thing: a BotAccount id on archive stock, but
     // the POOL account id on a no-claim one. Falling back to the login covers
     // both without the caller having to know which kind it holds.
-    if (!password && p.login) {
+    if (!password && !p.accountId && p.login) {
       const acc = await BotAccount.findOne(
         { login: p.login },
         { credPassword: 1, password: 1 },
@@ -1242,6 +1563,18 @@ async function deliverPendingOrders() {
   for (const order of orders) {
     let r;
     try {
+      // A stale seller sub-status must not route a cancelled purchase into any
+      // product's fulfiller, including account/farm products before bundles.
+      const status = String(
+        order.status || order.raw?.order_item_status || "",
+      ).toLowerCase();
+      if (/^(cancelled|canceled|refunded|completed)$/.test(status)) {
+        results.push({
+          orderId: order.orderItemId,
+          skipped: "terminal marketplace order",
+        });
+        continue;
+      }
       // Two products share this queue. A rent-farm order sells a WINDOW of
       // farming and is fulfilled by provisioning a pool account, not by
       // handing over archive stock — it has no stock source at all, so the
@@ -1270,7 +1603,8 @@ async function deliverPendingOrders() {
     const why =
       r.error ||
       r.skipped ||
-      (r.detail || "reserved, but the credential has not reached the buyer");
+      r.detail ||
+      "reserved, but the credential has not reached the buyer";
     // S3: the Telegram page was the ONLY thing this tick ever said about a paid
     // order it could not ship, and it is skipped entirely in dry run — so an
     // account listing whose delivery switch is off (contract B8) parked in
@@ -1283,8 +1617,11 @@ async function deliverPendingOrders() {
       if (shoutId && !shouted.has(shoutId)) {
         shouted.add(shoutId);
         console.error(
-          "g2g deliver " + shoutId +
-            (r.awaitingConfirm || r.sent ? " SENT in chat, confirm it on G2G: " : " NOT delivered: ") +
+          "g2g deliver " +
+            shoutId +
+            (r.awaitingConfirm || r.sent
+              ? " SENT in chat, confirm it on G2G: "
+              : " NOT delivered: ") +
             why,
         );
       }
@@ -1294,11 +1631,13 @@ async function deliverPendingOrders() {
       // step failed (utils/farmHandover.sentButUnconfirmed) — the buyer is
       // served, so this must never read "cannot ship it".
       if ((r.awaitingConfirm && !r.error) || (r.error && r.sent)) {
-        await alertSentAwaitingConfirm(order, why);
+        await alertSentAwaitingConfirm(order, why).catch((e) =>
+          console.error("g2g operator notice:", e.message),
+        );
       } else {
         await alertUnshippable(order, why, {
           pending: !r.error && !r.skipped && !!r.pending,
-        });
+        }).catch((e) => console.error("g2g operator notice:", e.message));
       }
     }
   }
@@ -1317,13 +1656,14 @@ function alertsOperator(skipReason) {
 async function alertUnshippable(order, why, { pending = false } = {}) {
   const id = String(order.orderItemId || "");
   if (!id || alerted.has(id)) return;
-  alerted.add(id);
   // The two cases need different words, because they need different actions.
   // "Parked" means the stock is already picked and set aside — the operator
   // only has to paste the credential into chat. "Cannot ship" means the bot has
   // no idea what backs the offer and someone must work that out first.
   const head = pending
-    ? "G2G order " + id + " is PAID and waiting for YOU to hand it over in chat.\n\n"
+    ? "G2G order " +
+      id +
+      " is PAID and waiting for YOU to hand it over in chat.\n\n"
     : "G2G order " + id + " is PAID and the bot cannot ship it.\n\n";
   let tail = pending
     ? "The account is already reserved against this order — nothing else will " +
@@ -1346,12 +1686,21 @@ async function alertUnshippable(order, why, { pending = false } = {}) {
   }
   await notify(
     head +
-      String(order.title || "").slice(0, 120) + "\n" +
-      "Buyer id: " + order.buyerId + "   " +
-      order.currency + " " + order.amount + "\n\n" +
-      "Reason: " + why + "\n\n" +
+      String(order.title || "").slice(0, 120) +
+      "\n" +
+      "Buyer id: " +
+      order.buyerId +
+      "   " +
+      order.currency +
+      " " +
+      order.amount +
+      "\n\n" +
+      "Reason: " +
+      why +
+      "\n\n" +
       tail,
   );
+  alerted.add(id);
 }
 
 // The account reached the buyer's chat and only G2G's delivered count is
@@ -1363,17 +1712,26 @@ async function alertUnshippable(order, why, { pending = false } = {}) {
 async function alertSentAwaitingConfirm(order, why) {
   const id = String(order.orderItemId || "");
   if (!id || confirmAsked.has(id)) return;
-  confirmAsked.add(id);
   await notify(
-    "G2G order " + id + ": the account was SENT to the buyer in chat " +
+    "G2G order " +
+      id +
+      ": the account was SENT to the buyer in chat " +
       "(verified in the channel).\n\n" +
-      String(order.title || "").slice(0, 120) + "\n" +
-      "Buyer id: " + order.buyerId + "   " +
-      order.currency + " " + order.amount + "\n\n" +
+      String(order.title || "").slice(0, 120) +
+      "\n" +
+      "Buyer id: " +
+      order.buyerId +
+      "   " +
+      order.currency +
+      " " +
+      order.amount +
+      "\n\n" +
       "Mark it Delivered on the G2G order page — G2G would not take the " +
       "automatic count. Do NOT send another account; this buyer has theirs.\n\n" +
-      "Detail: " + why,
+      "Detail: " +
+      why,
   );
+  confirmAsked.add(id);
 }
 
 // How many units this row could ACTUALLY ship right now. Returns null for
@@ -1429,7 +1787,8 @@ async function realStockFor(row, listedElsewhere) {
 }
 
 function freeUnitCount(row) {
-  return ((row && row.units) || []).filter((u) => !u.orderId && !u.deliveredAt).length;
+  return ((row && row.units) || []).filter((u) => !u.orderId && !u.deliveredAt)
+    .length;
 }
 
 // The free units that can still deliver the row's set: a pre-reserved unit is
@@ -1438,12 +1797,19 @@ function freeUnitCount(row) {
 // left to their own rules and returned as they are. A DB error propagates —
 // syncStock reads a throw as "cannot tell", never as 0.
 async function freshFreeUnits(row) {
-  let free = ((row && row.units) || []).filter((u) => !u.orderId && !u.deliveredAt);
+  let free = ((row && row.units) || []).filter(
+    (u) => !u.orderId && !u.deliveredAt,
+  );
   if (!free.length) return free;
   const renters = require("./rentedAccounts");
   const rented = await renters.rentedIndex({ fresh: true });
-  const heldIds = await renters.rentedAccountIds(free.map((u) => u.accountId).filter(Boolean));
-  free = free.filter((u) => !renters.isRented(rented, u) && !heldIds.has(String(u.accountId || "")));
+  const heldIds = await renters.rentedAccountIds(
+    free.map((u) => u.accountId).filter(Boolean),
+  );
+  free = free.filter(
+    (u) =>
+      !renters.isRented(rented, u) && !heldIds.has(String(u.accountId || "")),
+  );
   if (!free.length || !row.set || row.bulkOfferId) return free;
   return require("./dropReservation").liveUnits(free, row.set);
 }
@@ -1522,7 +1888,10 @@ async function syncStock() {
     // pass's: relisting it over a text its row cannot deliver is the one
     // thing that file's whole order of steps exists to prevent.
     if (EVERGREEN_MARK.test(String(row.lastError || ""))) {
-      changes.push({ offer: row.externalId, skipped: "held by the evergreen pass" });
+      changes.push({
+        offer: row.externalId,
+        skipped: "held by the evergreen pass",
+      });
       continue;
     }
     let real = null;
@@ -1595,7 +1964,10 @@ async function syncStock() {
       !!stillActive.autoPaused !== !!row.autoPaused ||
       EVERGREEN_MARK.test(String(stillActive.lastError || ""))
     ) {
-      changes.push({ offer: row.externalId, skipped: "changed during the pass" });
+      changes.push({
+        offer: row.externalId,
+        skipped: "changed during the pass",
+      });
       continue;
     }
     // A row that sells its own units is counted again from this fresh copy.
@@ -1610,7 +1982,10 @@ async function syncStock() {
       } catch (e) {
         // Cannot tell: leave this offer as it is, and let the rest of the pass
         // (and the evergreen pass after it) run.
-        changes.push({ offer: row.externalId, error: "unit recount: " + e.message });
+        changes.push({
+          offer: row.externalId,
+          error: "unit recount: " + e.message,
+        });
         continue;
       }
     }
@@ -1627,7 +2002,11 @@ async function syncStock() {
           await mp.g2gDelist(row.externalId);
           row.autoPaused = true;
           await row.save();
-          changes.push({ offer: row.externalId, delisted: true, ...(again ? { again: true } : {}) });
+          changes.push({
+            offer: row.externalId,
+            delisted: true,
+            ...(again ? { again: true } : {}),
+          });
         }
       } else {
         const bringBack = !!(row.autoPaused && bulkLive);
@@ -1641,7 +2020,11 @@ async function syncStock() {
             row.autoPaused = false;
             await row.save();
           }
-          changes.push({ offer: row.externalId, set: real, ...(bringBack ? { relisted: true } : {}) });
+          changes.push({
+            offer: row.externalId,
+            set: real,
+            ...(bringBack ? { relisted: true } : {}),
+          });
         }
       }
     } catch (e) {
@@ -1665,20 +2048,37 @@ function reportStockSync(r) {
   const uncounted = changes.filter((c) => c && c.uncounted).length;
   if (set || relisted || delisted) {
     console.log(
-      "g2g stock sync: " + set + " quantity write(s), " + relisted + " relisted, " +
-        delisted + " delisted, of " + r.checked + " offer(s)" +
+      "g2g stock sync: " +
+        set +
+        " quantity write(s), " +
+        relisted +
+        " relisted, " +
+        delisted +
+        " delisted, of " +
+        r.checked +
+        " offer(s)" +
         (uncounted ? " (" + uncounted + " could not be counted)" : ""),
     );
   }
   // Every count failing is a broken read, not an empty shelf: nothing was
   // written, and saying nothing would look exactly like a quiet healthy pass.
   if (uncounted && uncounted === r.checked) {
-    console.error("g2g stock sync: could not count any of " + r.checked + " offer(s) — nothing was written");
+    console.error(
+      "g2g stock sync: could not count any of " +
+        r.checked +
+        " offer(s) — nothing was written",
+    );
   }
   if (failed.length) {
     console.error(
-      "g2g stock sync: " + failed.length + " of " + r.checked + " offer(s) could not be updated — " +
-        failed[0].offer + ": " + failed[0].error +
+      "g2g stock sync: " +
+        failed.length +
+        " of " +
+        r.checked +
+        " offer(s) could not be updated — " +
+        failed[0].offer +
+        ": " +
+        failed[0].error +
         (failed.length > 1 ? " (+" + (failed.length - 1) + " more)" : ""),
     );
   }
@@ -1695,11 +2095,16 @@ async function runEvergreen() {
     // tool (or an earlier switched-on spell) left half done must be put back.
     // A cheap look first, so the module stays unloaded when there is none.
     if ((getAutoFarm() || {}).g2gEvergreen !== true) {
-      const held = await MarketplaceListing.exists({ marketplace: "g2g", status: "active", lastError: EVERGREEN_MARK });
+      const held = await MarketplaceListing.exists({
+        marketplace: "g2g",
+        status: "active",
+        lastError: EVERGREEN_MARK,
+      });
       if (!held) return null;
     }
     const r = await require("./g2gEvergreen").evergreenPass();
-    for (const line of (r && r.log) || []) console.log("g2g evergreen: " + line);
+    for (const line of (r && r.log) || [])
+      console.log("g2g evergreen: " + line);
     return r;
   } catch (e) {
     console.error("g2g evergreen error:", e.message);
@@ -1739,8 +2144,27 @@ function start() {
     6 * 60 * 1000,
     "stock sync",
   );
-  loop(sweepConfirmedFarmOrders, CONFIRM_SWEEP_MS, 4 * 60 * 1000, "farm confirm sweep");
+  loop(
+    sweepConfirmedFarmOrders,
+    CONFIRM_SWEEP_MS,
+    4 * 60 * 1000,
+    "farm confirm sweep",
+  );
   loop(sweepDeliveryProofs, PROOF_SWEEP_MS, 3 * 60 * 1000, "proof sweep");
+  // Sales reconciliation must continue even when proof discovery or the farm
+  // confirmation sweep fails, and also covers orders already carrying proofs.
+  loop(
+    async () => {
+      try {
+        return await require("./g2gSaleReconciliation").reconcileRecordedOrders();
+      } catch (e) {
+        console.error("g2g sale reconciliation:", e.message);
+      }
+    },
+    CONFIRM_SWEEP_MS,
+    4 * 60 * 1000,
+    "sales reconciliation",
+  );
 }
 
 // Rent-farm orders the owner confirmed by hand on G2G leave the pending queue,
@@ -1773,6 +2197,8 @@ async function sweepConfirmedFarmOrders() {
 // PROOF_PAGE_AFTER failures. In-memory state only; after a restart the proof
 // count on G2G is the record.
 const proofState = new Map(); // orderItemId -> { tries, nextAt, done, paged }
+const proofCandidates = new Map();
+const proofDiscovery = new Map(); // status -> continuation across bounded passes
 
 // Epic Games account offers (utils/epicG2g). Loaded lazily and fenced: if that
 // module cannot load, the order falls through to the paths below, whose
@@ -1812,12 +2238,17 @@ async function sentByUs(orderItemId) {
   // An Epic account delivered through the order page's account form.
   const epic = await epicProofFor(orderItemId);
   if (epic) return epic;
-  const listing = await MarketplaceListing.findOne({ marketplace: "g2g", "units.orderId": orderItemId });
+  const listing = await MarketplaceListing.findOne({
+    marketplace: "g2g",
+    "units.orderId": orderItemId,
+  });
   const reserved = listing ? unitsForOrder(listing, orderItemId) : [];
   const units = reserved.filter((u) => u.messagedAt);
   if (reserved.length && reserved.length !== units.length) return null;
   if (units.length) {
-    const sentAt = new Date(Math.min(...units.map((u) => new Date(u.messagedAt).getTime())));
+    const sentAt = new Date(
+      Math.min(...units.map((u) => new Date(u.messagedAt).getTime())),
+    );
     return { listing, units, accounts: units.length, sentAt };
   }
   const FarmServiceOrder = require("../models/FarmServiceOrder");
@@ -1825,7 +2256,13 @@ async function sentByUs(orderItemId) {
     { orderId: "g2g:" + orderItemId, messageSentAt: { $ne: null } },
     { messageSentAt: 1, accounts: 1 },
   ).lean();
-  if (row) return { listing: null, units: [], accounts: (row.accounts || []).length || 1, sentAt: row.messageSentAt };
+  if (row)
+    return {
+      listing: null,
+      units: [],
+      accounts: (row.accounts || []).length || 1,
+      sentAt: row.messageSentAt,
+    };
   return null;
 }
 
@@ -1841,52 +2278,152 @@ async function sweepDeliveryProofs({ now = Date.now() } = {}) {
   const af = getAutoFarm() || {};
   if (!af.g2gAutoDeliver) return { skipped: "g2gAutoDeliver is off" };
   const dryRun = af.g2gDeliverDryRun !== false;
-  const out = { checked: 0, uploaded: 0, stamped: 0, failed: 0, notOurs: 0, already: 0, wouldUpload: 0, evidenceNeeded: [] };
-  const rows = new Map();
+  const out = {
+    checked: 0,
+    uploaded: 0,
+    stamped: 0,
+    failed: 0,
+    notOurs: 0,
+    already: 0,
+    wouldUpload: 0,
+    evidenceNeeded: [],
+  };
+  out.discoveryErrors = [];
   for (const status of PROOF_STATUSES) {
-    let nextKey;
-    const cursors = new Set();
+    let state = proofDiscovery.get(status) || {
+      nextKey: undefined,
+      cursors: new Set(),
+    };
     for (let page = 1; page <= PROOF_PAGES; page++) {
-      const got = await mp.g2gOrders({ pageSize: PROOF_PAGE_SIZE, status, nextKey, pendingProofOnly: true });
-      for (const o of got) rows.set(o.orderItemId, o);
-      nextKey = got.nextKey;
-      if (!nextKey) break;
-      const cursor = JSON.stringify(nextKey);
-      if (cursors.has(cursor)) throw new Error("G2G proofs: repeated pagination cursor");
-      cursors.add(cursor);
-      if (page === PROOF_PAGES) throw new Error("G2G pending-proof pagination exceeded its safety bound");
+      try {
+        const got = await mp.g2gOrders({
+          pageSize: PROOF_PAGE_SIZE,
+          status,
+          nextKey: state.nextKey,
+          pendingProofOnly: true,
+        });
+        for (const o of got) {
+          const id = String(o.orderItemId || "");
+          if (id && !proofState.get(id)?.done) proofCandidates.set(id, o);
+        }
+        const nextKey = got.nextKey;
+        if (!nextKey) {
+          state = { nextKey: undefined, cursors: new Set() };
+          break;
+        }
+        const cursor = JSON.stringify(nextKey);
+        if (state.cursors.has(cursor))
+          throw new Error("repeated pagination cursor");
+        state.cursors.add(cursor);
+        state.nextKey = nextKey;
+        // Reaching the discovery cap is normal: process what we have now and
+        // resume the next page on the next pass, including >90 proof backlogs.
+      } catch (e) {
+        out.discoveryErrors.push(status + ": " + e.message);
+        state = { nextKey: undefined, cursors: new Set() };
+        break;
+      }
     }
+    proofDiscovery.set(status, state);
   }
-  for (const o of rows.values()) {
-    if (out.uploaded + out.failed >= PROOF_MAX_UPLOADS) break;
+  for (const o of [...proofCandidates.values()]) {
+    if (
+      out.uploaded + out.failed >= PROOF_MAX_UPLOADS ||
+      out.checked >= PROOF_PAGE_SIZE
+    )
+      break;
     const id = String(o.orderItemId || "");
     // Fully delivered: awaiting the buyer, or completed.
-    if (!id || !(o.purchasedQty > 0 && o.deliveredQty >= o.purchasedQty)) continue;
+    if (!id) {
+      proofCandidates.delete(id);
+      continue;
+    }
     const st = proofState.get(id);
     if (st && (st.done || now < st.nextAt)) continue;
     out.checked++;
+    proofCandidates.delete(id);
+    proofCandidates.set(id, o); // rotate deferred/dry-run work behind the rest
     try {
-      const ours = await sentByUs(id);
-      if (!ours) {
-        out.notOurs++;
-        out.evidenceNeeded.push(id);
+      const item = (await mp.g2gOrder(id)) || {};
+      if (String(item.order_item_id || "") !== id)
+        throw new Error("G2G proof order identity mismatch");
+      const quantities = orderQuantities({
+        purchasedQty: item.purchased_qty,
+        deliveredQty: item.delivered_qty,
+        refundedQty: item.refunded_qty,
+      });
+      if (
+        !["completed", "delivering"].includes(item.order_item_status) ||
+        !quantities.target ||
+        quantities.delivered < quantities.target
+      ) {
+        proofCandidates.delete(id);
+        proofState.set(id, { nextAt: now + PROOF_RETRY_BASE_MS });
         continue;
       }
-      const item = (await mp.g2gOrder(id)) || {};
-      if (!["completed", "delivering"].includes(item.order_item_status) ||
-          !(Number(item.purchased_qty) > 0 && Number(item.delivered_qty) >= Number(item.purchased_qty))) continue;
+      const needed =
+        item.require_delivery_proof_to_credit_income ||
+        item.require_delivery_proof;
+      if (!needed || Number(item.total_uploaded_proofs) > 0) {
+        out.already++;
+        proofState.set(id, { done: true });
+        proofCandidates.delete(id);
+        continue;
+      }
+      const ours = await sentByUs(id);
+      const expected = ours?.listing
+        ? accountsForOrder(ours.listing, quantities.target)
+        : quantities.target;
+      if (!ours || ours.accounts !== expected) {
+        out.notOurs++;
+        out.evidenceNeeded.push(id);
+        if (!dryRun) {
+          try {
+            await notify(
+              "G2G order " +
+                id +
+                ": delivery proof needs original handover evidence for all " +
+                expected +
+                " account(s). Locally evidenced: " +
+                (ours?.accounts || 0) +
+                ". Review the original chat/custom delivery and upload its real screenshot on the order page.",
+            );
+          } catch (e) {
+            e.__g2gNoticeFailed = true;
+            throw e;
+          }
+          proofState.set(id, {
+            nextAt: now + PROOF_RETRY_MAX_MS,
+            evidenceNeeded: true,
+          });
+        }
+        continue;
+      }
       // Units the owner confirmed by hand: stamp what G2G already says. A
       // targeted update of just this order's unstamped units — never a whole-
       // document save, which could overwrite a unit the delivery tick is
       // reserving on the same listing right now.
       if (ours.listing && !dryRun && ours.units.some((u) => !u.deliveredAt)) {
-        const stamp = item.order_delivered_at ? new Date(Number(item.order_delivered_at)) : new Date(now);
+        const stamp = item.order_delivered_at
+          ? new Date(Number(item.order_delivered_at))
+          : new Date(now);
         const res = await MarketplaceListing.updateOne(
           { _id: ours.listing._id },
           { $set: { "units.$[u].deliveredAt": stamp } },
-          { arrayFilters: [{ "u.orderId": id, "u.messagedAt": { $ne: null }, "u.deliveredAt": null }] },
+          {
+            arrayFilters: [
+              {
+                "u.orderId": id,
+                "u.messagedAt": { $ne: null },
+                "u.deliveredAt": null,
+              },
+            ],
+          },
         ).catch((e) => {
-          console.error("g2g proof sweep: stamping " + id + " delivered failed:", e.message);
+          console.error(
+            "g2g proof sweep: stamping " + id + " delivered failed:",
+            e.message,
+          );
           return null;
         });
         const n = (res && (res.modifiedCount || res.nModified)) || 0;
@@ -1894,12 +2431,6 @@ async function sweepDeliveryProofs({ now = Date.now() } = {}) {
           await markSuppliedDelivered(ours.listing, id);
           out.stamped += n;
         }
-      }
-      const needed = item.require_delivery_proof_to_credit_income || item.require_delivery_proof;
-      if (!needed || Number(item.total_uploaded_proofs) > 0) {
-        out.already++;
-        proofState.set(id, { done: true });
-        continue;
       }
       if (dryRun) {
         out.wouldUpload++;
@@ -1913,11 +2444,14 @@ async function sweepDeliveryProofs({ now = Date.now() } = {}) {
         sellerName: G2G_SELLER_NAME,
         market: "G2G",
         method: ours.method || "Sent to the buyer in the G2G chat",
-        banner: ours.banner || "The account credentials were sent to the buyer in the G2G chat for this order.",
+        banner:
+          ours.banner ||
+          "The account credentials were sent to the buyer in the G2G chat for this order.",
       });
       await mp.g2gUploadDeliveryProof(id, png);
       out.uploaded++;
       proofState.set(id, { done: true });
+      proofCandidates.delete(id);
       try {
         require("./systemLog")
           .logEvent({
@@ -1925,7 +2459,12 @@ async function sweepDeliveryProofs({ now = Date.now() } = {}) {
             action: "g2g_delivery_proof_uploaded",
             actor: "g2g-fulfiller",
             subject: id,
-            detail: "delivery proof uploaded for " + (item.offer_title || o.title || "order") + " (" + ours.accounts + " account(s))",
+            detail:
+              "delivery proof uploaded for " +
+              (item.offer_title || o.title || "order") +
+              " (" +
+              ours.accounts +
+              " account(s))",
           })
           .catch(() => {});
       } catch {
@@ -1934,16 +2473,35 @@ async function sweepDeliveryProofs({ now = Date.now() } = {}) {
     } catch (e) {
       out.failed++;
       const tries = ((st && st.tries) || 0) + 1;
-      const wait = Math.min(PROOF_RETRY_MAX_MS, PROOF_RETRY_BASE_MS * 2 ** (tries - 1));
+      const wait = Math.min(
+        PROOF_RETRY_MAX_MS,
+        PROOF_RETRY_BASE_MS * 2 ** (tries - 1),
+      );
       const paged = !!(st && st.paged);
-      proofState.set(id, { tries, nextAt: now + wait, paged: paged || tries >= PROOF_PAGE_AFTER });
-      console.error("g2g delivery proof " + id + " failed (try " + tries + "):", e.message);
+      proofState.set(id, {
+        tries,
+        nextAt: e.__g2gNoticeFailed ? now : now + wait,
+        paged,
+      });
+      console.error(
+        "g2g delivery proof " + id + " failed (try " + tries + "):",
+        e.message,
+      );
       if (tries >= PROOF_PAGE_AFTER && !paged) {
-        await notify(
-          "G2G order " + id + ": the delivery proof could not be uploaded after " + tries +
-            " tries (" + String(e.message).slice(0, 200) + "). G2G holds the income until a proof " +
-            "is uploaded — upload a screenshot on the order page.",
-        ).catch(() => {});
+        try {
+          await notify(
+            "G2G order " +
+              id +
+              ": the delivery proof could not be uploaded after " +
+              tries +
+              " tries (" +
+              String(e.message).slice(0, 200) +
+              "). Upload the original delivery screenshot on the order page.",
+          );
+          proofState.get(id).paged = true;
+        } catch {
+          /* Keep the notice eligible for retry. */
+        }
       }
     }
   }
@@ -1955,7 +2513,9 @@ async function sweepDeliveryProofs({ now = Date.now() } = {}) {
 // happens before any .catch could apply).
 function intakeWatch(fn, ...args) {
   try {
-    return Promise.resolve(require("./intakeWatch")[fn](...args)).catch(() => {});
+    return Promise.resolve(require("./intakeWatch")[fn](...args)).catch(
+      () => {},
+    );
   } catch {
     return Promise.resolve();
   }
@@ -1988,5 +2548,9 @@ module.exports = {
     stockPasses = 0;
   },
   sweepDeliveryProofs,
-  _resetProofState: () => proofState.clear(),
+  _resetProofState: () => {
+    proofState.clear();
+    proofCandidates.clear();
+    proofDiscovery.clear();
+  },
 };

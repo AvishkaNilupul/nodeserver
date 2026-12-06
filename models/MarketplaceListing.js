@@ -123,6 +123,29 @@ const marketplaceListingSchema = new mongoose.Schema(
           // have landed, so a retry whose confirm-delivery failed re-confirms
           // instead of sending the buyer their credentials a second time.
           messagedAt: { type: Date, default: null },
+          // G2G uses the same independently numbered message in automatic and
+          // operator delivery. Only a hash is stored here, never credentials.
+          g2gHandoverVersion: { type: Number, default: 0 },
+          g2gHandoverOrdinal: { type: Number, default: 0 },
+          g2gHandoverTotal: { type: Number, default: 0 },
+          g2gHandoverHash: { type: String, default: "" },
+          g2gHandoverCreatedAt: { type: Date, default: null },
+          g2gOperatorNotifiedAt: { type: Date, default: null },
+        },
+      ],
+      default: [],
+    },
+    // Quantity already delivered externally before this worker first allocated
+    // stock. It is not proof that any locally reserved identity was handed over.
+    g2gOrderProgress: {
+      type: [
+        {
+          _id: false,
+          orderId: { type: String, required: true },
+          purchasedQty: { type: Number, required: true },
+          refundedQty: { type: Number, default: 0 },
+          initialDeliveredQty: { type: Number, default: 0 },
+          recordedAt: { type: Date, default: Date.now },
         },
       ],
       default: [],

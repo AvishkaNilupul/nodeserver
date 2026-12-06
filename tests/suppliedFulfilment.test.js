@@ -272,7 +272,7 @@ function z2uEnv({
       eldoradoDeliveryCode: (login) => "ARCHIVE COPY for " + login,
     },
     "../utils/suppliedStock": stock,
-    "../utils/telegram": { sendTelegram: async () => {} },
+    "../utils/telegram": { sendTelegram: async () => ({ sent: 1, failed: 0 }) },
   };
   return { stubs, arch, mp, Listing, DropSet };
 }
@@ -460,7 +460,7 @@ function eldEnv({ rows = [], stock, offer = null, settings = fakeSettings() }) {
     "../utils/unclaimedCoverage": {},
     "../utils/unclaimedAutoList": {},
     "../utils/operatorFarm": {},
-    "../utils/telegram": { sendTelegram: async () => {} },
+    "../utils/telegram": { sendTelegram: async () => ({ sent: 1, failed: 0 }) },
     "../utils/suppliedStock": stock,
   };
   return { stubs, arch, mp, Listing };
@@ -480,9 +480,12 @@ test("Eldorado: an offer-backed order ships the owner's own account", async () =
   });
 
   const out = await withStubbed("../utils/eldoradoFulfiller", env.stubs, (e) =>
-    e.deliverOrder({ id: "eo-1", offerId: "e-9", purchaseQuantity: 1 }, {
-      dryRun: false,
-    }),
+    e.deliverOrder(
+      { id: "eo-1", offerId: "e-9", purchaseQuantity: 1 },
+      {
+        dryRun: false,
+      },
+    ),
   );
 
   assert.strictEqual(out.delivered, 1);
@@ -520,9 +523,12 @@ test("Eldorado: the kill switch refuses BEFORE anything is claimed", async () =>
   });
 
   const out = await withStubbed("../utils/eldoradoFulfiller", env.stubs, (e) =>
-    e.deliverOrder({ id: "eo-2", offerId: "e-9", purchaseQuantity: 1 }, {
-      dryRun: false,
-    }),
+    e.deliverOrder(
+      { id: "eo-2", offerId: "e-9", purchaseQuantity: 1 },
+      {
+        dryRun: false,
+      },
+    ),
   );
 
   assert.match(out.skipped, /auto-delivery is off/);
@@ -642,7 +648,7 @@ function g2gEnv({
       releaseAccounts: arch.releaseAccounts,
       eldoradoDeliveryCode: (login) => "ARCHIVE COPY for " + login,
     },
-    "../utils/telegram": { sendTelegram: async () => {} },
+    "../utils/telegram": { sendTelegram: async () => ({ sent: 1, failed: 0 }) },
     "../utils/suppliedStock": stock,
   };
   return { stubs, arch, mp, Listing, chat };
@@ -655,15 +661,26 @@ test("G2G: pickStock claims supplied stock and never the archive", async () => {
   const listing = row({
     accountOffer: "OFFER1",
     set: "SET1",
-    units: [{ login: "stale_unit", accountId: "ARCH9", orderId: "", deliveredAt: null }],
+    units: [
+      {
+        login: "stale_unit",
+        accountId: "ARCH9",
+        orderId: "",
+        deliveredAt: null,
+      },
+    ],
   });
   const stock = fakeSupplied({ claim: SUPPLIED });
   const env = g2gEnv({ rows: [listing], stock });
 
   const out = await withStubbed("../utils/g2gFulfiller", env.stubs, (g) =>
-    g.pickStock(listing, { orderItemId: "g-1", purchasedQty: 1 }, {
-      dryRun: false,
-    }),
+    g.pickStock(
+      listing,
+      { orderItemId: "g-1", purchasedQty: 1 },
+      {
+        dryRun: false,
+      },
+    ),
   );
 
   assert.strictEqual(out.source, "supplied");
@@ -684,9 +701,13 @@ test("G2G: the kill switch says why, and claims nothing", async () => {
   });
 
   const out = await withStubbed("../utils/g2gFulfiller", env.stubs, (g) =>
-    g.pickStock(listing, { orderItemId: "g-2", purchasedQty: 1 }, {
-      dryRun: false,
-    }),
+    g.pickStock(
+      listing,
+      { orderItemId: "g-2", purchasedQty: 1 },
+      {
+        dryRun: false,
+      },
+    ),
   );
 
   assert.match(out.error, /switched off in settings/);
@@ -843,7 +864,7 @@ test("G2G: an archive-backed hand-over still ships the shared copy", async () =>
   assert.strictEqual(out.delivered, 1, out.error || out.detail);
   assert.strictEqual(
     env.chat.sendToBuyer.calls[0][1],
-    "Order g-order-2\n\nARCHIVE COPY for archive_account",
+    "Order g-order-2\n\n=== ACCOUNT 1 of 1 ===\n\nARCHIVE COPY for archive_account",
   );
   assert.strictEqual(
     stock.calls.deliveryText.length,
@@ -895,7 +916,7 @@ function paEnv({ rows = [], sharers = 1, settings = fakeSettings() }) {
     "../utils/playerauctionsFarmService": {},
     "../utils/farmServiceAlert": { alertFarmFailure: async () => {} },
     "../utils/operatorFarm": {},
-    "../utils/telegram": { sendTelegram: async () => {} },
+    "../utils/telegram": { sendTelegram: async () => ({ sent: 1, failed: 0 }) },
   };
   return { stubs, arch, mp, proof, Listing };
 }
@@ -985,7 +1006,10 @@ test("PlayerAuctions: an offer-backed order hands over supplied stock", async ()
   assert.strictEqual(listing.units[0].contentId, "LED1");
   assert.ok(listing.units[0].deliveredAt, "the unit must end up delivered");
   // And the shelf is re-counted from the ledger, never from the units.
-  assert.deepStrictEqual(env.mp.playerauctionsSetQuantity.calls[0], ["pa-9", 3]);
+  assert.deepStrictEqual(env.mp.playerauctionsSetQuantity.calls[0], [
+    "pa-9",
+    3,
+  ]);
 });
 
 /* ----------- PlayerAuctions: a switched-off listing says so -------------- */
@@ -1073,7 +1097,12 @@ test("PlayerAuctions: the tick names the switch once per order, not once a tick"
       "../utils/playerauctionsFulfiller",
       {
         ...env.stubs,
-        "../utils/telegram": { sendTelegram: async (t) => sent.push(t) },
+        "../utils/telegram": {
+          sendTelegram: async (t) => {
+            sent.push(t);
+            return { sent: 1, failed: 0 };
+          },
+        },
         "../utils/playerauctionsFarmService": {
           deliverFarmOrder: async () => null,
         },
@@ -1160,7 +1189,12 @@ test("Eldorado: the tick names the switch once per order, not once a tick", asyn
       "../utils/eldoradoFulfiller",
       {
         ...env.stubs,
-        "../utils/telegram": { sendTelegram: async (t) => sent.push(t) },
+        "../utils/telegram": {
+          sendTelegram: async (t) => {
+            sent.push(t);
+            return { sent: 1, failed: 0 };
+          },
+        },
         "../utils/eldoradoFarmService": { deliverFarmOrder: async () => null },
       },
       async (e) => {
@@ -1192,24 +1226,18 @@ test("Eldorado: the tick names the switch once per order, not once a tick", asyn
 });
 
 test("Eldorado: a kill-switch refusal alerts, and the routine skips still do not", async () => {
-  await withStubbed(
-    "../utils/eldoradoFulfiller",
-    eldEnv({}).stubs,
-    (e) => {
-      // Both wordings deliverOrder can refuse with (the settings gate and the
-      // offer's own toggle). Spelled out here rather than derived, because the
-      // point of the assertion is that the PREDICATE and the reasons stay in
-      // step — a reworded reason falling out of the alert would look exactly
-      // like no problem at all.
-      assert.ok(e.alertsOperator("account-listing auto-delivery is off"));
-      assert.ok(
-        e.alertsOperator('auto-delivery is off for offer "Fresh drops"'),
-      );
-      assert.ok(!e.alertsOperator("already delivered"));
-      assert.ok(!e.alertsOperator("eldoradoAutoDeliver off"));
-      assert.ok(!e.alertsOperator(""));
-    },
-  );
+  await withStubbed("../utils/eldoradoFulfiller", eldEnv({}).stubs, (e) => {
+    // Both wordings deliverOrder can refuse with (the settings gate and the
+    // offer's own toggle). Spelled out here rather than derived, because the
+    // point of the assertion is that the PREDICATE and the reasons stay in
+    // step — a reworded reason falling out of the alert would look exactly
+    // like no problem at all.
+    assert.ok(e.alertsOperator("account-listing auto-delivery is off"));
+    assert.ok(e.alertsOperator('auto-delivery is off for offer "Fresh drops"'));
+    assert.ok(!e.alertsOperator("already delivered"));
+    assert.ok(!e.alertsOperator("eldoradoAutoDeliver off"));
+    assert.ok(!e.alertsOperator(""));
+  });
 });
 
 test("Z2U: a switched-off account listing pages the operator once, not every tick", async () => {
@@ -1242,7 +1270,12 @@ test("Z2U: a switched-off account listing pages the operator once, not every tic
       "../utils/z2uFulfiller",
       {
         ...env.stubs,
-        "../utils/telegram": { sendTelegram: async (t) => sent.push(t) },
+        "../utils/telegram": {
+          sendTelegram: async (t) => {
+            sent.push(t);
+            return { sent: 1, failed: 0 };
+          },
+        },
       },
       async (z) => {
         await z.deliverTick();
@@ -1299,7 +1332,12 @@ test("G2G: a switched-off account listing leaves a log line and one page", async
       "../utils/g2gFulfiller",
       {
         ...env.stubs,
-        "../utils/telegram": { sendTelegram: async (t) => sent.push(t) },
+        "../utils/telegram": {
+          sendTelegram: async (t) => {
+            sent.push(t);
+            return { sent: 1, failed: 0 };
+          },
+        },
       },
       async (g) => {
         await g.deliverPendingOrders();

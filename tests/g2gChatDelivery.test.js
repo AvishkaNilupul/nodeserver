@@ -77,7 +77,10 @@ test("a missing WebSocket is 'unavailable', not a mystery send failure", () => {
 test("canSend means the SDK AND something to run it over", () => {
   // `sdkAvailable()` alone was TRUE on this host the entire time delivery was
   // broken, so anything gating on it was asking the wrong question.
-  assert.match(CHAT, /canSend: \(\) => sdkAvailable\(\) && ensureWebSocket\(\)/);
+  assert.match(
+    CHAT,
+    /canSend: \(\) => sdkAvailable\(\) && ensureWebSocket\(\)/,
+  );
 });
 
 /* ------------------------------- the retry ------------------------------- */
@@ -89,9 +92,20 @@ test("REGRESSION: a reserved-but-unsent order retries the send", () => {
     FULFILLER.indexOf("// Reserved, but nothing has reached the buyer"),
     FULFILLER.indexOf("const stock = await pickStock"),
   );
-  assert.match(branch, /chat\.canSend\(\)/, "must check whether chat can send now");
-  assert.match(branch, /sendDeliveryMessages\(/, "must resume the verified handover");
-  assert.match(branch, /confirmOnG2g\(listing, orderId, mine\.length, "retry-send"\)/);
+  assert.match(
+    branch,
+    /chat\.canSend\(\)/,
+    "must check whether chat can send now",
+  );
+  assert.match(
+    branch,
+    /sendDeliveryMessages\(/,
+    "must resume the verified handover",
+  );
+  assert.match(
+    branch,
+    /confirmOnG2g\(\s*listing,\s*orderId,\s*accountsForOrder\(listing, qty\),\s*"retry-send",?\s*\)/,
+  );
 });
 
 test("the retry re-reads credentials rather than trusting the reserved copy", () => {
@@ -102,7 +116,11 @@ test("the retry re-reads credentials rather than trusting the reserved copy", ()
     FULFILLER.indexOf("const stock = await pickStock"),
   );
   assert.match(branch, /credentialsFor\(/);
-  assert.match(branch, /no readable/i, "an unreadable password must stop the re-send");
+  assert.match(
+    branch,
+    /no readable/i,
+    "an unreadable password must stop the re-send",
+  );
 });
 
 test("a failed retry keeps the units on THIS order", () => {
@@ -113,7 +131,11 @@ test("a failed retry keeps the units on THIS order", () => {
     FULFILLER.indexOf("const stock = await pickStock"),
   );
   assert.match(branch, /chat re-send failed/);
-  assert.doesNotMatch(branch, /releaseAccounts/, "a failed re-send must not release stock");
+  assert.doesNotMatch(
+    branch,
+    /releaseAccounts/,
+    "a failed re-send must not release stock",
+  );
 });
 
 test("the retry never runs in a dry run", () => {
@@ -173,7 +195,7 @@ test("REGRESSION: credentialsFor reads credPassword, not password", () => {
   );
 });
 
-test("credentialsFor falls back to the login when the id does not resolve", () => {
+test("credentialsFor permits login lookup only without an account id", () => {
   // A unit's accountId is not one thing: a BotAccount id on archive stock, but
   // the POOL account id on a no-claim one. Looking up only by id silently fails
   // for half the stock in the shop.
@@ -183,7 +205,8 @@ test("credentialsFor falls back to the login when the id does not resolve", () =
   );
   assert.match(fn, /BotAccount\.findOne\(\s*\{\s*login: p\.login\s*\}/);
   assert.ok(
-    fn.indexOf("findById(p.accountId") < fn.indexOf("findOne(\n        { login: p.login }") ||
+    fn.indexOf("findById(p.accountId") <
+      fn.indexOf("findOne(\n        { login: p.login }") ||
       fn.indexOf("findById(p.accountId") < fn.indexOf("{ login: p.login }"),
     "the id lookup should be tried first, the login as a fallback",
   );
@@ -202,7 +225,10 @@ test("an already-resolved password is not re-read from the database", () => {
     FULFILLER.indexOf("async function credentialsFor("),
     FULFILLER.indexOf("async function deliverPendingOrders("),
   );
-  assert.match(fn, /if \(p\.password\) \{\s*\n\s*out\.push\(unit\(p, p\.password\)\);\s*\n\s*continue;/);
+  assert.match(
+    fn,
+    /if \(p\.password\) \{\s*\n\s*out\.push\(unit\(p, p\.password\)\);\s*\n\s*continue;/,
+  );
   // And it must still short-circuit before any BotAccount lookup.
   assert.ok(
     fn.indexOf("continue;") < fn.indexOf("BotAccount.findById"),
@@ -220,7 +246,11 @@ test("REGRESSION: the send is verified by reading the channel back", () => {
   // had not happened. G2G moderates this chat: its own banner tells buyers
   // "only deliver account or product information through the order page using
   // our secure system. Do not share sensitive details in chat."
-  assert.match(CHAT, /createPreviousMessageListQuery/, "must read the channel back");
+  assert.match(
+    CHAT,
+    /createPreviousMessageListQuery/,
+    "must read the channel back",
+  );
   assert.match(CHAT, /__g2gChatDropped = true/);
   assert.match(
     CHAT,
@@ -231,9 +261,15 @@ test("REGRESSION: the send is verified by reading the channel back", () => {
 
 test("an unreadable read-back counts as NOT delivered", () => {
   // Only one of "could not verify" and "delivered" is safe to assume.
-  const block = CHAT.slice(CHAT.indexOf("const messageId = sent && sent.messageId;"));
+  const block = CHAT.slice(
+    CHAT.indexOf("const messageId = sent && sent.messageId;"),
+  );
   const guard = block.slice(0, block.indexOf("if (!confirmed)"));
-  assert.match(guard, /catch\s*\{[\s\S]*confirmed = false;/, "a failed read-back must not pass");
+  assert.match(
+    guard,
+    /catch\s*\{[\s\S]*confirmed = false;/,
+    "a failed read-back must not pass",
+  );
 });
 
 test("a dropped message is handed to the operator, not retried forever", () => {
@@ -249,7 +285,11 @@ test("a dropped message is handed to the operator, not retried forever", () => {
     FULFILLER.indexOf("const stock = await pickStock"),
   );
   assert.match(retry, /e\.__g2gChatDropped \|\| e\.__g2gChatUnavailable/);
-  assert.match(retry, /pending(?:,|: mine\.filter)/, "report it as pending, not as an error");
+  assert.match(
+    retry,
+    /pending(?:,|: mine\.filter)/,
+    "report it as pending, not as an error",
+  );
 });
 
 test("messagedAt is only stamped after a verified send", () => {
@@ -261,7 +301,10 @@ test("messagedAt is only stamped after a verified send", () => {
     FULFILLER.indexOf("// Resolve the accounts backing one order"),
   );
   const sendAt = retry.indexOf("chat.sendToBuyer(");
-  const stampAt = retry.indexOf("units[i].messagedAt = stamp");
+  const stampAt = retry.indexOf("u.messagedAt = new Date()");
   assert.ok(sendAt > 0 && stampAt > 0, "both should be present");
-  assert.ok(sendAt < stampAt, "the send (which throws unless verified) must come first");
+  assert.ok(
+    sendAt < stampAt,
+    "the send (which throws unless verified) must come first",
+  );
 });

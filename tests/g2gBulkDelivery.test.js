@@ -34,8 +34,8 @@ test("seven-account delivery keeps all credentials intact below the chat limit",
     assert.ok(parts[i].text.includes(order.orderItemId));
   }
 });
-test("small deliveries retain the single-message format", () => {
-  assert.equal(deliveryMessages(order, blocks.slice(0, 2)).length, 1);
+test("small deliveries use the same per-account format as manual recovery", () => {
+  assert.equal(deliveryMessages(order, blocks.slice(0, 2)).length, 2);
 });
 test("partially sent small orders preserve numbering and skip the sent credential", async () => {
   const l = listing(2),
@@ -69,7 +69,7 @@ test("a failure after two verified accounts persists progress and retry sends on
       l.units.map((u) => !!u.messagedAt),
       [true, true, false, false, false, false, false],
     );
-    assert.equal(l.saves.length, 2);
+    assert.equal(l.saves.length, 3); // plan persisted before two handovers
     chat.sendToBuyer = async (_buyer, text) => sent.push(text);
     await sendDeliveryMessages(l, order, blocks);
     assert.equal(sent.length, 7);

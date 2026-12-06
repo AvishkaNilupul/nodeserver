@@ -25,7 +25,8 @@ async function harness(extra, fn) {
       rentedAccountIds: async () => new Set(),
     },
     "./dropReservation": { liveUnits: async (rows) => rows },
-    "./telegram": { sendTelegram: async () => {} },
+    "./telegram": { sendTelegram: async () => ({ sent: 1, failed: 0 }) },
+    "./g2gDeliveryOwnership": { assertOutstandingOwnership: async () => {} },
     "../models/FarmServiceOrder": {
       findOne: () => ({ lean: async () => null }),
     },
@@ -134,7 +135,12 @@ test("a seven-account first attempt that drops after two sends prepares only fiv
         findById: () => ({ lean: async () => ({ credPassword: "pw" }) }),
       },
       "./secretBox": { decrypt: (x) => x },
-      "./telegram": { sendTelegram: async (text) => alerts.push(text) },
+      "./telegram": {
+        sendTelegram: async (text) => {
+          alerts.push(text);
+          return { sent: 1, failed: 0 };
+        },
+      },
       "./g2gChat": {
         canSend: () => true,
         sendToBuyer: async (_b, text) => {
@@ -260,7 +266,8 @@ test("proof sweep continues from empty Delivering to cursor-paged Completed and 
             Object.defineProperty(a, "nextKey", { value: "older" });
           return a;
         },
-        g2gOrder: async () => ({
+        g2gOrder: async (id) => ({
+          order_item_id: id,
           order_item_status: "completed",
           purchased_qty: 1,
           delivered_qty: 1,
@@ -305,6 +312,7 @@ test("one failed item read does not stop a later established proof", async () =>
         g2gOrder: async (id) => {
           if (id === "bad") throw Error("temporary failure");
           return {
+            order_item_id: id,
             order_item_status: "completed",
             purchased_qty: 1,
             delivered_qty: 1,
@@ -371,13 +379,11 @@ test("partial supplied-stock retries read only outstanding ledger IDs and never 
     ...row(units().map((u, i) => ({ ...u, contentId: "ledger" + i }))),
     accountOffer: "offer1",
   };
-  const wanted = l.units
-    .slice(2)
-    .map((u) => ({
-      login: u.login,
-      accountId: u.accountId,
-      ledgerId: u.contentId,
-    }));
+  const wanted = l.units.slice(2).map((u) => ({
+    login: u.login,
+    accountId: u.accountId,
+    ledgerId: u.contentId,
+  }));
   await harness(
     {
       "./suppliedStock": {
@@ -474,4 +480,453 @@ test("partial no-claim retries resolve only the outstanding ledgers without deco
   );
   assert.equal(sent.length, 5);
   assert.ok(sent[0].includes("ACCOUNT 3 of 7"));
+});
+
+for (const packSize of [1, 5]) {
+  test(`remote two of three delivered allocates only one remaining ${packSize === 1 ? "account" : "whole pack"} and confirms cumulative quantity`, async () => {
+    const l = row(
+      Array.from({ length: 3 * packSize }, (_, i) => ({
+        login: `a${i}`,
+        accountId: `a${i}`,
+        orderId: "",
+      })),
+    );
+    if (packSize > 1)
+      Object.assign(l, { bulkOfferId: "pack", bulkPackSize: packSize });
+    const sent = [],
+      confirmations = [];
+    await harness(
+      {
+        "../models/MarketplaceListing": { findOne: async () => l },
+        "../models/BotAccount": {
+          findById: () => ({ lean: async () => ({ credPassword: "pw" }) }),
+        },
+        "./secretBox": { decrypt: (x) => x },
+        "./marketplaces": {
+          g2gStartDeliver: async () => {},
+          g2gMarkDelivering: async () => {},
+          g2gSetDeliveredQty: async (_id, qty) => confirmations.push(qty),
+        },
+        "./g2gChat": {
+          sendToBuyer: async (_buyer, text, opts) => {
+            assert.equal(l.g2gOrderProgress[0].initialDeliveredQty, 2);
+            assert.ok(
+              l.units
+                .filter((u) => u.orderId === order.orderItemId)
+                .every((u) => u.g2gHandoverHash),
+            );
+            await opts.beforeSend();
+            sent.push(text);
+          },
+        },
+      },
+      async (g) => {
+        const r = await g.deliverOrder(
+          { ...order, purchasedQty: 3, deliveredQty: 2 },
+          { dryRun: false },
+        );
+        assert.equal(r.delivered, 3);
+      },
+    );
+    assert.equal(sent.length, packSize);
+    assert.equal(
+      l.units.filter((u) => u.orderId === order.orderItemId).length,
+      packSize,
+    );
+    assert.match(
+      sent[0],
+      new RegExp(`ACCOUNT ${2 * packSize + 1} of ${3 * packSize}`),
+    );
+    assert.deepEqual(confirmations, [3]);
+  });
+}
+
+test("partial remote quantity with ambiguous existing identities refuses before credentials or fresh claims", async () => {
+  const l = row(
+    units()
+      .slice(0, 3)
+      .map((u) => ({ ...u, messagedAt: null })),
+  );
+  await harness(
+    {
+      "../models/MarketplaceListing": { findOne: async () => l },
+      "../models/BotAccount": {
+        findById: () => {
+          throw Error("must not read credentials");
+        },
+      },
+    },
+    async (g) => {
+      const r = await g.deliverOrder(
+        { ...order, purchasedQty: 3, deliveredQty: 2 },
+        { dryRun: false },
+      );
+      assert.match(r.error, /cannot be mapped/);
+      assert.equal(l.saves, 0);
+    },
+  );
+});
+
+test("refunded quantities, cancelled statuses, and corrupt counts never allocate stock", async () => {
+  await harness(
+    {
+      "../models/MarketplaceListing": {
+        findOne: async () => {
+          throw Error("must not allocate");
+        },
+      },
+    },
+    async (g) => {
+      assert.match(
+        (
+          await g.deliverOrder(
+            { ...order, purchasedQty: 3, deliveredQty: 2, refundedQty: 1 },
+            { dryRun: false },
+          )
+        ).skipped,
+        /no outstanding/,
+      );
+      assert.match(
+        (
+          await g.deliverOrder(
+            { ...order, status: "cancelled" },
+            { dryRun: false },
+          )
+        ).skipped,
+        /cancelled/,
+      );
+      for (const bad of [NaN, "", true, -1, 2.5])
+        assert.match(
+          (
+            await g.deliverOrder(
+              { ...order, purchasedQty: bad },
+              { dryRun: false },
+            )
+          ).error,
+          /quantity/,
+        );
+      assert.match(
+        (
+          await g.deliverOrder(
+            { ...order, purchasedQty: 3, deliveredQty: 2, refundedQty: 4 },
+            { dryRun: false },
+          )
+        ).error,
+        /contradictory/,
+      );
+    },
+  );
+});
+
+test("cross-listing and supplemental local reservations refuse before new allocation", async () => {
+  for (const alias of [false, true]) {
+    const l = row(alias ? [{ orderId: order.orderItemId + "-R1" }] : []);
+    await harness(
+      {
+        "../models/MarketplaceListing": {
+          findOne: async (q) => (q.externalId ? l : { _id: "other" }),
+        },
+      },
+      async (g) => {
+        const r = await g.deliverOrder(
+          { ...order, purchasedQty: 3, deliveredQty: 2 },
+          { dryRun: false },
+        );
+        assert.match(r.error, /reservations/);
+      },
+    );
+  }
+});
+
+test("failed Telegram acknowledgement retries without marking notice or buyer handover", async () => {
+  const l = row([{ orderId: order.orderItemId, login: "a", accountId: "a" }]);
+  let sends = 0,
+    guards = 0;
+  await harness(
+    {
+      "./telegram": {
+        sendTelegram: async () =>
+          ++sends === 1 ? { sent: 0, failed: 1 } : { sent: 1, failed: 0 },
+      },
+      "./g2gDeliveryOwnership": {
+        assertOutstandingOwnership: async () => guards++,
+      },
+    },
+    async (g) => {
+      await assert.rejects(
+        g.operatorHandover(l, order, ["credential"]),
+        /did not deliver/,
+      );
+      assert.equal(l.units[0].g2gOperatorNotifiedAt, undefined);
+      assert.equal(l.units[0].messagedAt, undefined);
+      await g.operatorHandover(l, order, ["credential"]);
+      await g.operatorHandover(l, order, ["credential"]);
+      assert.equal(sends, 2);
+      assert.equal(guards, 2);
+      assert.ok(l.units[0].g2gOperatorNotifiedAt);
+      assert.equal(l.units[0].messagedAt, undefined);
+    },
+  );
+});
+
+test("manual preparation and automatic recovery use identical durable bodies and skip an already pasted account", async () => {
+  const l = row([
+    { orderId: order.orderItemId, login: "a", accountId: "a" },
+    { orderId: order.orderItemId, login: "b", accountId: "b" },
+  ]);
+  const manual = [],
+    handed = [],
+    history = new Set();
+  await harness(
+    {
+      "./telegram": {
+        sendTelegram: async (text) => {
+          manual.push(text.slice(text.indexOf("Order " + order.orderItemId)));
+          return { sent: 1, failed: 0 };
+        },
+      },
+      "./g2gChat": {
+        sendToBuyer: async (_buyer, text, opts) => {
+          assert.ok(opts.since);
+          if (!history.has(text)) {
+            await opts.beforeSend();
+            handed.push(text);
+            history.add(text);
+          }
+        },
+      },
+    },
+    async (g) => {
+      await g.operatorHandover(l, order, ["first", "second"]);
+      assert.ok(l.units.every((u) => u.g2gHandoverHash));
+      history.add(manual[0]); // Operator pasted the first account without a local stamp.
+      await g.sendDeliveryMessages(l, order, ["first", "second"]);
+      assert.deepEqual(handed, [manual[1]]);
+      assert.ok(l.units.every((u) => u.messagedAt));
+    },
+  );
+});
+
+test("prepared message changes and a rental hold appearing after channel setup refuse credential disclosure", async () => {
+  const l = row([{ orderId: order.orderItemId, login: "a", accountId: "a" }]);
+  let hold = false,
+    sends = 0;
+  await harness(
+    {
+      "./g2gDeliveryOwnership": {
+        assertOutstandingOwnership: async () => {
+          if (hold) throw Error("rental hold");
+        },
+      },
+      "./g2gChat": {
+        sendToBuyer: async (_buyer, _text, opts) => {
+          hold = true;
+          await opts.beforeSend();
+          sends++;
+        },
+      },
+    },
+    async (g) => {
+      await assert.rejects(
+        g.sendDeliveryMessages(l, order, ["original"]),
+        /rental hold/,
+      );
+      assert.equal(sends, 0);
+      assert.equal(l.units[0].messagedAt, undefined);
+      await assert.rejects(
+        g.sendDeliveryMessages(l, order, ["changed password"]),
+        /changed after preparation/,
+      );
+    },
+  );
+});
+
+test("short proof evidence alerts, retries failed notices, and never uploads a one-account receipt for two purchased units", async () => {
+  const l = row([
+    { orderId: "short", messagedAt: new Date(), deliveredAt: new Date() },
+  ]);
+  let notices = 0,
+    uploads = 0;
+  await harness(
+    {
+      "../models/MarketplaceListing": { findOne: async () => l },
+      "./telegram": {
+        sendTelegram: async () =>
+          ++notices === 1 ? { sent: 0, failed: 1 } : { sent: 1, failed: 0 },
+      },
+      "./marketplaces": {
+        g2gOrders: async (opts) =>
+          opts.status === "completed"
+            ? [{ orderItemId: "short", purchasedQty: 2, deliveredQty: 2 }]
+            : [],
+        g2gOrder: async (id) => ({
+          order_item_id: id,
+          order_item_status: "completed",
+          purchased_qty: 2,
+          delivered_qty: 2,
+          require_delivery_proof: true,
+        }),
+        g2gUploadDeliveryProof: async () => uploads++,
+      },
+    },
+    async (g) => {
+      assert.equal((await g.sweepDeliveryProofs({ now: 1000 })).failed, 1);
+      assert.deepEqual(
+        (await g.sweepDeliveryProofs({ now: 1001 })).evidenceNeeded,
+        ["short"],
+      );
+      assert.equal((await g.sweepDeliveryProofs({ now: 1002 })).checked, 0);
+      assert.equal(notices, 2);
+      assert.equal(uploads, 0);
+    },
+  );
+});
+
+test("91 pending proofs drain bounded batches and resume the fourth discovery page", async () => {
+  const ids = Array.from({ length: 91 }, (_, i) => "proof-" + i),
+    uploaded = [],
+    cursors = [];
+  const l = row(
+    ids.map((orderId) => ({
+      orderId,
+      messagedAt: new Date(),
+      deliveredAt: new Date(),
+    })),
+  );
+  await harness(
+    {
+      "../models/MarketplaceListing": { findOne: async () => l },
+      "./marketplaces": {
+        g2gOrders: async (opts) => {
+          if (opts.status !== "completed") return [];
+          const start = Number(opts.nextKey || 0);
+          cursors.push(start);
+          const rows = ids.slice(start, start + 30).map((orderItemId) => ({
+            orderItemId,
+            purchasedQty: 1,
+            deliveredQty: 1,
+          }));
+          if (start + 30 < ids.length) rows.nextKey = String(start + 30);
+          return rows;
+        },
+        g2gOrder: async (id) => ({
+          order_item_id: id,
+          order_item_status: "completed",
+          purchased_qty: 1,
+          delivered_qty: 1,
+          require_delivery_proof: true,
+        }),
+        g2gUploadDeliveryProof: async (id) => uploaded.push(id),
+      },
+      "./playerauctionsProof": {
+        renderProofPng: async () => Buffer.from("real-evidence-fixture"),
+      },
+    },
+    async (g) => {
+      const first = await g.sweepDeliveryProofs();
+      assert.equal(first.uploaded, 8);
+      for (let i = 0; i < 11; i++) await g.sweepDeliveryProofs();
+      assert.equal(uploaded.length, 91);
+      assert.equal(new Set(uploaded).size, 91);
+      assert.ok(cursors.includes(90));
+    },
+  );
+});
+
+test("proof validates exact item identity and whole marketplace quantities before rendering", async () => {
+  for (const item of [
+    { order_item_id: "different", purchased_qty: 2, delivered_qty: 2 },
+    { order_item_id: "proof", purchased_qty: 2.5, delivered_qty: 2.5 },
+  ])
+    await harness(
+      {
+        "./marketplaces": {
+          g2gOrders: async (opts) =>
+            opts.status === "completed"
+              ? [{ orderItemId: "proof", purchasedQty: 2, deliveredQty: 2 }]
+              : [],
+          g2gOrder: async () => ({
+            ...item,
+            order_item_status: "completed",
+            require_delivery_proof: true,
+          }),
+          g2gUploadDeliveryProof: async () => {
+            throw Error("must not upload");
+          },
+        },
+        "./playerauctionsProof": {
+          renderProofPng: async () => {
+            throw Error("must not render");
+          },
+        },
+      },
+      async (g) => assert.equal((await g.sweepDeliveryProofs()).failed, 1),
+    );
+});
+test("fully delivered net paid quantity after a partial refund requires evidence for both remaining units", async () => {
+  const l = row(
+    Array.from({ length: 2 }, () => ({
+      orderId: "refund",
+      messagedAt: new Date(),
+      deliveredAt: new Date(),
+    })),
+  );
+  let count;
+  await harness(
+    {
+      "../models/MarketplaceListing": { findOne: async () => l },
+      "./marketplaces": {
+        g2gOrders: async (opts) =>
+          opts.status === "completed"
+            ? [
+                {
+                  orderItemId: "refund",
+                  purchasedQty: 3,
+                  deliveredQty: 2,
+                  refundedQty: 1,
+                },
+              ]
+            : [],
+        g2gOrder: async () => ({
+          order_item_id: "refund",
+          order_item_status: "completed",
+          purchased_qty: 3,
+          delivered_qty: 2,
+          refunded_qty: 1,
+          require_delivery_proof: true,
+        }),
+        g2gUploadDeliveryProof: async () => {},
+      },
+      "./playerauctionsProof": {
+        renderProofPng: async (opts) => {
+          count = opts.accountCount;
+          return Buffer.from("evidence");
+        },
+      },
+    },
+    async (g) => assert.equal((await g.sweepDeliveryProofs()).uploaded, 1),
+  );
+  assert.equal(count, 2);
+});
+test("failed unshippable notices remain retryable while a successful notice suppresses duplicate alerts", async () => {
+  let notices = 0;
+  await harness(
+    {
+      "./marketplaces": {
+        g2gOrderCounts: async () => ({ preparing: 1 }),
+        g2gPendingOrders: async () => [order],
+      },
+      "./epicG2g": { deliverOrder: async () => null },
+      "./steamG2g": { deliverOrder: async () => null },
+      "./g2gFarmService": { deliverFarmOrder: async () => null },
+      "./telegram": {
+        sendTelegram: async () =>
+          ++notices === 1 ? { sent: 0, failed: 1 } : { sent: 1, failed: 0 },
+      },
+    },
+    async (g) => {
+      for (let i = 0; i < 3; i++) await g.deliverPendingOrders();
+      assert.equal(notices, 2);
+    },
+  );
 });

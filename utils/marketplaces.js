@@ -3588,12 +3588,13 @@ async function g2gResolveOfferShape({ serviceId, brandId }) {
   const collections = await g2gCollections(relationId);
   const required = collections.filter((c) => c.required);
   const attributes = (learned && learned.attributes) || [];
-  // These two Twitch-drop shelves have no prior seller offer to learn from.
+  // These Twitch-drop shelves have no prior seller offer to learn from.
   // Their exact live taxonomy was verified on 2026-12-06: PC, with cosmetics
-  // under Others (none of the material/currency item types describe drops).
+  // under Others where required (material/currency types do not describe drops).
   const defaults = {
     lgc_game_31627: { Platform: "PC", "Item Type": "Others" },
     lgc_game_32472: { Platform: "PC", "Item Type": "Others" },
+    lgc_game_25783: { Platform: "PC" },
   };
   if (!learned && service === G2G_ITEMS_SERVICE && defaults[brand]) {
     for (const collection of required) {
@@ -3892,31 +3893,70 @@ function g2gNormalizeOrder(o) {
 
 // Paid orders that still need delivering. `seller_sub_status: "to_deliver"` is
 // the signal the seller UI itself uses for its "Preparing" tab.
+// Keep the continuation per seller and queue: a safety bound limits one pass,
+// rather than discarding the paid orders it found or restarting forever at the
+// same first page. These are discovery cursors, never delivery progress.
+const g2gPendingOrderScans = new Map();
 async function g2gPendingOrders({ maxPages = 5, pageSize = 30 } = {}) {
   const out = new Map();
+  // Commit discovery progress only once both queue reads succeeded. Otherwise
+  // an error in the second queue could skip the first queue's unreturned work.
+  const scans = new Map(g2gPendingOrderScans);
+  const requestedLimit = Number(maxPages);
+  const pageLimit = Number.isFinite(requestedLimit) ? Math.max(1, Math.floor(requestedLimit)) : 5;
+  const collect = (rows) => {
+    for (const o of rows) {
+      // A stale seller sub-status must not resurrect a terminal order.
+      if (["cancelled", "canceled", "refunded", "completed"].includes(String(o.status || "").toLowerCase())) continue;
+      if (
+        o.status === "preparing" ||
+        o.sellerStatus === "to_deliver" ||
+        (o.deliveredQty < o.purchasedQty && o.status === "delivering")
+      ) {
+        out.set(o.orderItemId, o);
+      }
+    }
+  };
   // Read the paid queues themselves so older paid orders cannot hide behind
   // pages of completed/cancelled history.
   for (const status of ["preparing", "delivering"]) {
-    let nextKey;
-    const cursors = new Set();
-    for (let page = 1; page <= maxPages; page++) {
-      const rows = await g2gOrders({ pageSize, status, nextKey });
-      for (const o of rows) {
-        if (
-          o.status === "preparing" ||
-          o.sellerStatus === "to_deliver" ||
-          (o.deliveredQty < o.purchasedQty && o.status === "delivering")
-        ) {
-          out.set(o.orderItemId, o);
-        }
+    const scanKey = JSON.stringify([g2gSellerId(), status]);
+    const saved = scans.get(scanKey);
+    let nextKey = saved && saved.pageSize === pageSize ? saved.nextKey : undefined;
+    const cursors = new Set(nextKey ? saved.cursors : []);
+    let pages = 0;
+    if (nextKey && pageLimit > 1) {
+      // New orders arrive at the head while an older backlog is being read.
+      // Reserve the rest of this pass for the saved continuation.
+      const head = await g2gOrders({ pageSize, status });
+      collect(head);
+      pages++;
+      if (!head.nextKey) {
+        scans.delete(scanKey);
+        continue;
       }
-      nextKey = rows.nextKey;
-      if (!nextKey) break;
-      const cursor = JSON.stringify(nextKey);
-      if (cursors.has(cursor)) throw new Error("G2G orders: repeated pagination cursor");
-      cursors.add(cursor);
-      if (page === maxPages) throw new Error("G2G paid-order pagination exceeded its safety bound");
     }
+    for (; pages < pageLimit; pages++) {
+      const rows = await g2gOrders({ pageSize, status, nextKey });
+      collect(rows);
+      nextKey = rows.nextKey;
+      if (!nextKey) {
+        scans.delete(scanKey);
+        break;
+      }
+      const cursor = JSON.stringify(nextKey);
+      if (cursors.has(cursor)) {
+        g2gPendingOrderScans.delete(scanKey);
+        throw new Error("G2G orders: repeated pagination cursor");
+      }
+      cursors.add(cursor);
+      scans.set(scanKey, { pageSize, nextKey, cursors });
+    }
+  }
+  for (const status of ["preparing", "delivering"]) {
+    const scanKey = JSON.stringify([g2gSellerId(), status]);
+    if (scans.has(scanKey)) g2gPendingOrderScans.set(scanKey, scans.get(scanKey));
+    else g2gPendingOrderScans.delete(scanKey);
   }
   return [...out.values()];
 }

@@ -59,6 +59,7 @@ const REAL_DEPS = {
   AutoFarmSnapshot: () => require("../models/AutoFarmSnapshot"),
   BotAccount: () => require("../models/BotAccount"),
   SaleSignal: () => require("../models/SaleSignal"),
+  G2gOrderReceipt: () => require("../models/G2gOrderReceipt"),
   rentFarmCapacity: () => require("./rentFarmCapacity"),
   unclaimedCoverage: () => require("./unclaimedCoverage"),
   unclaimedListingAudit: () => require("./unclaimedListingAudit"),
@@ -651,7 +652,7 @@ async function realisedSales(ctx) {
       const seenSale = new Set();
       const signalListings = new Set();
       signals.forEach((sg, i) => {
-        if (isRentFarmTitle(sg.name)) return;
+        if (isRentFarmTitle(sg.name) || String(sg.marketplace).toLowerCase() === "g2g") return;
         const dk = String(sg.dedupeKey || "");
         const m = /^sold:([0-9a-f]{24}):.*:(\d+)$/i.exec(dk);
         // A hand-recorded sale writes one signal per (account, game) at the
@@ -694,17 +695,21 @@ async function realisedSales(ctx) {
         add(r.marketplace, r.price);
       }
 
-      // updatedAt bounds the read: a row whose unit was delivered inside the
-      // window was saved inside it. Newest first, so the cap can only ever
-      // drop the OLDEST rows, never this month's sales.
+      // Current row prices qualify Eldorado/PlayerAuctions ledger sales.
+      // G2G uses original paid receipts regardless of the listing's update time.
       const ledgerRows = await MarketplaceListing.find(
         {
-          marketplace: { $in: UNIT_LEDGER_MARKETS },
-          price: { $gt: 0 },
           bulkOfferId: null,
           rentFarm: { $ne: true },
           funpaySource: null,
-          updatedAt: { $gte: since },
+          $or: [
+            { marketplace: "g2g" },
+            {
+              marketplace: { $in: UNIT_LEDGER_MARKETS.filter((m) => m !== "g2g") },
+              price: { $gt: 0 },
+              updatedAt: { $gte: since },
+            },
+          ],
         },
         { marketplace: 1, price: 1, title: 1, "units.deliveredAt": 1, "units.orderId": 1 },
       )
@@ -713,7 +718,7 @@ async function realisedSales(ctx) {
         .lean();
       const sinceMs = since.getTime();
       for (const r of ledgerRows) {
-        if (isRentFarmTitle(r.title)) continue;
+        if (isRentFarmTitle(r.title) || r.marketplace === "g2g") continue;
         for (const u of r.units || []) {
           if (!u || !u.orderId || !u.deliveredAt) continue;
           const at = new Date(u.deliveredAt).getTime();
@@ -722,6 +727,12 @@ async function realisedSales(ctx) {
         }
       }
 
+      const g2gSales = await require("./g2gSaleReconciliation").loadRealisedSales(
+        ledgerRows.filter((r) => !isRentFarmTitle(r.title)), since,
+        { Receipt: ctx.dep("G2gOrderReceipt") },
+      );
+      for (const sale of g2gSales)
+        for (let n = 0; n < sale.qty; n++) add("g2g", sale.price);
       return { byVenue, overall: ceilingOf(all), top: topPrices(all), count: all.length };
     })();
   }

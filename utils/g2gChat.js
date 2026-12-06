@@ -99,7 +99,9 @@ function pickDmChannel(channels, sellerId, buyerId) {
     if (!ids.length) return canonical.includes(String(c.url || ""));
     return ids.includes(me) && ids.includes(them);
   });
-  return ok.find((c) => canonical.includes(String(c.url || ""))) || ok[0] || null;
+  return (
+    ok.find((c) => canonical.includes(String(c.url || ""))) || ok[0] || null
+  );
 }
 
 // Send and WAIT until SendBird has the message.
@@ -120,7 +122,8 @@ function sendAndWait(channel, params) {
       reject(
         new Error(
           "G2G chat: SendBird did not acknowledge the message within " +
-            SEND_ACK_MS / 1000 + "s",
+            SEND_ACK_MS / 1000 +
+            "s",
         ),
       );
     }, SEND_ACK_MS);
@@ -133,7 +136,11 @@ function sendAndWait(channel, params) {
         })
         .onFailed((err) => {
           clearTimeout(timer);
-          reject(err instanceof Error ? err : new Error(String((err && err.message) || err)));
+          reject(
+            err instanceof Error
+              ? err
+              : new Error(String((err && err.message) || err)),
+          );
         });
     } catch (e) {
       clearTimeout(timer);
@@ -154,11 +161,31 @@ function ourMessageIn(messages, sellerId, body) {
   );
 }
 
-async function alreadyInChannel(channel, sellerId, body) {
-  const recent = await channel
-    .createPreviousMessageListQuery({ limit: 30, reverse: true })
-    .load();
-  return ourMessageIn(recent, sellerId, body);
+async function alreadyInChannel(channel, sellerId, body, since) {
+  const start = since == null ? null : new Date(since).getTime();
+  if (since != null && !Number.isFinite(start))
+    throw new Error("G2G chat: invalid handover history boundary");
+  const query = channel.createPreviousMessageListQuery({
+    limit: 100,
+    reverse: true,
+  });
+  for (let page = 0; page < 20; page++) {
+    const messages = await query.load();
+    if (ourMessageIn(messages, sellerId, body)) return true;
+    if (start == null || !messages.length || query.hasNext === false)
+      return false;
+    const times = messages
+      .map((m) => Number(m.createdAt))
+      .filter(Number.isFinite);
+    if (times.length === messages.length && Math.min(...times) <= start)
+      return false;
+    // Without SDK pagination metadata there is no proof the scan covers the
+    // plan's lifetime; a manual paste may precede this page.
+    if (query.hasNext !== true) break;
+  }
+  throw new Error(
+    "G2G chat: could not establish handover history; operator review required",
+  );
 }
 
 // Messages SendBird acknowledged but that never showed up on read-back. Not
@@ -181,14 +208,17 @@ function sdkAvailable() {
 // Send `text` to the DM channel we share with `buyerId`. Throws — loudly and
 // specifically — when it cannot, because a silent failure here means a buyer
 // paid and received nothing.
-async function sendToBuyer(buyerId, text, { dryRun } = {}) {
+async function sendToBuyer(buyerId, text, { dryRun, beforeSend, since } = {}) {
   const buyer = String(buyerId || "");
   if (!buyer) throw new Error("G2G chat: no buyer id");
   const body = String(text || "");
-  if (!body.trim()) throw new Error("G2G chat: refusing to send an empty message");
+  if (!body.trim())
+    throw new Error("G2G chat: refusing to send an empty message");
 
   if (body.length > MAX_MESSAGE_CHARS) {
-    throw new Error("G2G chat: message exceeds the 5,000-character limit; split the handover before sending");
+    throw new Error(
+      "G2G chat: message exceeds the 5,000-character limit; split the handover before sending",
+    );
   }
 
   if (dryRun) {
@@ -247,15 +277,23 @@ async function sendToBuyer(buyerId, text, { dryRun } = {}) {
       // Chat on an order (see marketplaces.g2gOpenDmChannel), then re-check
       // that what came back really is a private 2-member DM before sending.
       const url = await mp.g2gOpenDmChannel(buyer);
-      channel = pickDmChannel([await sb.groupChannel.getChannel(url)], sellerId, buyer);
+      channel = pickDmChannel(
+        [await sb.groupChannel.getChannel(url)],
+        sellerId,
+        buyer,
+      );
       if (!channel) {
         throw new Error(
-          "G2G chat: the channel G2G opened (" + url + ") is not a private DM " +
-            "with buyer " + buyer + " — refusing to send a credential into it",
+          "G2G chat: the channel G2G opened (" +
+            url +
+            ") is not a private DM " +
+            "with buyer " +
+            buyer +
+            " — refusing to send a credential into it",
         );
       }
     }
-    if (await alreadyInChannel(channel, sellerId, body).catch(() => false)) {
+    if (await alreadyInChannel(channel, sellerId, body, since)) {
       return {
         buyerId: buyer,
         channelUrl: channel.url,
@@ -275,6 +313,9 @@ async function sendToBuyer(buyerId, text, { dryRun } = {}) {
       e.__g2gChatDropped = true;
       throw e;
     }
+    // Run after connecting, opening the channel and reading history: every
+    // await before this point is an opportunity for ownership to change.
+    if (beforeSend) await beforeSend();
     const sent = await sendAndWait(channel, { message: body });
 
     // sendUserMessage RESOLVING IS NOT PROOF THE BUYER GOT IT.
@@ -312,7 +353,10 @@ async function sendToBuyer(buyerId, text, { dryRun } = {}) {
         // buyer in it".
         const vchannel = await verifier.groupChannel.getChannel(channel.url);
         if (vchannel) {
-          const check = vchannel.createPreviousMessageListQuery({ limit: 10, reverse: true });
+          const check = vchannel.createPreviousMessageListQuery({
+            limit: 10,
+            reverse: true,
+          });
           confirmed = ourMessageIn(await check.load(), sellerId, body);
         }
       } finally {
@@ -365,5 +409,5 @@ module.exports = {
   pickDmChannel,
   sendAndWait,
   sendToBuyer,
-  __test: { ourMessageIn },
+  __test: { ourMessageIn, alreadyInChannel },
 };

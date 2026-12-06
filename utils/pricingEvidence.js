@@ -108,19 +108,23 @@ async function buildSnapshot() {
   const global = [];
   let farmSkipped = 0;
 
-  // 1. The unit-ledger markets: one entry per delivered unit. updatedAt bounds
-  // the read (a row whose unit was delivered inside the window was saved
-  // inside it), newest first so the cap can only drop the oldest rows.
+  // 1. Ledger markets, newest first. G2G uses original order receipts below:
+  // its present listing price and update time cannot qualify historical sales.
   const ledgerRows = await MarketplaceListing.find(
     {
-      marketplace: { $in: UNIT_LEDGER_MARKETS },
-      price: { $gt: 0 },
       bulkOfferId: null,
       rentFarm: { $ne: true },
       // FunPay resale rows sell an account bought elsewhere at a cost-plus price:
       // never evidence for what our own bundles fetch.
       funpaySource: null,
-      updatedAt: { $gte: since },
+      $or: [
+        { marketplace: "g2g" },
+        {
+          marketplace: { $in: UNIT_LEDGER_MARKETS.filter((m) => m !== "g2g") },
+          price: { $gt: 0 },
+          updatedAt: { $gte: since },
+        },
+      ],
     },
     { marketplace: 1, price: 1, title: 1, "units.deliveredAt": 1, "units.orderId": 1 },
   )
@@ -138,6 +142,10 @@ async function buildSnapshot() {
     const mkt = String(row.marketplace || "").toLowerCase();
     const price = Number(row.price) || 0;
     if (price <= 0 || !mkt) continue;
+    if (mkt === "g2g") {
+      unitLedgerRows.add(String(row._id).toLowerCase());
+      continue;
+    }
     for (const u of row.units || []) {
       if (!u || !u.orderId || !u.deliveredAt) continue;
       // This row's sales are its units, whichever side of the window they fall.
@@ -146,6 +154,19 @@ async function buildSnapshot() {
       deliveredUnits++;
       global.push(price);
       push(platform, mkt, price);
+    }
+  }
+
+  // G2G outcomes are reconciled independently of proof presence. One entry
+  // per paid marketplace unit, globally deduplicated across replacement rows.
+  const g2gSales = await require("./g2gSaleReconciliation").loadRealisedSales(
+    ledgerRows.filter((r) => !isFarmSale(r.title)), since,
+  );
+  for (const sale of g2gSales) {
+    for (let n = 0; n < sale.qty; n++) {
+      deliveredUnits++;
+      global.push(sale.price);
+      push(platform, "g2g", sale.price);
     }
   }
 
@@ -167,6 +188,7 @@ async function buildSnapshot() {
       return;
     }
     const mkt = String(row.marketplace || "").toLowerCase();
+    if (mkt === "g2g") return; // canonical receipt is the only G2G sale source
     const gk = String(row.gameKey || "").toLowerCase();
     const price = Number(row.priceUsd) || 0;
     if (price <= 0) return;
@@ -212,6 +234,7 @@ async function buildSnapshot() {
     // Its sale is already in, from its delivered units or its own signals.
     if (id && (unitLedgerRows.has(id) || signalListings.has(id))) continue;
     const mkt = String(row.marketplace || "").toLowerCase();
+    if (mkt === "g2g") continue;
     const price = Number(row.price) || 0;
     if (price <= 0) continue;
     soldCounted++;

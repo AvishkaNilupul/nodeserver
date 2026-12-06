@@ -268,6 +268,7 @@ function healthyDeps(over = {}) {
     connectors: fakeConnectors(),
     FarmServiceOrder: fakeModel([]),
     MarketplaceListing: fakeModel(listings),
+    G2gOrderReceipt: fakeModel([]),
     UnclaimedAccount: fakeModel(ledger),
     AvailableAccount: fakeModel(pool),
     FleetSnapshot: fakeModel([{ at: ago(15 * MIN) }]),
@@ -1205,4 +1206,60 @@ test("an unreadable offer list is unknown, never ok", async () => {
   assert.strictEqual(out.status, "unknown");
   assert.ok(out.threshold && out.threshold.length, "even an unknown states its threshold");
   assert.match(out.detail, /failure to measure/);
+});
+
+test("G2G venue ceiling uses paid receipts once, independent of current listing price and replacement handovers", async () => {
+  const DAY = 24 * HOUR;
+  const refs = ["paid-1", "paid-1-R1", "cancelled-1"];
+  const rows = [
+    listing({
+      marketplace: "g2g",
+      externalId: "current",
+      price: 2,
+      updatedAt: ago(2 * MIN),
+      units: [],
+    }),
+    listing({
+      _id: "historical",
+      marketplace: "g2g",
+      status: "sold",
+      price: 0,
+      updatedAt: ago(300 * DAY),
+      units: refs.map((orderId) => ({ orderId, deliveredAt: ago(DAY) })),
+    }),
+  ];
+  const receipts = [
+    {
+      orderItemId: "paid-1",
+      status: "completed",
+      purchasedQty: 5,
+      deliveredQty: 5,
+      refundedQty: 0,
+      currency: "USD",
+      unitPriceUsd: 1,
+      deliveredAt: ago(DAY),
+    },
+    {
+      orderItemId: "cancelled-1",
+      status: "cancelled",
+      purchasedQty: 10,
+      deliveredQty: 10,
+      refundedQty: 10,
+      currency: "USD",
+      unitPriceUsd: 99,
+      deliveredAt: ago(DAY),
+    },
+  ];
+  const check = await runCheck(
+    "listings.venuePrice",
+    healthyDeps({
+      MarketplaceListing: fakeModel(rows),
+      SaleSignal: fakeModel([]),
+      G2gOrderReceipt: fakeModel(receipts),
+    }),
+  );
+  assert.equal(check.status, "warn");
+  assert.equal(check.measured, 1);
+  assert.equal(check.items[0].venueMax, 1);
+  assert.match(check.detail, /g2g \$1\.00/);
 });

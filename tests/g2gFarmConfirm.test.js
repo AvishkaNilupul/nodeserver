@@ -16,8 +16,14 @@ const mp = require("../utils/marketplaces");
 const farm = require("../utils/g2gFarmService");
 const FarmServiceOrder = require("../models/FarmServiceOrder");
 
-const FARM = fs.readFileSync(path.join(__dirname, "..", "utils", "g2gFarmService.js"), "utf8");
-const FULFILLER = fs.readFileSync(path.join(__dirname, "..", "utils", "g2gFulfiller.js"), "utf8");
+const FARM = fs.readFileSync(
+  path.join(__dirname, "..", "utils", "g2gFarmService.js"),
+  "utf8",
+);
+const FULFILLER = fs.readFileSync(
+  path.join(__dirname, "..", "utils", "g2gFulfiller.js"),
+  "utf8",
+);
 
 function fakeRow(extra) {
   return Object.assign(
@@ -54,12 +60,18 @@ test("REGRESSION: a refused count after a verified send leaves the row 'sent'", 
     mp,
     "g2gSetDeliveredQty",
     async () => {
-      throw new Error("G2G delivered qty failed (HTTP 500): Internal server error");
+      throw new Error(
+        "G2G delivered qty failed (HTTP 500): Internal server error",
+      );
     },
     () => farm.confirmFarmOnG2g(row, "1789000000000ABCD-1", 1),
   );
   assert.strictEqual(r.confirmed, false);
-  assert.strictEqual(row.state, "sent", "not 'failed' — the buyer has the account");
+  assert.strictEqual(
+    row.state,
+    "sent",
+    "not 'failed' — the buyer has the account",
+  );
   assert.strictEqual(row.deliveredAt, null, "G2G has not counted it yet");
   assert.match(row.lastError, /confirm it on the G2G order page/);
   assert.ok(row.saves >= 1);
@@ -67,8 +79,11 @@ test("REGRESSION: a refused count after a verified send leaves the row 'sent'", 
 
 test("an accepted count closes the row", async () => {
   const row = fakeRow();
-  const r = await withStub(mp, "g2gSetDeliveredQty", async () => ({}), () =>
-    farm.confirmFarmOnG2g(row, "1789000000000ABCD-1", 1),
+  const r = await withStub(
+    mp,
+    "g2gSetDeliveredQty",
+    async () => ({}),
+    () => farm.confirmFarmOnG2g(row, "1789000000000ABCD-1", 1),
   );
   assert.strictEqual(r.confirmed, true);
   assert.strictEqual(row.state, "delivered");
@@ -77,7 +92,10 @@ test("an accepted count closes the row", async () => {
 
 test("deliverFarmOrder reports 'sent, confirm it', never an error, on a refused count", () => {
   const fn = FARM.slice(FARM.indexOf("async function deliverFarmOrder("));
-  const step3 = fn.slice(fn.indexOf("// 3. Only now"), fn.indexOf("} catch (e) {", fn.indexOf("// 3. Only now")));
+  const step3 = fn.slice(
+    fn.indexOf("// 3. Only now"),
+    fn.indexOf("} catch (e) {", fn.indexOf("// 3. Only now")),
+  );
   assert.match(step3, /await confirmFarmOnG2g\(row, orderId, qty\)/);
   assert.match(step3, /awaitingConfirm: true/);
   assert.doesNotMatch(step3, /alertFarmFailure|state = "failed"/);
@@ -88,8 +106,14 @@ test("deliverFarmOrder reports 'sent, confirm it', never an error, on a refused 
 test("the fulfiller pages a farm 'awaitingConfirm' as SENT, not as a failure", () => {
   // deliverFarmOrder's result is the loop's `r`, so the bundle path's routing
   // covers rent-farm orders too.
-  assert.match(FULFILLER, /\(await farmService\.deliverFarmOrder\(order, \{ dryRun \}\)\) \|\|/);
-  assert.match(FULFILLER, /if \(r\.awaitingConfirm && !r\.error\) \{\s*await alertSentAwaitingConfirm/);
+  assert.match(
+    FULFILLER,
+    /\(await farmService\.deliverFarmOrder\(order, \{ dryRun \}\)\) \|\|/,
+  );
+  assert.match(
+    FULFILLER,
+    /if \(\(r\.awaitingConfirm && !r\.error\) \|\| \(r\.error && r\.sent\)\) \{\s*await alertSentAwaitingConfirm/,
+  );
 });
 
 /* ------------------ closing rows the owner confirmed by hand --------------- */
@@ -121,14 +145,30 @@ test("REGRESSION: a row the owner confirmed on G2G is closed", async () => {
         () => farm.closeConfirmedFarmOrders(),
       ),
   );
-  assert.deepStrictEqual(asked, ["AAA-1", "BBB-1", "CCC-1", "DDD-1"], "the g2g: prefix is stripped");
+  assert.deepStrictEqual(
+    asked,
+    ["AAA-1", "BBB-1", "CCC-1", "DDD-1"],
+    "the g2g: prefix is stripped",
+  );
   assert.strictEqual(r.closed, 2);
   assert.strictEqual(confirmed.state, "delivered");
   assert.ok(confirmed.deliveredAt instanceof Date);
-  assert.strictEqual(oldFailed.state, "delivered", "a count-refused 'failed' row closes too");
-  assert.strictEqual(waiting.state, "sent", "not confirmed on G2G yet — stays open");
+  assert.strictEqual(
+    oldFailed.state,
+    "delivered",
+    "a count-refused 'failed' row closes too",
+  );
+  assert.strictEqual(
+    waiting.state,
+    "sent",
+    "not confirmed on G2G yet — stays open",
+  );
   assert.strictEqual(waiting.deliveredAt, null);
-  assert.strictEqual(unreadable.state, "sent", "an unreadable order is left for the next pass");
+  assert.strictEqual(
+    unreadable.state,
+    "sent",
+    "an unreadable order is left for the next pass",
+  );
 
   // Only G2G rows whose credential already went out.
   assert.strictEqual(query.market, "g2g");
@@ -139,17 +179,26 @@ test("REGRESSION: a row the owner confirmed on G2G is closed", async () => {
 
 test("a partial delivery count does not close the row", async () => {
   const row = fakeRow({ orderId: "g2g:EEE-1" });
-  await withStub(FarmServiceOrder, "find", async () => [row], () =>
-    withStub(mp, "g2gOrder", async () => ({ purchased_qty: 3, delivered_qty: 2 }), () =>
-      farm.closeConfirmedFarmOrders(),
-    ),
+  await withStub(
+    FarmServiceOrder,
+    "find",
+    async () => [row],
+    () =>
+      withStub(
+        mp,
+        "g2gOrder",
+        async () => ({ purchased_qty: 3, delivered_qty: 2 }),
+        () => farm.closeConfirmedFarmOrders(),
+      ),
   );
   assert.strictEqual(row.state, "sent");
 });
 
 test("the sweep runs on its own timer, behind the auto-deliver flag", () => {
-  assert.match(FULFILLER, /loop\(sweepConfirmedFarmOrders, CONFIRM_SWEEP_MS,/);
-  const fn = FULFILLER.slice(FULFILLER.indexOf("async function sweepConfirmedFarmOrders("));
+  assert.match(FULFILLER, /loop\(\s*sweepConfirmedFarmOrders,\s*CONFIRM_SWEEP_MS,/);
+  const fn = FULFILLER.slice(
+    FULFILLER.indexOf("async function sweepConfirmedFarmOrders("),
+  );
   assert.match(fn.slice(0, 300), /if \(!af\.g2gAutoDeliver\) return/);
   assert.match(fn.slice(0, 300), /farmService\.closeConfirmedFarmOrders\(\)/);
 });
