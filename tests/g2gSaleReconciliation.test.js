@@ -135,7 +135,7 @@ test("reconciliation stamps proof-complete purchases independently, preserves ca
   assert.equal(rows[2].units[0].orderId, "123ABC-1-R1");
   assert.equal(snapshots.length, 2);
 });
-test("order read failures explicitly invalidate old pricing evidence without stamping or releasing stock", async () => {
+test("unseen order read failures stay unknown without stamping or releasing stock", async () => {
   const writes = [],
     receiptWrites = [];
   const result = await sales.reconcileRecordedOrders({
@@ -158,7 +158,7 @@ test("order read failures explicitly invalidate old pricing evidence without sta
   });
   assert.equal(result.unknown, 1);
   assert.deepEqual(writes, []);
-  assert.equal(receiptWrites[0].$set.status, "unknown");
+  assert.equal(receiptWrites[0].$setOnInsert.status, "unknown");
 });
 
 test("malformed quantities cannot silently turn a refund into a paid unit", () => {
@@ -251,4 +251,48 @@ test("ambiguous primary handovers on multiple listing rows are never inferred as
   });
   assert.equal(result.checked, 1);
   assert.equal(writes, 0);
+});
+
+test("authentication failure preserves the last validated paid outcome and retries without waiting six hours", async () => {
+  const previous = receipt({ checkedAt: at, attemptedAt: at });
+  let calls = 0;
+  const deps = {
+    Listing: {
+      find: () => ({ lean: async () => [row("one", ["123ABC-1"])] }),
+      updateOne: async () =>
+        assert.fail("must not infer a fresh delivery on a failed read"),
+    },
+    Receipt: {
+      find: () => ({ lean: async () => [previous] }),
+      updateOne: async (q, u) => {
+        Object.assign(previous, u.$set);
+      },
+    },
+    mp: {
+      g2gOrder: async () => {
+        calls++;
+        throw Object.assign(Error("expired"), { status: 440 });
+      },
+    },
+  };
+  const failedAt = new Date(at.getTime() + 7 * 3600000);
+  await sales.reconcileRecordedOrders({ now: failedAt, deps });
+  assert.equal(previous.status, "completed");
+  assert.deepEqual(previous.checkedAt, at);
+  assert.equal(previous.lastReadErrorKind, "authentication");
+  assert.equal(sales.paidDeliveredQuantity(previous), 3);
+  await sales.reconcileRecordedOrders({
+    now: new Date(+failedAt + 4 * 60000),
+    deps,
+  });
+  assert.equal(calls, 1, "failed order lookup has a short backoff");
+  await sales.reconcileRecordedOrders({
+    now: new Date(+failedAt + 6 * 60000),
+    deps,
+  });
+  assert.equal(
+    calls,
+    2,
+    "it retries after five minutes despite a recent failed attempt",
+  );
 });

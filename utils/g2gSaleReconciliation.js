@@ -156,38 +156,80 @@ async function reconcile({
     }
   const old = await Receipt.find(
     { orderItemId: { $in: [...owners.keys()] } },
-    { orderItemId: 1, checkedAt: 1 },
+    {
+      orderItemId: 1,
+      checkedAt: 1,
+      attemptedAt: 1,
+      lastReadFailedAt: 1,
+      status: 1,
+    },
   ).lean();
-  const checks = new Map(
-    old.map((r) => [r.orderItemId, validDate(r.checkedAt)?.getTime() || 0]),
-  );
-  const cutoff = new Date(now).getTime() - 6 * 60 * 60 * 1000;
+  const checks = new Map(old.map((r) => [r.orderItemId, r]));
+  const stamp = (value) => validDate(value)?.getTime() || 0;
   const ids = [...owners.keys()]
-    .filter((id) => force || (checks.get(id) || 0) < cutoff)
-    .sort((a, b) => (checks.get(a) || 0) - (checks.get(b) || 0))
+    .filter((id) => {
+      if (force || !checks.has(id)) return true;
+      const r = checks.get(id);
+      const failed =
+        r.status === "unknown" ||
+        stamp(r.lastReadFailedAt) >= stamp(r.checkedAt);
+      const last = stamp(r.attemptedAt) || stamp(r.checkedAt);
+      return (
+        new Date(now).getTime() - last >=
+        (failed ? 5 * 60 * 1000 : 6 * 60 * 60 * 1000)
+      );
+    })
+    .sort(
+      (a, b) =>
+        (stamp(checks.get(a)?.attemptedAt) || stamp(checks.get(a)?.checkedAt)) -
+        (stamp(checks.get(b)?.attemptedAt) || stamp(checks.get(b)?.checkedAt)),
+    )
     .slice(0, limit);
   const result = { checked: 0, stamped: 0, cancelled: 0, unknown: 0 };
   for (const id of ids) {
     let receipt;
     try {
       receipt = receiptFromOrder(id, await mp.g2gOrder(id), now);
+    } catch (e) {
+      // Failed authentication/transport is not a new marketplace outcome.
+      // Keep the last validated purchase and its original as-of timestamp.
+      const status = Number(e.status || e.response?.status);
+      const kind = [401, 440].includes(status)
+        ? "authentication"
+        : status === 404
+          ? "not_found"
+          : /^G2G reconciliation:/.test(String(e.message))
+            ? "invalid_response"
+            : "unavailable";
       await Receipt.updateOne(
         { orderItemId: id },
-        { $set: receipt },
-        { upsert: true },
-      );
-      result.checked++;
-    } catch {
-      // An unavailable order must not leave a previously completed receipt
-      // eligible for pricing as if the read had just succeeded.
-      await Receipt.updateOne(
-        { orderItemId: id },
-        { $set: { status: "unknown", checkedAt: new Date(now) } },
+        {
+          $set: {
+            attemptedAt: new Date(now),
+            lastReadFailedAt: new Date(now),
+            lastReadErrorKind: kind,
+          },
+          $setOnInsert: { status: "unknown", checkedAt: new Date(now) },
+        },
         { upsert: true },
       );
       result.unknown++;
       continue;
     }
+    await Receipt.updateOne(
+      { orderItemId: id },
+      {
+        $set: {
+          ...receipt,
+          attemptedAt: new Date(now),
+          lastReadFailedAt: null,
+          lastReadErrorKind: "",
+          source: "seller_api",
+        },
+      },
+      { upsert: true },
+    );
+    result.checked++;
     if (receipt.status === "cancelled") result.cancelled++;
     if (
       !receipt.deliveredAt ||
