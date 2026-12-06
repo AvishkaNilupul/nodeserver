@@ -1,0 +1,745 @@
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const Module = require("node:module");
+const baseOrder = {
+  orderItemId: "order-fresh",
+  offerId: "offer",
+  buyerId: "buyer",
+  status: "preparing",
+  purchasedQty: 2,
+  deliveredQty: 0,
+  refundedQty: 0,
+};
+const raw = (extra = {}) => ({
+  order_item_id: baseOrder.orderItemId,
+  offer_id: "offer",
+  buyer_id: "buyer",
+  order_item_status: "preparing",
+  purchased_qty: 2,
+  delivered_qty: 0,
+  refunded_qty: 0,
+  ...extra,
+});
+function fixture(units) {
+  return {
+    _id: "listing",
+    externalId: "offer",
+    set: "set",
+    units:
+      units ||
+      ["a", "b", "c"].map((login) => ({
+        accountId: login,
+        login,
+        orderId: "",
+        messagedAt: null,
+      })),
+    markModified() {},
+    async save() {},
+  };
+}
+async function harness(
+  {
+    listing = fixture(),
+    read = () => raw(),
+    extra = {},
+    chatUnavailable = false,
+  } = {},
+  fn,
+) {
+  const file = require.resolve("../utils/g2gFulfiller"),
+    original = Module._load;
+  const sent = [],
+    notices = [],
+    confirmed = [],
+    events = [],
+    contexts = [],
+    reads = [];
+  const stocks = {
+    "../models/MarketplaceListing": { findOne: async () => listing },
+    "../models/BotAccount": {
+      findById: () => ({ lean: async () => ({ credPassword: "synthetic" }) }),
+    },
+    "../utils/settings": {
+      getAutoFarm: () => ({ g2gAutoDeliver: true, g2gDeliverDryRun: false }),
+      getAccountListingSettings: () => ({ enabled: true, autoDeliver: true }),
+    },
+    "../utils/marketplaces": {
+      g2gOrderCounts: async () => ({ preparing: 1 }),
+      g2gPendingOrders: async () => [{ ...baseOrder }],
+      g2gOrder: async (id) => {
+        reads.push(id);
+        return read(reads.length, sent, notices);
+      },
+      g2gStartDeliver: async () => {
+        throw Error("state transition rejected");
+      },
+      g2gMarkDelivering: async () => {
+        throw Error("state transition rejected");
+      },
+      g2gSetDeliveredQty: async (_id, qty) => confirmed.push(qty),
+    },
+    "../utils/g2gStockEligibility": {
+      eligibleArchiveUnits: async (_row, units) => units,
+      assertDistinctArchiveIdentities: async () => true,
+    },
+    "../utils/g2gDeliveryOwnership": {
+      assertOutstandingOwnership: async () => {},
+    },
+    "../utils/g2gChat": {
+      MAX_MESSAGE_CHARS: 5000,
+      canSend: () => !chatUnavailable,
+      sendToBuyer: async (_buyer, text, opts) => {
+        if (chatUnavailable) {
+          const e = Error("chat offline");
+          e.__g2gChatUnavailable = true;
+          throw e;
+        }
+        await opts.beforeSend();
+        sent.push(text);
+      },
+    },
+    "../utils/eldoradoFulfiller": {
+      eldoradoDeliveryCode: (login, password) =>
+        `Login: ${login}\nPassword: ${password}`,
+    },
+    "../utils/secretBox": { decrypt: (x) => x },
+    "../utils/telegram": {
+      sendTelegram: async (text) => {
+        notices.push(text);
+        return { sent: 1, failed: 0 };
+      },
+    },
+    "../utils/g2gFarmService": { deliverFarmOrder: async () => null },
+    "../utils/epicG2g": {
+      deliverOrder: async () => null,
+      proofFor: async () => null,
+    },
+    "../utils/steamG2g": { deliverOrder: async () => null },
+    "../utils/intakeWatch": {
+      ok: async () => events.push("ok"),
+      failed: async (_market, _error, context) => {
+        events.push("failed");
+        contexts.push(context);
+      },
+    },
+    "../utils/systemLog": { logEvent: async () => {} },
+    "../models/FarmServiceOrder": {
+      findOne: () => ({ lean: async () => null }),
+    },
+    ...extra,
+  };
+  const map = new Map(
+    Object.entries(stocks).map(([name, value]) => [
+      require.resolve(name),
+      value,
+    ]),
+  );
+  Module._load = function (request, parent) {
+    let resolved;
+    try {
+      resolved = Module._resolveFilename(request, parent);
+    } catch {}
+    return map.has(resolved)
+      ? map.get(resolved)
+      : original.apply(this, arguments);
+  };
+  delete require.cache[file];
+  try {
+    return await fn(require(file), {
+      listing,
+      sent,
+      notices,
+      confirmed,
+      events,
+      contexts,
+      reads,
+    });
+  } finally {
+    Module._load = original;
+    delete require.cache[file];
+  }
+}
+
+test("normal worker allocates only one when one of two was manually delivered after discovery", async () => {
+  await harness({ read: () => raw({ delivered_qty: 1 }) }, async (g, state) => {
+    const r = await g.deliverPendingOrders();
+    assert.equal(r.results[0].delivered, 2);
+    assert.equal(state.sent.length, 1);
+    assert.match(state.sent[0], /ACCOUNT 2 of 2/);
+    assert.deepEqual(state.confirmed, [2]);
+    assert.equal(state.listing.g2gOrderProgress[0].initialDeliveredQty, 1);
+  });
+});
+test("normal worker allocates and discloses nothing when the discovered two-unit order was cancelled", async () => {
+  await harness(
+    { read: () => raw({ order_item_status: "cancelled" }) },
+    async (g, s) => {
+      const r = await g.deliverPendingOrders();
+      assert.match(r.results[0].skipped, /terminal/);
+      assert.equal(s.sent.length, 0);
+      assert.ok(s.listing.units.every((u) => !u.orderId));
+      assert.equal(s.notices.filter((t) => t.includes("Password:")).length, 0);
+    },
+  );
+});
+for (const [status, delivered] of [
+  ["cancelled", 0],
+  ["preparing", 1],
+])
+  test(`fresh SDK boundary refuses ${status === "cancelled" ? "cancellation" : "ambiguous manual partial"} after reservation`, async () => {
+    await harness(
+      {
+        read: (n) =>
+          raw(
+            n >= 4
+              ? { order_item_status: status, delivered_qty: delivered }
+              : {},
+          ),
+      },
+      async (g, s) => {
+        const r = await g.deliverPendingOrders();
+        assert.match(r.results[0].error, /no longer|cannot be mapped/);
+        assert.equal(s.sent.length, 0);
+        assert.equal(
+          s.listing.units.filter((u) => u.orderId === baseOrder.orderItemId)
+            .length,
+          2,
+        );
+        assert.ok(s.listing.units.every((u) => !u.messagedAt));
+      },
+    );
+  });
+test("every successive SDK message gets a new order read and cancellation preserves the first handover", async () => {
+  await harness(
+    {
+      read: (_n, sent) =>
+        raw(sent.length ? { order_item_status: "cancelled" } : {}),
+    },
+    async (g, s) => {
+      const r = await g.deliverPendingOrders();
+      assert.ok(r.results[0].error);
+      assert.equal(s.sent.length, 1);
+      assert.deepEqual(
+        s.listing.units.filter((u) => u.orderId).map((u) => !!u.messagedAt),
+        [true, false],
+      );
+      assert.equal(s.confirmed.length, 0);
+    },
+  );
+});
+test("Telegram credential disclosure also re-reads cancellation after chat becomes unavailable", async () => {
+  await harness(
+    {
+      chatUnavailable: true,
+      read: (n) => raw(n >= 4 ? { order_item_status: "cancelled" } : {}),
+    },
+    async (g, s) => {
+      const r = await g.deliverPendingOrders();
+      assert.ok(r.results[0].error);
+      assert.equal(s.notices.filter((t) => t.includes("Password:")).length, 0);
+      assert.ok(s.listing.units.every((u) => !u.messagedAt));
+    },
+  );
+});
+test("free duplicates with different account IDs count once and allocation picks distinct normalized logins", async () => {
+  const l = fixture([
+    { accountId: "id-a", login: "Same" },
+    { accountId: "id-b", login: " same " },
+    { accountId: "id-c", login: "Other" },
+  ]);
+  await harness({ listing: l }, async (g, s) => {
+    assert.equal(await g.realStockFor(l), 2);
+    const r = await g.deliverPendingOrders();
+    assert.equal(r.results[0].delivered, 2);
+    assert.equal(s.sent.length, 2);
+    assert.equal(s.sent.filter((t) => t.includes("Login: Same")).length, 1);
+    assert.equal(l.units[1].orderId, undefined);
+  });
+});
+test("existing duplicate normalized reservations refuse handover without releasing or replacing them", async () => {
+  const l = fixture([
+    { accountId: "a", login: "Same", orderId: baseOrder.orderItemId },
+    { accountId: "b", login: " same ", orderId: baseOrder.orderItemId },
+  ]);
+  await harness({ listing: l }, async (g, s) => {
+    const r = await g.deliverPendingOrders();
+    assert.match(r.results[0].error, /duplicate normalized/);
+    assert.equal(s.sent.length, 0);
+    assert.equal(l.units.length, 2);
+    assert.ok(l.units.every((u) => u.orderId === baseOrder.orderItemId));
+  });
+});
+test("degraded paid discovery reports intake failure while dispatching verified fresh head orders", async () => {
+  const found = [{ ...baseOrder }];
+  Object.defineProperty(found, "discoveryErrors", {
+    value: ["older cursor refused"],
+  });
+  await harness(
+    {
+      extra: {
+        "../utils/marketplaces": {
+          g2gOrderCounts: async () => ({ preparing: 1 }),
+          g2gPendingOrders: async () => found,
+          g2gOrder: async () => raw({ order_item_status: "cancelled" }),
+        },
+      },
+    },
+    async (g, s) => {
+      await g.deliverPendingOrders();
+      assert.deepEqual(s.events, ["failed"]);
+      assert.deepEqual(s.contexts, [{ partial: true }]);
+      assert.equal(s.sent.length, 0);
+    },
+  );
+});
+
+function proofMp(item) {
+  return {
+    g2gOrders: async (opts) =>
+      opts.status === "completed" ? [{ ...baseOrder, deliveredQty: 2 }] : [],
+    g2gOrder: async () =>
+      raw({
+        order_item_status: "completed",
+        delivered_qty: 2,
+        require_delivery_proof: true,
+        ...item,
+      }),
+    g2gUploadDeliveryProof: async () => {},
+  };
+}
+for (const source of ["bundle", "Epic"])
+  test(`${source} proof counts normalized distinct logins rather than repeated account rows`, async () => {
+    let rendered = 0;
+    const l = fixture(
+      ["Same", " same "].map((login, i) => ({
+        accountId: "id" + i,
+        login,
+        orderId: baseOrder.orderItemId,
+        messagedAt: new Date(),
+        deliveredAt: new Date(),
+      })),
+    );
+    await harness(
+      {
+        listing: l,
+        extra: {
+          "../utils/marketplaces": proofMp(),
+          "../utils/epicG2g": {
+            proofFor: async () =>
+              source === "Epic"
+                ? {
+                    listing: null,
+                    units: [],
+                    accounts: 2,
+                    identityLogins: ["Same", " same "],
+                    sentAt: new Date(),
+                  }
+                : null,
+          },
+          "../utils/playerauctionsProof": {
+            renderProofPng: async () => {
+              rendered++;
+              return Buffer.from("proof");
+            },
+          },
+        },
+      },
+      async (g, s) => {
+        const r = await g.sweepDeliveryProofs();
+        assert.equal(r.uploaded, 0);
+        assert.equal(r.notOurs, 1);
+        assert.equal(rendered, 0);
+        assert.equal(s.notices.length, 1);
+        assert.match(s.notices[0], /Locally evidenced: 1/);
+      },
+    );
+  });
+test("two distinct Epic logins establish two-unit proof coverage without exposing identities in the receipt", async () => {
+  let options;
+  await harness(
+    {
+      extra: {
+        "../utils/marketplaces": proofMp(),
+        "../utils/epicG2g": {
+          proofFor: async () => ({
+            listing: null,
+            units: [],
+            accounts: 2,
+            identityLogins: ["First", " Second "],
+            sentAt: new Date(),
+          }),
+        },
+        "../utils/playerauctionsProof": {
+          renderProofPng: async (value) => {
+            options = value;
+            return Buffer.from("proof");
+          },
+        },
+      },
+    },
+    async (g) => assert.equal((await g.sweepDeliveryProofs()).uploaded, 1),
+  );
+  assert.equal(options.accountCount, 2);
+  assert.ok(!JSON.stringify(options).includes("First"));
+  assert.ok(!JSON.stringify(options).includes("Second"));
+});
+test("negative proof quantities refuse rendering and uploading", async () => {
+  let rendered = 0;
+  await harness(
+    {
+      extra: {
+        "../utils/marketplaces": proofMp({
+          purchased_qty: -2,
+          delivered_qty: -2,
+        }),
+        "../utils/playerauctionsProof": {
+          renderProofPng: async () => rendered++,
+        },
+      },
+    },
+    async (g) => {
+      const r = await g.sweepDeliveryProofs();
+      assert.equal(r.failed, 1);
+      assert.equal(r.uploaded, 0);
+      assert.equal(rendered, 0);
+    },
+  );
+});
+test("proof discovery outages page after repeated failures and retry a failed Telegram acknowledgement", async () => {
+  let attempts = 0;
+  await harness(
+    {
+      extra: {
+        "../utils/marketplaces": {
+          g2gOrders: async () => {
+            throw Error("list unavailable");
+          },
+        },
+        "../utils/telegram": {
+          sendTelegram: async () =>
+            ++attempts <= 2 ? { sent: 0, failed: 1 } : { sent: 1, failed: 0 },
+        },
+      },
+    },
+    async (g) => {
+      for (let i = 0; i < 5; i++) {
+        const r = await g.sweepDeliveryProofs({ now: 1000 + i });
+        assert.equal(r.discoveryErrors.length, 2);
+      }
+      assert.equal(attempts, 4);
+    },
+  );
+});
+
+test("an external delivered increment after the first verified message holds all remaining identities", async () => {
+  await harness(
+    { read: (_n, sent) => raw(sent.length ? { delivered_qty: 1 } : {}) },
+    async (g, s) => {
+      const r = await g.deliverPendingOrders();
+      assert.match(r.results[0].error, /cannot be mapped/);
+      assert.equal(s.sent.length, 1);
+      assert.equal(s.confirmed.length, 0);
+      assert.equal(s.listing.units.filter((u) => u.orderId).length, 2);
+      assert.deepEqual(
+        s.listing.units.filter((u) => u.orderId).map((u) => !!u.messagedAt),
+        [true, false],
+      );
+    },
+  );
+});
+test("a rental hold acquired during the fresh order read is checked after that network wait", async () => {
+  let held = false,
+    ownershipReads = 0;
+  await harness(
+    {
+      read: (n) => {
+        if (n >= 4) held = true;
+        return raw();
+      },
+      extra: {
+        "../utils/g2gDeliveryOwnership": {
+          assertOutstandingOwnership: async () => {
+            ownershipReads++;
+            if (held) throw Error("rental appeared during order read");
+          },
+        },
+      },
+    },
+    async (g, s) => {
+      const r = await g.deliverPendingOrders();
+      assert.match(r.results[0].error, /rental appeared/);
+      assert.equal(s.sent.length, 0);
+      assert.equal(ownershipReads, 1);
+    },
+  );
+});
+
+test("incomplete or mismatched fresh order data never falls back to a stale allocation snapshot", async () => {
+  for (const missing of ["delivered_qty", "refunded_qty", "purchased_qty"])
+    await harness(
+      {
+        read: () => {
+          const item = raw();
+          delete item[missing];
+          return item;
+        },
+      },
+      async (g, s) => {
+        const r = await g.deliverPendingOrders();
+        assert.match(r.results[0].error, /incomplete/);
+        assert.equal(s.sent.length, 0);
+        assert.ok(s.listing.units.every((u) => !u.orderId));
+      },
+    );
+  for (const change of [
+    { buyer_id: "different" },
+    { offer_id: "different" },
+    { order_item_id: "different" },
+  ])
+    await harness({ read: () => raw(change) }, async (g, s) => {
+      const r = await g.deliverPendingOrders();
+      assert.match(r.results[0].error, /mismatch/);
+      assert.equal(s.sent.length, 0);
+    });
+});
+
+test("proof discovery failures accumulate across bounded partial successes until the full queue is read", async () => {
+  let notices = 0;
+  await harness(
+    {
+      extra: {
+        "../utils/marketplaces": {
+          g2gOrders: async (opts) => {
+            if (opts.status === "delivering") return [];
+            if (opts.nextKey === "bad") throw Error("older cursor rejected");
+            const out = [];
+            out.nextKey =
+              opts.nextKey === "b" ? "bad" : opts.nextKey === "a" ? "b" : "a";
+            return out;
+          },
+        },
+        "../utils/telegram": {
+          sendTelegram: async () => {
+            notices++;
+            return { sent: 1, failed: 0 };
+          },
+        },
+      },
+    },
+    async (g) => {
+      for (let i = 0; i < 8; i++)
+        await g.sweepDeliveryProofs({ now: 1000 + i });
+      assert.equal(notices, 1);
+    },
+  );
+});
+test("claim-at-sale bulk packs use whole account quantity and the same available predicate before selecting stock", async () => {
+  const listing = {
+    ...fixture([]),
+    autoClaimSet: true,
+    bulkOfferId: "pack",
+    bulkPackSize: 5,
+  };
+  const candidates = ["held", "a", "b", "c", "d", "e"].map((login) => ({
+    login,
+    accountId: login,
+  }));
+  let claimQty, filtered;
+  await harness(
+    {
+      listing,
+      read: () => raw({ purchased_qty: 1 }),
+      extra: {
+        "../models/DropSet": {
+          findById: () => ({
+            lean: async () => ({ _id: "set", name: "Bundle" }),
+          }),
+        },
+        "../utils/g2gStockEligibility": {
+          eligibleArchiveUnits: async (_listing, rows, opts) => {
+            assert.equal(opts.reservation, "available");
+            return rows.filter((row) => row.login !== "held");
+          },
+        },
+        "../utils/eldoradoFulfiller": {
+          eldoradoDeliveryCode: (login, password) =>
+            `Login: ${login}\nPassword: ${password}`,
+          claimAccountsForSet: async (_set, qty, opts) => {
+            claimQty = qty;
+            filtered = await opts.candidateFilter(candidates);
+            return filtered
+              .slice(0, qty)
+              .map((row) => ({ ...row, password: "synthetic" }));
+          },
+        },
+      },
+    },
+    async (g, s) => {
+      const r = await g.deliverPendingOrders();
+      assert.equal(r.results[0].delivered, 1);
+      assert.equal(claimQty, 5);
+      assert.equal(filtered.length, 5);
+      assert.equal(s.sent.length, 5);
+      assert.ok(s.sent.every((text) => !text.includes("Login: held")));
+    },
+  );
+});
+
+test("different historical logins cannot prove two accounts when the archive identity guard finds one physical account", async () => {
+  let rendered = 0;
+  const listing = fixture(
+    ["oldAlias", "newAlias"].map((login, i) => ({
+      accountId: "id" + i,
+      login,
+      orderId: baseOrder.orderItemId,
+      messagedAt: new Date(),
+      deliveredAt: new Date(),
+    })),
+  );
+  await harness(
+    {
+      listing,
+      extra: {
+        "../utils/marketplaces": proofMp(),
+        "../utils/g2gStockEligibility": {
+          assertDistinctArchiveIdentities: async (_row, units) => {
+            assert.equal(units.length, 2);
+            const error = Error("G2G proof identity: one physical account");
+            error.__g2gProofIdentity = true;
+            throw error;
+          },
+        },
+        "../utils/playerauctionsProof": {
+          renderProofPng: async () => {
+            rendered++;
+            return Buffer.from("proof");
+          },
+        },
+      },
+    },
+    async (g, s) => {
+      const r = await g.sweepDeliveryProofs();
+      assert.equal(r.notOurs, 1);
+      assert.equal(r.uploaded, 0);
+      assert.equal(rendered, 0);
+      assert.match(s.notices[0], /Locally evidenced: 0/);
+    },
+  );
+});
+test("an unavailable historical identity lookup stays retryable instead of certifying a proof or claiming evidence is absent", async () => {
+  let rendered = 0;
+  const listing = fixture(
+    ["a", "b"].map((login) => ({
+      accountId: login,
+      login,
+      orderId: baseOrder.orderItemId,
+      messagedAt: new Date(),
+      deliveredAt: new Date(),
+    })),
+  );
+  await harness(
+    {
+      listing,
+      extra: {
+        "../utils/marketplaces": proofMp(),
+        "../utils/g2gStockEligibility": {
+          assertDistinctArchiveIdentities: async () => {
+            throw Error("identity lookup unavailable");
+          },
+        },
+        "../utils/playerauctionsProof": {
+          renderProofPng: async () => rendered++,
+        },
+      },
+    },
+    async (g, s) => {
+      const r = await g.sweepDeliveryProofs();
+      assert.equal(r.failed, 1);
+      assert.equal(r.notOurs, 0);
+      assert.equal(rendered, 0);
+      assert.equal(s.notices.length, 0);
+    },
+  );
+});
+
+test("a race-short archive claim releases only newly claimed IDs for this set and G2G tag", async () => {
+  const released = [];
+  const listing = { ...fixture([]), autoClaimSet: true };
+  await harness(
+    {
+      listing,
+      extra: {
+        "../models/DropSet": {
+          findById: () => ({
+            lean: async () => ({ _id: "set", name: "Bundle" }),
+          }),
+        },
+        "../utils/eldoradoFulfiller": {
+          claimAccountsForSet: async () => [
+            {
+              accountId: "new-only",
+              login: "newAccount",
+              password: "synthetic",
+            },
+          ],
+          releaseAccounts: async () => {
+            throw Error("must never release every game tag");
+          },
+        },
+        "../utils/dropReservation": {
+          releaseSetForAccounts: async (...args) => released.push(args),
+        },
+      },
+    },
+    async (g) => {
+      const r = await g.pickStock(listing, baseOrder, { dryRun: false });
+      assert.match(r.error, /only 1 of 2/);
+      assert.deepEqual(released, [[["new-only"], "set", "g2g"]]);
+    },
+  );
+});
+
+test("different Epic login aliases sharing one canonical account cannot prove two delivered accounts", async () => {
+  let rendered = 0;
+  await harness(
+    {
+      extra: {
+        "../utils/marketplaces": proofMp(),
+        "../utils/epicG2g": {
+          proofFor: async () => ({
+            listing: null,
+            units: [],
+            accounts: 1,
+            identityLogins: ["oldEmail", "newEmail"],
+            sentAt: new Date(),
+          }),
+        },
+        "../utils/playerauctionsProof": {
+          renderProofPng: async () => {
+            rendered++;
+            return Buffer.from("proof");
+          },
+        },
+      },
+    },
+    async (g, s) => {
+      const r = await g.sweepDeliveryProofs();
+      assert.equal(r.notOurs, 1);
+      assert.equal(r.uploaded, 0);
+      assert.equal(rendered, 0);
+      assert.match(s.notices[0], /Locally evidenced: 1/);
+    },
+  );
+});
+
+test("archive units without source-set provenance are neither advertised nor handed over", async () => {
+  const listing = fixture();
+  delete listing.set;
+  await harness({ listing }, async (g, s) => {
+    assert.equal(await g.realStockFor(listing), 0);
+    const r = await g.deliverPendingOrders();
+    assert.ok(r.results[0].error);
+    assert.equal(s.sent.length, 0);
+    assert.ok(listing.units.every((u) => !u.orderId));
+  });
+});

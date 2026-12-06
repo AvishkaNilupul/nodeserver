@@ -29,6 +29,13 @@ const chat = require("./g2gChat");
 const eld = require("./eldoradoFulfiller");
 const farmService = require("./g2gFarmService");
 const {
+  orderQuantities,
+  readFreshOrder,
+  assertPaidOutstanding,
+  assertFreshDisclosure,
+} = require("./g2gOrderGuard");
+const { distinctLogins, assertDistinctLogins } = require("./g2gDistinctLogins");
+const {
   packSizeOf,
   accountsForUnits,
   packsFor,
@@ -97,37 +104,11 @@ async function notify(text) {
   return result;
 }
 
-// Reject corrupt or contradictory marketplace quantities before touching stock.
-function orderQuantities(order) {
-  const integer = (value, name, fallback) => {
-    const n =
-      value == null
-        ? fallback
-        : typeof value === "boolean" || String(value).trim() === ""
-          ? NaN
-          : Number(value);
-    if (!Number.isSafeInteger(n) || n < 0)
-      throw new Error("G2G invalid " + name + " quantity");
-    return n;
-  };
-  const purchased = integer(order.purchasedQty, "purchased", NaN);
-  const delivered = integer(order.deliveredQty, "delivered", 0);
-  const refunded = integer(
-    order.refundedQty ?? order.raw?.refunded_qty,
-    "refunded",
-    0,
-  );
-  if (!purchased || delivered > purchased || refunded > purchased)
-    throw new Error(
-      "G2G contradictory order quantities; operator review required",
-    );
-  return { purchased, delivered, refunded, target: purchased - refunded };
-}
-
 // The external baseline is fixed before the first claim. Remote quantity alone
 // never identifies WHICH locally reserved credentials a human handed over.
 async function reconcileDeliveryAllocation(listing, order, mine, dryRun) {
   const q = orderQuantities(order);
+  assertDistinctLogins(mine);
   const canonical = String(order.orderItemId).replace(/-R\d+$/i, "");
   const escaped = canonical.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const aliases = new RegExp("^" + escaped + "(?:-R\\d+)?$", "i");
@@ -439,6 +420,7 @@ function deliveryMessages(
 
 async function plannedMessages(listing, order, blocks, { maxChars } = {}) {
   const units = unitsForOrder(listing, order.orderItemId);
+  assertDistinctLogins(units);
   if (units.length !== blocks.length)
     throw new Error("G2G delivery: unit/message count mismatch");
   if (units.some((u, i) => !u.messagedAt && !String(blocks[i] || "").trim()))
@@ -498,12 +480,14 @@ async function sendDeliveryMessages(listing, order, blocks) {
     if (u.messagedAt) continue;
     await chat.sendToBuyer(order.buyerId, part.text, {
       since: u.g2gHandoverCreatedAt,
-      beforeSend: () =>
-        require("./g2gDeliveryOwnership").assertOutstandingOwnership(
+      beforeSend: async () => {
+        await assertFreshDisclosure(listing, order, u);
+        await require("./g2gDeliveryOwnership").assertOutstandingOwnership(
           listing,
           u,
           String(order.orderItemId),
-        ),
+        );
+      },
     });
     u.messagedAt = new Date();
     listing.markModified("units");
@@ -532,6 +516,7 @@ async function operatorHandover(listing, order, blocks) {
           "The handover is too long for Telegram. Open this order's reserved accounts in Listings and send only the outstanding accounts.",
       );
     } else {
+      await assertFreshDisclosure(listing, order, u);
       await require("./g2gDeliveryOwnership").assertOutstandingOwnership(
         listing,
         u,
@@ -666,24 +651,42 @@ async function pickStock(listing, order, { dryRun }) {
     if (!set) return { error: "listing's DropSet is missing" };
     if (dryRun) {
       const { availableAccountsForSet } = require("../routes/shopRoutes");
-      const avail = await availableAccountsForSet(set);
+      const avail = await require("./g2gStockEligibility").eligibleArchiveUnits(
+        listing,
+        await availableAccountsForSet(set),
+        { reservation: "available" },
+      );
       return {
         picked: [],
         source: "dropset:" + set.name,
-        note: qty + " of " + avail.length + " available account(s)",
+        note: want + " of " + avail.length + " available account(s)",
       };
     }
-    const claimed = await eld.claimAccountsForSet(set, qty, {
+    const claimed = await eld.claimAccountsForSet(set, want, {
       claimTag: G2G_CLAIM_TAG,
+      candidateFilter: async (candidates) => {
+        const eligible =
+          await require("./g2gStockEligibility").eligibleArchiveUnits(
+            listing,
+            candidates,
+            { reservation: "available" },
+          );
+        return eligible.length >= want ? eligible : [];
+      },
     });
-    if (claimed.length < qty) {
-      await releaseAccounts(claimed.map((c) => c.accountId)).catch(() => {});
+    if (claimed.length < want) {
+      if (claimed.length)
+        await require("./dropReservation").releaseSetForAccounts(
+          claimed.map((c) => c.accountId),
+          String(set._id),
+          G2G_CLAIM_TAG,
+        );
       return {
         error:
           "only " +
           claimed.length +
           " of " +
-          qty +
+          want +
           " accounts still held the full set at delivery time",
       };
     }
@@ -704,7 +707,7 @@ async function pickStock(listing, order, { dryRun }) {
       return { error: "account-listing delivery is switched off in settings" };
     }
     const supplied = require("./suppliedStock");
-    const picked = await supplied.claimForListing(listing, qty, {
+    const picked = await supplied.claimForListing(listing, want, {
       // The same String() the units carry, so a retry's resume matches on the
       // order id instead of claiming a second account.
       orderId: String(order.orderItemId || ""),
@@ -715,10 +718,10 @@ async function pickStock(listing, order, { dryRun }) {
       return {
         picked,
         source: "supplied",
-        note: qty + " of " + picked.length + " supplied account(s) available",
+        note: want + " of " + picked.length + " supplied account(s) available",
       };
     }
-    if (picked.length < qty) {
+    if (picked.length < want) {
       // A short claim is never a partial shipment. Hand back what we did take,
       // so topping the list up can still sell it.
       await releaseAccounts(
@@ -730,7 +733,7 @@ async function pickStock(listing, order, { dryRun }) {
           "only " +
           picked.length +
           " of " +
-          qty +
+          want +
           " supplied account(s) left in this account listing" +
           // A claim of zero can also be the offer's OWN auto-deliver switch,
           // which claimForListing enforces through suppliedStock.deliveryEnabled
@@ -828,9 +831,9 @@ function orderPlacedAt(order) {
 // Deliver one paid order. Returns a short result the tick can log directly.
 async function deliverOrder(order, { dryRun }) {
   const orderId = String(order.orderItemId || "");
-  const offerId = String(order.offerId || "");
   let quantity;
   try {
+    order = await readFreshOrder(order);
     quantity = orderQuantities(order);
   } catch (e) {
     return { orderId, error: e.message };
@@ -843,6 +846,9 @@ async function deliverOrder(order, { dryRun }) {
   if (!quantity.target || quantity.delivered >= quantity.target)
     return { orderId, skipped: "no outstanding paid quantity" };
   const qty = quantity.target;
+  const offerId = String(order.offerId || "");
+  if (!["preparing", "delivering"].includes(status))
+    return { orderId, error: "G2G order is not in a paid delivery state" };
 
   const listing = await MarketplaceListing.findOne({
     marketplace: "g2g",
@@ -1023,6 +1029,20 @@ async function deliverOrder(order, { dryRun }) {
   const oldText = orderPredatesRewrite(listing, order);
   if (oldText) return { orderId, error: oldText };
 
+  try {
+    const fresh = await readFreshOrder(order);
+    const q = assertPaidOutstanding(fresh);
+    if (
+      q.purchased !== quantity.purchased ||
+      q.refunded !== quantity.refunded ||
+      q.delivered !== quantity.delivered
+    )
+      throw new Error(
+        "G2G order quantity changed before stock allocation; nothing claimed",
+      );
+  } catch (e) {
+    return { orderId, error: e.message };
+  }
   const stock = await pickStock(
     listing,
     { ...order, purchasedQty: qty - allocation.baseline },
@@ -1072,6 +1092,17 @@ async function deliverOrder(order, { dryRun }) {
   if (stock.error) return { orderId, error: stock.error };
 
   const picked = stock.picked || [];
+  if (!dryRun && picked.length !== want)
+    return {
+      orderId,
+      error:
+        "G2G selected stock quantity does not match the whole outstanding allocation; nothing disclosed",
+    };
+  try {
+    assertDistinctLogins(picked);
+  } catch (e) {
+    return { orderId, error: e.message };
+  }
   if (dryRun) {
     return {
       orderId,
@@ -1092,6 +1123,11 @@ async function deliverOrder(order, { dryRun }) {
   const creds = listing.noclaimStock
     ? picked.map((p) => unit(p, p.password))
     : await credentialsFor(picked, { listing, orderId });
+  try {
+    assertDistinctLogins(creds);
+  } catch (e) {
+    return { orderId, error: e.message };
+  }
   const unreadable = creds.filter((c) => !c.password);
   if (unreadable.length && listing.bulkOfferId) {
     // A bulk pack row (docs/bulk-packs/FIXES-1.md R3-5) is never released
@@ -1558,11 +1594,19 @@ async function deliverPendingOrders() {
     await intakeWatch("failed", "G2G", e);
     return { error: e.message };
   }
-  await intakeWatch("ok", "G2G");
+  if (orders.discoveryErrors?.length) {
+    const error = new Error(
+      "G2G order discovery degraded: " +
+        orders.discoveryErrors.map((e) => String(e.message || e)).join("; "),
+    );
+    console.error(error.message);
+    await intakeWatch("failed", "G2G", error, { partial: true });
+  } else await intakeWatch("ok", "G2G");
   const results = [];
   for (const order of orders) {
     let r;
     try {
+      Object.assign(order, await readFreshOrder(order));
       // A stale seller sub-status must not route a cancelled purchase into any
       // product's fulfiller, including account/farm products before bundles.
       const status = String(
@@ -1575,6 +1619,15 @@ async function deliverPendingOrders() {
         });
         continue;
       }
+      const quantities = orderQuantities(order);
+      if (quantities.delivered >= quantities.target) {
+        results.push({
+          orderId: order.orderItemId,
+          skipped: "no outstanding paid quantity",
+        });
+        continue;
+      }
+      assertPaidOutstanding(order);
       // Two products share this queue. A rent-farm order sells a WINDOW of
       // farming and is fulfilled by provisioning a pool account, not by
       // handing over archive stock — it has no stock source at all, so the
@@ -1778,7 +1831,12 @@ async function realStockFor(row, listedElsewhere) {
     const set = await DropSet.findById(row.set).lean();
     if (!set) return null;
     const avail = await availableAccountsForSet(set);
-    return notListed(avail, listedElsewhere || new Set()).length;
+    const eligible =
+      await require("./g2gStockEligibility").eligibleArchiveUnits(row, avail, {
+        reservation: "available",
+      });
+    return distinctLogins(notListed(eligible, listedElsewhere || new Set()))
+      .size;
   }
   // A row whose stock is pre-reserved units: what is left is what nobody has
   // bought yet.
@@ -1793,25 +1851,38 @@ function freeUnitCount(row) {
 
 // The free units that can still deliver the row's set: a pre-reserved unit is
 // never re-claimed, so its drops can have expired on Twitch while it sat on the
-// shelf (utils/dropReservation.js). Bulk pack rows and rows without a set are
-// left to their own rules and returned as they are. A DB error propagates —
+// shelf. Archive and bulk units require their source set; unknown provenance
+// cannot advertise stock that the disclosure guard must refuse. A DB error propagates —
 // syncStock reads a throw as "cannot tell", never as 0.
 async function freshFreeUnits(row) {
   let free = ((row && row.units) || []).filter(
     (u) => !u.orderId && !u.deliveredAt,
   );
   if (!free.length) return free;
-  const renters = require("./rentedAccounts");
-  const rented = await renters.rentedIndex({ fresh: true });
-  const heldIds = await renters.rentedAccountIds(
-    free.map((u) => u.accountId).filter(Boolean),
-  );
-  free = free.filter(
-    (u) =>
-      !renters.isRented(rented, u) && !heldIds.has(String(u.accountId || "")),
-  );
-  if (!free.length || !row.set || row.bulkOfferId) return free;
-  return require("./dropReservation").liveUnits(free, row.set);
+  if (!row.accountOffer && !row.noclaimStock && !row.unclaimedGame) {
+    if (!row.set) return [];
+    free = await require("./g2gStockEligibility").eligibleArchiveUnits(
+      row,
+      free,
+    );
+  } else {
+    const renters = require("./rentedAccounts");
+    const rented = await renters.rentedIndex({ fresh: true });
+    const heldIds = await renters.rentedAccountIds(
+      free.map((u) => u.accountId).filter(Boolean),
+    );
+    free = free.filter(
+      (u) =>
+        !renters.isRented(rented, u) && !heldIds.has(String(u.accountId || "")),
+    );
+  }
+  const seen = new Set();
+  return free.filter((u) => {
+    const identity = require("./g2gDistinctLogins").normalizedLogin(u.login);
+    if (!identity || seen.has(identity)) return false;
+    seen.add(identity);
+    return true;
+  });
 }
 
 // The rows realStockFor answers from their own units (its last branch).
@@ -2199,6 +2270,7 @@ async function sweepConfirmedFarmOrders() {
 const proofState = new Map(); // orderItemId -> { tries, nextAt, done, paged }
 const proofCandidates = new Map();
 const proofDiscovery = new Map(); // status -> continuation across bounded passes
+const proofDiscoveryFailures = new Map();
 
 // Epic Games account offers (utils/epicG2g). Loaded lazily and fenced: if that
 // module cannot load, the order falls through to the paths below, whose
@@ -2237,7 +2309,15 @@ async function epicProofFor(orderItemId) {
 async function sentByUs(orderItemId) {
   // An Epic account delivered through the order page's account form.
   const epic = await epicProofFor(orderItemId);
-  if (epic) return epic;
+  if (epic)
+    return {
+      ...epic,
+      accounts: Math.min(
+        Number.isSafeInteger(epic.accounts) ? epic.accounts : 0,
+        distinctLogins((epic.identityLogins || []).map((login) => ({ login })))
+          .size,
+      ),
+    };
   const listing = await MarketplaceListing.findOne({
     marketplace: "g2g",
     "units.orderId": orderItemId,
@@ -2246,10 +2326,21 @@ async function sentByUs(orderItemId) {
   const units = reserved.filter((u) => u.messagedAt);
   if (reserved.length && reserved.length !== units.length) return null;
   if (units.length) {
+    try {
+      await require("./g2gStockEligibility").assertDistinctArchiveIdentities(
+        listing,
+        units,
+      );
+    } catch (e) {
+      if (!e.__g2gProofIdentity) throw e;
+      // Stamps prove messages were sent, but cannot turn two aliases of one
+      // physical account into evidence of two delivered accounts.
+      return { listing, units, accounts: 0, sentAt: null };
+    }
     const sentAt = new Date(
       Math.min(...units.map((u) => new Date(u.messagedAt).getTime())),
     );
-    return { listing, units, accounts: units.length, sentAt };
+    return { listing, units, accounts: distinctLogins(units).size, sentAt };
   }
   const FarmServiceOrder = require("../models/FarmServiceOrder");
   const row = await FarmServiceOrder.findOne(
@@ -2260,7 +2351,7 @@ async function sentByUs(orderItemId) {
     return {
       listing: null,
       units: [],
-      accounts: (row.accounts || []).length || 1,
+      accounts: distinctLogins(row.accounts || []).size,
       sentAt: row.messageSentAt,
     };
   return null;
@@ -2294,6 +2385,8 @@ async function sweepDeliveryProofs({ now = Date.now() } = {}) {
       nextKey: undefined,
       cursors: new Set(),
     };
+    let discoveryError;
+    let discoveryComplete = false;
     for (let page = 1; page <= PROOF_PAGES; page++) {
       try {
         const got = await mp.g2gOrders({
@@ -2308,6 +2401,7 @@ async function sweepDeliveryProofs({ now = Date.now() } = {}) {
         }
         const nextKey = got.nextKey;
         if (!nextKey) {
+          discoveryComplete = true;
           state = { nextKey: undefined, cursors: new Set() };
           break;
         }
@@ -2320,11 +2414,45 @@ async function sweepDeliveryProofs({ now = Date.now() } = {}) {
         // resume the next page on the next pass, including >90 proof backlogs.
       } catch (e) {
         out.discoveryErrors.push(status + ": " + e.message);
+        discoveryError = e;
+        console.error("g2g proof discovery " + status + " failed:", e.message);
         state = { nextKey: undefined, cursors: new Set() };
         break;
       }
     }
     proofDiscovery.set(status, state);
+    if (discoveryError) {
+      const failure = proofDiscoveryFailures.get(status) || {
+        tries: 0,
+        notified: false,
+      };
+      failure.tries++;
+      if (
+        !dryRun &&
+        failure.tries >= PROOF_PAGE_AFTER &&
+        (!failure.notified || now >= failure.nextNoticeAt)
+      ) {
+        try {
+          await notify(
+            "G2G delivery proof discovery for " +
+              status +
+              " has failed " +
+              failure.tries +
+              " times without a complete successful scan. Orders awaiting proof may be hidden. Check the seller connection and proof queue. Last error: " +
+              String(discoveryError.message).slice(0, 160),
+          );
+          failure.notified = true;
+          failure.nextNoticeAt = now + PROOF_RETRY_MAX_MS;
+        } catch (e) {
+          console.error(
+            "g2g proof discovery operator notice failed:",
+            e.message,
+          );
+          failure.notified = false;
+        }
+      }
+      proofDiscoveryFailures.set(status, failure);
+    } else if (discoveryComplete) proofDiscoveryFailures.delete(status);
   }
   for (const o of [...proofCandidates.values()]) {
     if (
@@ -2552,5 +2680,6 @@ module.exports = {
     proofState.clear();
     proofCandidates.clear();
     proofDiscovery.clear();
+    proofDiscoveryFailures.clear();
   },
 };

@@ -148,12 +148,16 @@ function eldoradoAccountsMessage(creds, qty, opts = {}) {
 // second copy would drift, and a drifted copy of THIS function oversells an
 // account. The tag must be one of utils/marketClaimTags, or the drop archive
 // reads a merely-reserved account as really sold.
-async function claimAccountsForSet(set, max, { claimTag = ELD_CLAIM_TAG } = {}) {
+async function claimAccountsForSet(set, max, { claimTag = ELD_CLAIM_TAG, candidateFilter } = {}) {
   const want = Math.max(1, parseInt(max, 10) || 1);
-  const candidates = notListed(
+  const available = notListed(
     await availableAccountsForSet(set),
     await loginsOnActiveListings(),
   );
+  // G2G can narrow candidates to its current disclosure predicate. Other
+  // marketplaces retain the exact existing selection path by default.
+  const candidates = candidateFilter ? await candidateFilter(available) : available;
+  if (!Array.isArray(candidates)) throw new Error("Archive candidate filter did not return accounts");
   const claimed = [];
   // One Twitch account once per claim, however many BotAccount records it has
   // (utils/accountTwins.js): order c8650c3c was sent marolw93x7w twice.

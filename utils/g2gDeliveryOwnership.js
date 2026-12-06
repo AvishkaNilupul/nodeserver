@@ -49,10 +49,11 @@ async function assertOutstandingOwnership(listing, unit, orderId) {
           _id: unit.contentId,
           source: "noclaim",
           status: "sold",
+          market: "g2g",
           manualListing: String(listing._id),
           note: ncs.orderNote("g2g", orderId),
         },
-        { login: 1, poolAccountId: 1 },
+        { login: 1, poolAccountId: 1, farm: 1, manualDeliveredAt: 1, manualSpentAt: 1 },
       )
       .lean();
     if (row && row.poolAccountId) {
@@ -61,57 +62,29 @@ async function assertOutstandingOwnership(listing, unit, orderId) {
           username: 1,
           clientSecret: 1,
           claimedNote: 1,
+          status: 1, manualSold: 1, manuallySold: 1, listed: 1,
         })
         .lean();
-      if (pool && !/^rented to\b/i.test(String(pool.claimedNote || "")))
+      const poolWhy = noClaimPoolBlockReason(pool, row, orderId);
+      if (poolWhy) throw new Error("G2G ownership: " + poolWhy);
+      if (pool)
         identity = {
           login: pool.username || row.login,
           clientSecret: pool.clientSecret,
         };
     }
   } else if (unit.accountId) {
-    identity = await require("../models/BotAccount")
-      .findById(unit.accountId, { login: 1, clientSecret: 1, resellerId: 1 })
-      .lean();
-    if (identity && identity.resellerId)
-      throw new Error("G2G ownership: account is held by a reseller");
-    const conflict = await require("../models/MarketplaceListing").exists({
-      set: listing.set,
-      units: {
-        $elemMatch: {
-          accountId: String(unit.accountId),
-          orderId: { $nin: ["", orderId] },
-        },
-      },
-    });
-    if (conflict)
-      throw new Error(
-        "G2G ownership: account is also assigned to another order",
-      );
-    const set = listing.set
-      ? await require("../models/DropSet")
-          .findById(listing.set, { items: 1 })
-          .lean()
-      : null;
-    const keys = [
-      ...new Set((set?.items || []).map((i) => i.itemKey).filter(Boolean)),
-    ];
-    if (!keys.length)
-      throw new Error(
-        "G2G ownership: bundle reservation cannot be established",
-      );
-    const owned = await require("../models/DropLog").distinct("itemKey", {
-      account: unit.accountId,
-      itemKey: { $in: keys },
-      connected: { $ne: true },
-      soldAt: { $ne: null },
-      soldToUsername: "g2g",
-      soldSetId: String(listing.set),
-    });
-    if (!keys.every((key) => owned.includes(key)))
-      throw new Error(
-        "G2G ownership: bundle drops are no longer reserved to G2G",
-      );
+    if (!listing.set)
+      throw new Error("G2G ownership: bundle reservation cannot be established");
+    const result = await require("./g2gStockEligibility").inspectArchiveUnits(
+      listing, [unit], { orderId },
+    );
+    if (!result.eligible.length)
+      throw new Error("G2G ownership: " + (result.rejected[0]?.reason || "archive stock cannot be established"));
+    // The shared stock predicate already re-read the identity, exact rewards,
+    // current leases and reservation owner at this disclosure boundary.
+    return;
+
   }
   if (
     !identity ||
@@ -129,4 +102,22 @@ async function assertOutstandingOwnership(listing, unit, orderId) {
     );
 }
 
-module.exports = { assertOutstandingOwnership };
+// A pending sale owns its exact ledger, not every future state of its pool
+// account. Spent cleanup belonging to THIS already-recorded handover is legal;
+// a manual-sale flag or another claimant always overrides that resume anchor.
+function noClaimPoolBlockReason(pool, ledger, orderId) {
+  if (!pool) return "pool identity is missing";
+  if (pool.manualSold === true || pool.manuallySold === true) return "pool account was manually sold";
+  if (pool.listed === true) return "pool account is held by a manual listing";
+  if (/^rented to\b/i.test(String(pool.claimedNote || ""))) return "pool account has a rental hold";
+  if (!["claimed", "spent"].includes(pool.status)) return "pool claim ownership changed";
+  const note = String(pool.claimedNote || "").trim();
+  const own = "g2g order " + String(orderId);
+  const ownPending = note === "unclaimed sale pending — " + own;
+  const ownSpent = /^spent\s*[—-]/i.test(note) && note.includes("(" + own + ")") && !!ledger?.manualDeliveredAt;
+  if (pool.status === "spent" || /^spent\b/i.test(note)) return ownSpent ? "" : "pool account is spent by another handover";
+  if (ledger?.farm === "autofarm") return ownPending ? "" : "auto-farm pool claim ownership changed";
+  return /^noclaim-farm:/i.test(note) || ownPending || ownSpent ? "" : "no-claim pool claim ownership changed";
+}
+
+module.exports = { assertOutstandingOwnership, noClaimPoolBlockReason };

@@ -639,6 +639,8 @@ function g2gEnv({
     "../utils/settings": settings,
     "../utils/marketplaces": mp,
     "../utils/g2gChat": chat,
+    "../utils/g2gOrderGuard": { ...require("../utils/g2gOrderGuard"), readFreshOrder: async order => order, assertFreshDisclosure: async () => {} },
+    "../utils/g2gStockEligibility": { eligibleArchiveUnits: async (_listing, units) => units },
     // null routes every order to the bundle path, which is what a non-rent-farm
     // order really does.
     "../utils/g2gFarmService": { deliverFarmOrder: async () => null },
@@ -769,6 +771,7 @@ function g2gOrder(fields) {
     purchasedQty: 1,
     buyerId: "BUYER1",
     deliveredQty: 0,
+    status: "preparing",
     currency: "USD",
     amount: 4.2,
     title: "Rocket League account",

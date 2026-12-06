@@ -3951,10 +3951,19 @@ function g2gNormalizeOrder(o) {
 // rather than discarding the paid orders it found or restarting forever at the
 // same first page. These are discovery cursors, never delivery progress.
 const g2gPendingOrderScans = new Map();
+function g2gRejectedOrderCursor(error) {
+  const status = Number(error && (error.status || error.response?.status));
+  if (status === 400 || status === 410) return true;
+  return ![401, 403, 440].includes(status) && Number(error?.g2gCode) >= 4000 &&
+    /cursor|next[_\s-]*key|pagination/i.test(String(error.message || ""));
+}
+
 async function g2gPendingOrders({ maxPages = 5, pageSize = 30 } = {}) {
   const out = new Map();
-  // Commit discovery progress only once both queue reads succeeded. Otherwise
-  // an error in the second queue could skip the first queue's unreturned work.
+  const discoveryErrors = [], recoveredCursorQueues = [];
+  // Commit usable progress only when both queues' known work is returned.
+  // A generic failure in the second queue must not skip the first queue's
+  // unreturned work; rejected continuations are evicted immediately instead.
   const scans = new Map(g2gPendingOrderScans);
   const requestedLimit = Number(maxPages);
   const pageLimit = Number.isFinite(requestedLimit) ? Math.max(1, Math.floor(requestedLimit)) : 5;
@@ -3979,19 +3988,63 @@ async function g2gPendingOrders({ maxPages = 5, pageSize = 30 } = {}) {
     let nextKey = saved && saved.pageSize === pageSize ? saved.nextKey : undefined;
     const cursors = new Set(nextKey ? saved.cursors : []);
     let pages = 0;
+    let headRead = false, restarted = false;
+    const reset = () => {
+      scans.delete(scanKey);
+      // A rejected cursor must not survive an atomic rollback if a later
+      // queue or the recovery read fails. The next poll starts at the head.
+      g2gPendingOrderScans.delete(scanKey);
+    };
+    const incomplete = (reason) => {
+      reset();
+      discoveryErrors.push("G2G " + status + " paid-order discovery: " + reason);
+    };
     if (nextKey && pageLimit > 1) {
       // New orders arrive at the head while an older backlog is being read.
       // Reserve the rest of this pass for the saved continuation.
       const head = await g2gOrders({ pageSize, status });
       collect(head);
       pages++;
+      headRead = true;
       if (!head.nextKey) {
         scans.delete(scanKey);
         continue;
       }
     }
-    for (; pages < pageLimit; pages++) {
-      const rows = await g2gOrders({ pageSize, status, nextKey });
+    for (; pages < pageLimit;) {
+      const requestedKey = nextKey;
+      let rows;
+      pages++;
+      try {
+        rows = await g2gOrders({ pageSize, status, nextKey: requestedKey });
+        if (!requestedKey) headRead = true;
+      } catch (error) {
+        if (!requestedKey || !g2gRejectedOrderCursor(error)) throw error;
+        reset();
+        if (restarted) {
+          incomplete("pagination was rejected again after restarting; older paid orders were not fully read");
+          break;
+        }
+        restarted = true;
+        // One extra head read is the entire recovery budget. Its paid work
+        // must remain dispatchable even if the server repeats a bad cursor.
+        try {
+          rows = await g2gOrders({ pageSize, status });
+          headRead = true;
+        } catch (recoveryError) {
+          if (!headRead) throw recoveryError;
+          const code = Number(recoveryError.status || recoveryError.response?.status);
+          incomplete("pagination recovery failed" + (code ? " (HTTP " + code + ")" : "") + "; older paid orders were not fully read");
+          break;
+        }
+        if (rows.nextKey && JSON.stringify(rows.nextKey) === JSON.stringify(requestedKey)) {
+          collect(rows);
+          incomplete("the fresh head repeated a rejected pagination cursor; older paid orders were not fully read");
+          break;
+        }
+        cursors.clear();
+        recoveredCursorQueues.push(status);
+      }
       collect(rows);
       nextKey = rows.nextKey;
       if (!nextKey) {
@@ -4000,19 +4053,30 @@ async function g2gPendingOrders({ maxPages = 5, pageSize = 30 } = {}) {
       }
       const cursor = JSON.stringify(nextKey);
       if (cursors.has(cursor)) {
-        g2gPendingOrderScans.delete(scanKey);
-        throw new Error("G2G orders: repeated pagination cursor");
+        incomplete("repeated pagination cursor; older paid orders were not fully read");
+        break;
       }
       cursors.add(cursor);
       scans.set(scanKey, { pageSize, nextKey, cursors });
     }
+  }
+  if (discoveryErrors.length && !out.size) {
+    const error = new Error(discoveryErrors.join("; "));
+    error.discoveryErrors = discoveryErrors;
+    throw error;
   }
   for (const status of ["preparing", "delivering"]) {
     const scanKey = JSON.stringify([g2gSellerId(), status]);
     if (scans.has(scanKey)) g2gPendingOrderScans.set(scanKey, scans.get(scanKey));
     else g2gPendingOrderScans.delete(scanKey);
   }
-  return [...out.values()];
+  const orders = [...out.values()];
+  // The worker records failed intake health but still validates and dispatches
+  // these known paid orders. An incomplete discovery never masquerades as an
+  // empty queue, and generic/authentication head failures still throw.
+  Object.defineProperty(orders, "discoveryErrors", { value: discoveryErrors });
+  Object.defineProperty(orders, "recoveredCursorQueues", { value: recoveredCursorQueues });
+  return orders;
 }
 
 async function g2gOrder(orderItemId) {

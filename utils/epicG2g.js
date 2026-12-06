@@ -942,7 +942,9 @@ async function proofFor(orderItemId) {
   return {
     listing: null,
     units: [],
-    accounts: (sale.accounts || []).length || 1,
+    accounts: new Set((sale.accounts || []).map((a) => String(a.epicAccountId || "")).filter(Boolean)).size,
+    // In-process evidence coverage only; never rendered or logged.
+    identityLogins: (sale.accounts || []).map((a) => a.login || ""),
     sentAt: sale.deliveredAt,
     method: instant ? "Delivered instantly by G2G from the offer's stock" : "Submitted in the account form on the G2G order page",
     banner: instant

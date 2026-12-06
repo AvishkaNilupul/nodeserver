@@ -173,12 +173,178 @@ test("a now-empty queue discards its stale continuation", async () => {
   assert.ok(calls.slice(before).every(c => c.params.next_key === undefined));
 });
 
-test("continuations stay separate for preparing and delivering, and reject cycles across passes", async () => {
+test("continuations stay separate and cycles return verified work with visible failed discovery", async () => {
   const { mp, calls } = loadG2G({ respond: c => okBody({results: [paid(c.params.status, c.params.status)], next: c.params.status + "-older"}) });
   const first = await mp.g2gPendingOrders({maxPages: 1});
   assert.equal(first.length, 2);
-  await assert.rejects(mp.g2gPendingOrders({maxPages: 1}), /repeated pagination cursor/);
+  const second = await mp.g2gPendingOrders({maxPages: 1});
+  assert.equal(second.length, 2);
+  assert.equal(second.discoveryErrors.length, 2);
+  assert.ok(second.discoveryErrors.every(error => /repeated pagination cursor/.test(error)));
   assert.equal(calls[2].params.next_key, "preparing-older");
+  const before = calls.length;
+  await mp.g2gPendingOrders({maxPages: 1});
+  assert.ok(calls.slice(before).every(call => call.params.next_key === undefined));
+});
+
+test("a rejected saved cursor restarts once, returns the new paid head and retains fresh progress", async () => {
+  let changed = false;
+  const { mp, calls } = loadG2G({respond: c => {
+    if (c.params.status === "delivering") return okBody({results: []});
+    const cursor = c.params.next_key;
+    if (!changed) return okBody({results: [paid("original")], next: "expired"});
+    if (cursor === "expired") throw httpError(400, {code: 4001, messages: [{text: "Invalid next_key"}]});
+    return okBody({results: [paid(cursor || "new-paid")], next: cursor ? null : "fresh"});
+  }});
+  await mp.g2gPendingOrders({maxPages: 1});
+  changed = true;
+  const before = calls.length;
+  const recovered = await mp.g2gPendingOrders({maxPages: 2});
+  assert.deepEqual(recovered.map(o => o.orderItemId), ["new-paid"]);
+  assert.deepEqual(recovered.discoveryErrors, []);
+  assert.deepEqual(recovered.recoveredCursorQueues, ["preparing"]);
+  assert.deepEqual(calls.slice(before).filter(c => c.params.status === "preparing").map(c => c.params.next_key), [undefined, "expired", undefined]);
+  const after = calls.length;
+  assert.deepEqual((await mp.g2gPendingOrders({maxPages: 1})).map(o => o.orderItemId), ["fresh"]);
+  assert.equal(calls[after].params.next_key, "fresh");
+});
+
+test("a one-page pass gets one recovery head read instead of retrying the rejected saved cursor forever", async () => {
+  let changed = false;
+  const { mp, calls } = loadG2G({respond: c => {
+    if (c.params.status === "delivering") return okBody({results: []});
+    if (changed && c.params.next_key === "old") throw httpError(400, {code: 4001});
+    return okBody({results: [paid(changed ? "new-paid" : "original")], next: changed ? "fresh" : "old"});
+  }});
+  await mp.g2gPendingOrders({maxPages: 1});
+  changed = true;
+  const before = calls.length;
+  const orders = await mp.g2gPendingOrders({maxPages: 1});
+  assert.deepEqual(orders.map(o => o.orderItemId), ["new-paid"]);
+  assert.deepEqual(orders.discoveryErrors, []);
+  assert.deepEqual(calls.slice(before).filter(c => c.params.status === "preparing").map(c => c.params.next_key), ["old", undefined]);
+});
+
+test("a second rejected continuation uses no second restart and retains all verified paid work", async () => {
+  const { mp, calls } = loadG2G({respond: c => {
+    if (c.params.status === "delivering") return okBody({results: []});
+    if (c.params.next_key) throw httpError(400, {code: 4001});
+    const heads = calls.filter(call => call.params.status === "preparing" && !call.params.next_key).length;
+    return okBody({results: [paid("head-" + heads)], next: heads === 1 ? "old" : "fresh"});
+  }});
+  const orders = await mp.g2gPendingOrders({maxPages: 5});
+  assert.deepEqual(orders.map(o => o.orderItemId), ["head-1", "head-2"]);
+  assert.match(orders.discoveryErrors[0], /rejected again after restarting/);
+  assert.equal(calls.filter(c => c.params.status === "preparing").length, 4);
+  const before = calls.length;
+  await mp.g2gPendingOrders({maxPages: 1});
+  assert.equal(calls[before].params.next_key, undefined);
+});
+
+test("repeated server rejection cannot hide a new head or pin its invalid continuation", async () => {
+  let changed = false, head = "original";
+  const { mp, calls } = loadG2G({respond: c => {
+    if (c.params.status === "delivering") return okBody({results: []});
+    if (changed && c.params.next_key) throw httpError(410, {code: 4101});
+    return okBody({results: [paid(head), paid(head)], next: "bad"});
+  }});
+  await mp.g2gPendingOrders({maxPages: 1});
+  changed = true;
+  for (const id of ["new-paid", "newer-paid", "newest-paid"]) {
+    head = id;
+    const before = calls.length;
+    const orders = await mp.g2gPendingOrders({maxPages: 2});
+    assert.deepEqual(orders.map(o => o.orderItemId), [id]);
+    assert.equal(orders.discoveryErrors.length, 1);
+    assert.match(orders.discoveryErrors[0], /rejected pagination cursor/);
+    assert.equal(Object.keys(orders).includes("discoveryErrors"), false);
+    assert.equal(calls[before].params.next_key, undefined);
+    assert.ok(calls.slice(before).filter(c => c.params.status === "preparing").length <= 3);
+  }
+});
+
+test("in-band cursor rejection recovers but generic and authentication errors still throw", async () => {
+  for (const failure of ["cursor", "server", "auth"]) {
+    let changed = false;
+    const { mp, calls } = loadG2G({respond: c => {
+      if (c.params.status === "delivering") return okBody({results: []});
+      if (changed && c.params.next_key) {
+        if (failure === "cursor") return {data: {code: 4001, messages: [{text: "Pagination cursor expired"}]}};
+        throw httpError(failure === "auth" ? 403 : 500, {code: 5001});
+      }
+      return okBody({results: [paid("paid")], next: changed ? "fresh" : "old"});
+    }});
+    await mp.g2gPendingOrders({maxPages: 1});
+    changed = true;
+    if (failure === "cursor") {
+      const orders = await mp.g2gPendingOrders({maxPages: 2});
+      assert.deepEqual(orders.discoveryErrors, []);
+      assert.deepEqual(orders.recoveredCursorQueues, ["preparing"]);
+    } else {
+      await assert.rejects(mp.g2gPendingOrders({maxPages: 2}), new RegExp(failure === "auth" ? "403" : "500"));
+      assert.equal(calls.filter(c => !c.params.next_key && c.params.status === "preparing").length, 2);
+    }
+  }
+});
+
+test("failed cursor recovery resets immediately even when the later queue prevents an atomic commit", async () => {
+  let changed = false, failLater = true;
+  const { mp, calls } = loadG2G({respond: c => {
+    if (c.params.status === "delivering") {
+      if (changed && failLater) throw httpError(500, {code: 5001});
+      return okBody({results: []});
+    }
+    if (changed && c.params.next_key === "old") throw httpError(400, {code: 4001});
+    return okBody({results: [paid("head")], next: changed ? "fresh" : "old"});
+  }});
+  await mp.g2gPendingOrders({maxPages: 1});
+  changed = true;
+  await assert.rejects(mp.g2gPendingOrders({maxPages: 2}), /500/);
+  failLater = false;
+  const before = calls.length;
+  await mp.g2gPendingOrders({maxPages: 1});
+  assert.equal(calls[before].params.next_key, undefined);
+});
+
+test("recovery failure keeps an earlier verified head visible, but never reports unsafe empty success", async () => {
+  for (const hasPaid of [true, false]) {
+    let changed = false, recovery = false;
+    const { mp } = loadG2G({respond: c => {
+      if (c.params.status === "delivering") return okBody({results: []});
+      if (changed && c.params.next_key) {
+        recovery = true;
+        throw httpError(400, {code: 4001});
+      }
+      if (recovery) throw httpError(500, {code: 5001});
+      return okBody({results: hasPaid ? [paid("known-paid")] : [], next: "old"});
+    }});
+    await mp.g2gPendingOrders({maxPages: 1});
+    changed = true;
+    if (hasPaid) {
+      const orders = await mp.g2gPendingOrders({maxPages: 2});
+      assert.deepEqual(orders.map(o => o.orderItemId), ["known-paid"]);
+      assert.match(orders.discoveryErrors[0], /recovery failed \(HTTP 500\)/);
+    } else {
+      await assert.rejects(mp.g2gPendingOrders({maxPages: 2}), /recovery failed/);
+    }
+  }
+});
+
+test("a failed recovery before any verified head throws and discards the saved bad cursor", async () => {
+  let changed = false, failHead = true;
+  const { mp, calls } = loadG2G({respond: c => {
+    if (c.params.status === "delivering") return okBody({results: []});
+    if (changed && c.params.next_key) throw httpError(400, {code: 4001});
+    if (changed && failHead) throw httpError(403, {code: 4031});
+    return okBody({results: [paid("paid")], next: changed ? null : "old"});
+  }});
+  await mp.g2gPendingOrders({maxPages: 1});
+  changed = true;
+  await assert.rejects(mp.g2gPendingOrders({maxPages: 1}), /403/);
+  failHead = false;
+  const before = calls.length;
+  assert.deepEqual((await mp.g2gPendingOrders({maxPages: 1})).map(o => o.orderItemId), ["paid"]);
+  assert.equal(calls[before].params.next_key, undefined);
 });
 
 test("a stale to-deliver sub-status never revives terminal orders, while partial delivery remains eligible", async () => {

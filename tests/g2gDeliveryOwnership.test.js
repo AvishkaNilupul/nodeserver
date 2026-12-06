@@ -29,114 +29,43 @@ async function loaded(target, stubs, fn) {
   }
 }
 function stubs(extra = {}) {
-  let anchors = 0;
   return {
-    "../models/MarketplaceListing": { exists: async () => ++anchors === 1 },
-    "../models/BotAccount": {
-      findById: () => ({
-        lean: async () => ({
-          login: "account",
-          clientSecret: "current-identity",
-        }),
-      }),
-    },
-    "../models/DropSet": {
-      findById: () => ({ lean: async () => ({ items: [{ itemKey: "key" }] }) }),
-    },
-    "../models/DropLog": { distinct: async () => ["key"] },
-    "../utils/rentedAccounts": {
-      rentedIndex: async (opts) => {
-        assert.equal(opts.fresh, true);
-        return {};
+    "../models/MarketplaceListing": { exists: async () => true },
+    "../utils/g2gStockEligibility": {
+      inspectArchiveUnits: async (_listing, units, opts) => {
+        assert.equal(opts.orderId, "order");
+        return {eligible: units, rejected: []};
       },
-      isRented: () => false,
+    },
+    "../utils/rentedAccounts": {
+      rentedIndex: async () => ({}), isRented: () => false,
     },
     ...extra,
   };
 }
 const listing = { _id: "listing", set: "set" },
   unit = { orderId: "order", accountId: "id", login: "account" };
-test("archive disclosure checks persisted reservation, same-set ownership and current identity rental hold", async () => {
+test("archive disclosure delegates exact unit and order to the same stock predicate", async () => {
   let observed;
-  await loaded(
-    "../utils/g2gDeliveryOwnership",
-    stubs({
-      "../utils/rentedAccounts": {
-        rentedIndex: async () => ({}),
-        isRented: (_idx, identity) => {
-          observed = identity;
-          return true;
-        },
+  await loaded("../utils/g2gDeliveryOwnership", stubs({
+    "../utils/g2gStockEligibility": {
+      inspectArchiveUnits: async (row, units, options) => {
+        observed = {row, units, options};
+        return {eligible: [], rejected: [{unit: units[0], reason: "advertised rewards are expired"}]};
       },
-    }),
-    async (mod) => {
-      await assert.rejects(
-        mod.assertOutstandingOwnership(listing, unit, "order"),
-        /rental hold/,
-      );
-      assert.equal(observed.clientSecret, "current-identity");
     },
-  );
+  }), async mod => {
+    await assert.rejects(mod.assertOutstandingOwnership(listing,unit,"order"),/advertised rewards are expired/);
+    assert.equal(observed.row,listing); assert.equal(observed.units[0],unit); assert.equal(observed.options.orderId,"order");
+  });
 });
-for (const [name, overrides, pattern] of [
-  [
-    "missing reservation",
-    { "../models/MarketplaceListing": { exists: async () => false } },
-    /no longer belongs/,
-  ],
-  [
-    "another order",
-    { "../models/MarketplaceListing": { exists: async () => true } },
-    /another order/,
-  ],
-  [
-    "released drops",
-    { "../models/DropLog": { distinct: async () => [] } },
-    /no longer reserved/,
-  ],
-  [
-    "changed login",
-    {
-      "../models/BotAccount": {
-        findById: () => ({ lean: async () => ({ login: "renamed" }) }),
-      },
-    },
-    /identity is missing or changed/,
-  ],
-  [
-    "reseller hold",
-    {
-      "../models/BotAccount": {
-        findById: () => ({
-          lean: async () => ({ login: "account", resellerId: "reseller" }),
-        }),
-      },
-    },
-    /reseller/,
-  ],
-  [
-    "unreadable ownership",
-    {
-      "../models/DropLog": {
-        distinct: async () => {
-          throw Error("read failed");
-        },
-      },
-    },
-    /read failed/,
-  ],
-])
-  test(
-    "archive refuses " + name + " without releasing reservations",
-    async () => {
-      await loaded("../utils/g2gDeliveryOwnership", stubs(overrides), (mod) =>
-        assert.rejects(
-          mod.assertOutstandingOwnership(listing, unit, "order"),
-          pattern,
-        ),
-      );
-    },
-  );
+test("archive disclosure refuses a missing persisted order reservation before reading stock", async()=>{
+  await loaded("../utils/g2gDeliveryOwnership",stubs({
+    "../models/MarketplaceListing":{exists:async()=>false},
+    "../utils/g2gStockEligibility":{inspectArchiveUnits:async()=>{throw Error("must not inspect")}},
+  }),mod=>assert.rejects(mod.assertOutstandingOwnership(listing,unit,"order"),/no longer belongs/));
+});
+
 test("supplied ownership requires exact sold ledger owner and decrypts current identity for rental exclusion", async () => {
   let query;
   await loaded(
@@ -205,7 +134,7 @@ test("no-claim ownership requires sold/listing/order ledger anchor and refuses u
           { ...unit, contentId: "ledger" },
           "order",
         ),
-        /identity is missing or changed/,
+        /rental hold/,
       );
       assert.equal(query.status, "sold");
       assert.equal(query.manualListing, "listing");
@@ -335,4 +264,7 @@ test("chat runs ownership check after channel/history awaits immediately before 
       assert.deepEqual(sequence, ["connect", "history", "ownership"]);
     },
   );
+});
+test('an archive unit with no source bundle cannot bypass identity checks as a nonarchive lane',async()=>{
+ await loaded('../utils/g2gDeliveryOwnership',stubs(),mod=>assert.rejects(mod.assertOutstandingOwnership({...listing,set:null},unit,'order'),/bundle reservation cannot be established/));
 });

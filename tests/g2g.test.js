@@ -787,7 +787,9 @@ test("pending intake follows a cursor even when its page is short and de-duplica
 });
 test("cyclic paid-order cursors fail visibly instead of silently hiding older orders",async()=>{
  const {mp}=loadG2G({respond:()=>okBody({results:[ORDER_ROWS[0]],next:'same'})});
- await assert.rejects(mp.g2gPendingOrders(),/repeated pagination cursor/);
+ const orders=await mp.g2gPendingOrders();
+ assert.equal(orders.length,1);
+ assert.ok(orders.discoveryErrors.some(error=>/repeated pagination cursor/.test(error)));
 });
 test("numeric-page compatibility traverses cursors instead of repeating page one",async()=>{
  const {mp,calls}=loadG2G({respond:c=>okBody({results:[{...ORDER_ROWS[0],order_item_id:c.params.next_key||'first'}],next:c.params.next_key?null:'second'})});

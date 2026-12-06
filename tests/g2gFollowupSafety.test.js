@@ -1,6 +1,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const Module = require("module");
+const actualOrderGuard = require("../utils/g2gOrderGuard");
 async function harness(extra, fn) {
   const file = require.resolve("../utils/g2gFulfiller"),
     original = Module._load;
@@ -17,6 +18,15 @@ async function harness(extra, fn) {
         `Login: ${l}\nPassword: ${p}\n${"guide ".repeat(160)}`,
     },
     "./g2gFarmService": {},
+    "./g2gOrderGuard": {
+      ...actualOrderGuard,
+      readFreshOrder: async (order) => order,
+      assertFreshDisclosure: async () => {},
+    },
+    "./g2gStockEligibility": {
+      eligibleArchiveUnits: async (_listing, units) => units,
+      assertDistinctArchiveIdentities: async () => true,
+    },
     "./epicG2g": { proofFor: async () => null },
     "./systemLog": { logEvent: async () => {} },
     "./rentedAccounts": {
@@ -61,7 +71,11 @@ function row(units) {
   return {
     _id: "listing",
     externalId: "offer",
-    units,
+    set: "set",
+    units: units.map((u, i) => ({
+      ...u,
+      login: u.login ?? "fixtureAccount" + i,
+    })),
     markModified() {},
     saves: 0,
     async save() {
@@ -182,8 +196,13 @@ test("pre-reserved units exclude a rental by both normalized login and account i
     { login: "renamed", accountId: "two" },
     { login: "free", accountId: "three" },
   ]);
+  l.set = "set";
   await harness(
     {
+      "./g2gStockEligibility": {
+        eligibleArchiveUnits: async (_row, units) =>
+          units.filter((u) => u.login === "free"),
+      },
       "./rentedAccounts": {
         rentedIndex: async () => ({}),
         isRented: (_idx, u) => u.login === "held",
@@ -222,6 +241,11 @@ test("a failed archive lookup remains unknown and a rental lookup failure refuse
   );
   await harness(
     {
+      "./g2gStockEligibility": {
+        eligibleArchiveUnits: async () => {
+          throw Error("rental unavailable");
+        },
+      },
       "./rentedAccounts": {
         rentedIndex: async () => {
           throw Error("rental unavailable");
@@ -230,7 +254,10 @@ test("a failed archive lookup remains unknown and a rental lookup failure refuse
     },
     async (g) => {
       await assert.rejects(
-        g.realStockFor(row([{ login: "held", accountId: "one" }])),
+        g.realStockFor({
+          ...row([{ login: "held", accountId: "one" }]),
+          set: "set",
+        }),
         /rental unavailable/,
       );
     },
