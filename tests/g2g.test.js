@@ -514,8 +514,9 @@ test("order reads carry seller_id — omitting it asks about the wrong side", as
   // of the trade you are". Verified live.
   assert.strictEqual(calls[0].params.seller_id, SELLER);
   assert.ok(!("buyer_id" in calls[0].params));
-  assert.strictEqual(calls[0].params.page, 1);
-  assert.strictEqual(calls[0].params.limit, 30);
+  assert.ok(!("page" in calls[0].params));
+  assert.ok(!("limit" in calls[0].params));
+  assert.strictEqual(calls[0].params.page_size, 30);
 
   const counts = loadG2G({ respond: () => okBody({ preparing: 1 }) });
   await counts.mp.g2gOrderCounts();
@@ -549,7 +550,7 @@ test("pending orders are the ones still owed a delivery", async () => {
   assert.strictEqual(pending[1].purchasedQty, 3);
   assert.ok(!pending.some((o) => o.orderItemId === "1788888888888BBBB-1"));
 
-  assert.strictEqual(calls.length, 1, "a short page ends the paging");
+  assert.strictEqual(calls.length, 2, "both paid queues are read independently");
   assert.strictEqual(calls[0].params.seller_id, SELLER);
 });
 
@@ -746,4 +747,61 @@ test("farm order ids are namespaced away from the other marketplaces", () => {
   // integers, so without namespacing they could collide.
   assert.strictEqual(farm.farmOrderKey("1788804161980Y02Q-1"), "g2g:1788804161980Y02Q-1");
   assert.notStrictEqual(farm.farmOrderKey("123"), pa.farmOrderKey("123"));
+});
+
+
+test("cursor pages return 90 distinct orders and preserve G2G's opaque next key", async () => {
+  const { mp, calls } = loadG2G({ respond: c => {
+    const n = c.params.next_key ? Number(c.params.next_key.slice(1)) : 0;
+    return okBody({ results: Array.from({length:30},(_,i)=>({...ORDER_ROWS[0],order_item_id:String(n*30+i)})), next:n<2?'p'+(n+1):null });
+  }});
+  const seen=new Set();let nextKey;
+  for(let page=0;page<3;page++){
+    const rows=await mp.g2gOrders({status:'completed',pageSize:30,nextKey});
+    for(const o of rows){assert.ok(!seen.has(o.orderItemId));seen.add(o.orderItemId)}
+    nextKey=rows.nextKey;
+  }
+  assert.equal(seen.size,90);assert.equal(nextKey,null);
+  assert.deepEqual(calls.map(c=>c.params.next_key),[undefined,'p1','p2']);
+});
+test("only the list-specific 4041 response becomes an empty order page",async()=>{
+  const empty=loadG2G({respond:()=>{throw httpError(404,{code:4041})}});
+  assert.deepEqual(await empty.mp.g2gOrders(),[]);
+  const missing=loadG2G({respond:()=>{throw httpError(404,{code:4042})}});
+  await assert.rejects(missing.mp.g2gOrders(),/404/);
+  const down=loadG2G({respond:()=>{throw httpError(500,{code:5001})}});
+  await assert.rejects(down.mp.g2gOrders(),/500/);
+});
+test("pending intake follows a cursor even when its page is short and de-duplicates orders",async()=>{
+ const {mp,calls}=loadG2G({respond:c=>okBody(c.params.status==='preparing'
+  ?{results:[ORDER_ROWS[0]],next:c.params.next_key?null:'older'}
+  :{results:[ORDER_ROWS[2]]})});
+ const rows=await mp.g2gPendingOrders();assert.equal(rows.length,2);
+ assert.equal(calls.filter(c=>c.params.status==='preparing').length,2);
+ assert.ok(calls.every(c=>c.params.page_size===30));
+});
+test("cyclic paid-order cursors fail visibly instead of silently hiding older orders",async()=>{
+ const {mp}=loadG2G({respond:()=>okBody({results:[ORDER_ROWS[0]],next:'same'})});
+ await assert.rejects(mp.g2gPendingOrders(),/repeated pagination cursor/);
+});
+test("numeric-page compatibility traverses cursors instead of repeating page one",async()=>{
+ const {mp,calls}=loadG2G({respond:c=>okBody({results:[{...ORDER_ROWS[0],order_item_id:c.params.next_key||'first'}],next:c.params.next_key?null:'second'})});
+ assert.equal((await mp.g2gOrders({page:2}))[0].orderItemId,'second');
+ assert.equal(calls.length,2);assert.ok(calls.every(c=>!('page' in c.params)));
+});
+
+test('verified new drop shelves resolve PC and Others by live dropdown values',async()=>{
+ for(const brandId of ['lgc_game_31627','lgc_game_32472']){
+  const {mp}=loadG2G({respond:c=>okBody(c.url.includes('/my_offers')?{results:[]}:c.url.includes('/collection/')?{results:[
+   {collection_id:'platform',label:{en:'Platform'},is_required:true,children:[{dataset_id:'pc',value:'PC'},{dataset_id:'android',value:'Android'}]},
+   {collection_id:'type',label:{en:'Item Type'},is_required:true,children:[{dataset_id:'other',value:'Others'},{dataset_id:'gold',value:'Gold'}]},
+  ]}:{results:[{relation_id:'relation'}]})});
+  const shape=await mp.g2gResolveOfferShape({brandId});
+  assert.deepEqual(shape.attributes,[{collection_id:'platform',dataset_id:'pc'},{collection_id:'type',dataset_id:'other'}]);
+ }
+});
+test('changed or unfamiliar required category values still refuse publishing',async()=>{
+ const {mp}=loadG2G({respond:c=>okBody(c.url.includes('/my_offers')?{results:[]}:c.url.includes('/collection/')?{results:[{collection_id:'type',label:{en:'Item Type'},is_required:true,children:[{dataset_id:'gold',value:'Gold'}]}]}:{results:[{relation_id:'relation'}]})});
+ await assert.rejects(mp.g2gResolveOfferShape({brandId:'lgc_game_31627'}),/G2G needs/);
+ await assert.rejects(mp.g2gResolveOfferShape({brandId:'unknown-game'}),/G2G needs/);
 });

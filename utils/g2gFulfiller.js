@@ -20,12 +20,8 @@
 // The split is not decoration. A confirm that fails must re-confirm, never
 // re-send credentials — otherwise a retry gives a second account away free.
 //
-// The delivery-proof screenshot is deliberately NOT uploaded here. A
-// buyer-confirmed order completes with no proof at all (verified on a real
-// completed order, whose delivery_proofs is a 404); G2G only holds payment when
-// a buyer goes quiet or opens a case. So proof is a dispute fallback the
-// operator handles, and this file only NOTIFIES when an order looks like it
-// needs one.
+// The proof sweep submits a receipt only for an established handover when
+// G2G requests proof, including completed orders awaiting income credit.
 const MarketplaceListing = require("../models/MarketplaceListing");
 const { getAutoFarm, getAccountListingSettings } = require("./settings");
 const mp = require("./marketplaces");
@@ -88,6 +84,7 @@ const shouted = new Set();
 // Orders we have already asked the owner to confirm on G2G after a verified
 // chat send (see alertSentAwaitingConfirm).
 const confirmAsked = new Set();
+const operatorNotices = new Set();
 
 function notify(text) {
   return require("./telegram")
@@ -279,13 +276,14 @@ function buildMessage(order, blocks) {
 
 // Keep each account intact. A long order is one independently verified message
 // per account, numbered against the original order even on a partial retry.
-function deliveryMessages(order, blocks, { splitAccounts = false } = {}) {
+function deliveryMessages(order, blocks, { splitAccounts = false, maxChars = chat.MAX_MESSAGE_CHARS || 5000 } = {}) {
   const whole = buildMessage(order, blocks);
-  const limit = chat.MAX_MESSAGE_CHARS || 5000;
+  const limit = Math.min(maxChars, chat.MAX_MESSAGE_CHARS || 5000);
+  const indexes = blocks.map((block, i) => block == null ? null : i).filter((i) => i !== null);
   const parts =
-    whole.length <= limit && !splitAccounts
+    whole.length <= limit && !splitAccounts && indexes.length === blocks.length
       ? [{ text: whole, indexes: blocks.map((_, i) => i) }]
-      : blocks.map((block, i) => ({
+      : indexes.map((i) => ({
           text:
             "Order " +
             order.orderItemId +
@@ -294,7 +292,7 @@ function deliveryMessages(order, blocks, { splitAccounts = false } = {}) {
             " of " +
             blocks.length +
             " ===\n\n" +
-            block,
+            blocks[i],
           indexes: [i],
         }));
   if (parts.some((part) => part.text.length > limit)) {
@@ -310,7 +308,10 @@ async function sendDeliveryMessages(listing, order, blocks) {
   if (units.length !== blocks.length)
     throw new Error("G2G delivery: unit/message count mismatch");
   // Validate every part before disclosing the first credential.
-  const parts = deliveryMessages(order, blocks, {
+  if (units.some((u, i) => !u.messagedAt && !String(blocks[i] || "").trim())) {
+    throw new Error("G2G delivery: outstanding account has no handover text");
+  }
+  const parts = deliveryMessages(order, blocks.map((b, i) => units[i].messagedAt ? null : b), {
     splitAccounts: units.some((u) => u.messagedAt),
   });
   for (const part of parts) {
@@ -322,6 +323,32 @@ async function sendDeliveryMessages(listing, order, blocks) {
     listing.markModified("units");
     await listing.save();
   }
+}
+
+async function operatorHandover(listing, order, blocks) {
+  const mine = unitsForOrder(listing, order.orderItemId);
+  const pending = mine.filter((u) => !u.messagedAt).length;
+  if (!pending) return 0;
+  const intro = "G2G order " + order.orderItemId + ": " + pending + " of " +
+    mine.length + " accounts still need handing over. " +
+    "Do not resend the " + (mine.length - pending) + " already sent.\n\n";
+  // Leave room for Telegram's own 4,096-character envelope. Each payload is
+  // also a complete G2G-safe account message, with its original ordinal.
+  let parts;
+  try {
+    parts = deliveryMessages(order, blocks.map((b, i) => mine[i].messagedAt ? null : b),
+      { splitAccounts: true, maxChars: 3500 });
+  } catch {
+    await notify(intro + "The handover text is too long for this alert. Open the reserved accounts for this order in Listings and send only the outstanding accounts.");
+    return pending;
+  }
+  for (const part of parts) {
+    const key = require("crypto").createHash("sha256").update(intro + part.text).digest("hex");
+    if (operatorNotices.has(key)) continue;
+    await require("./telegram").sendTelegram(intro + "Paste this outstanding account into the buyer's G2G chat; mark the order delivered after all remaining accounts are handed over.\n\n" + part.text);
+    operatorNotices.add(key);
+  }
+  return pending;
 }
 
 // Resolve the accounts backing one order, from whichever of the three stock
@@ -422,7 +449,7 @@ async function pickStock(listing, order, { dryRun }) {
     if (!set) return { error: "listing's DropSet is missing" };
     if (dryRun) {
       const { availableAccountsForSet } = require("../routes/shopRoutes");
-      const avail = await availableAccountsForSet(set).catch(() => []);
+      const avail = await availableAccountsForSet(set);
       return {
         picked: [],
         source: "dropset:" + set.name,
@@ -646,13 +673,14 @@ async function deliverOrder(order, { dryRun }) {
     // So: if chat can actually send now, RETRY with the already-reserved units.
     // Re-reading credentials rather than trusting the cached copy is the same
     // rule the first attempt follows — a password can have been rotated since.
-    if (!dryRun && chat.canSend && chat.canSend()) {
+    if (!dryRun) {
+      const outstanding = mine.filter((u) => !u.messagedAt);
       // A no-claim row's units are re-read off the no-claim ledger, never
       // BotAccount (§8c) — see noclaimCredentialsFor.
       const retryCreds = listing.noclaimStock
-        ? await noclaimCredentialsFor(listing, mine, orderId)
+        ? await noclaimCredentialsFor(listing, outstanding, orderId)
         : await credentialsFor(
-            mine.map((u) => ({ login: u.login, accountId: u.accountId, ledgerId: u.contentId })),
+            outstanding.map((u) => ({ login: u.login, accountId: u.accountId, ledgerId: u.contentId })),
             { listing, orderId },
           );
       const unreadableRetry = retryCreds.filter((c) => !c.password);
@@ -675,13 +703,19 @@ async function deliverOrder(order, { dryRun }) {
           error: "the listing's AccountOffer is gone — cannot render the hand-over",
         };
       }
-      const retryBlocks = retryCreds.map((c) =>
+      const pendingBlocks = retryCreds.map((c) =>
         deliveryBlock(c, retryOffer, { unclaimed: !!listing.noclaimStock }),
       );
-      if (retryOffer && retryBlocks.some((b) => !String(b || "").trim())) {
+      if (retryOffer && pendingBlocks.some((b) => !String(b || "").trim())) {
         return { orderId, error: "delivery text rendered empty for this offer" };
       }
+      let pendingIndex = 0;
+      const retryBlocks = mine.map((u) => u.messagedAt ? null : pendingBlocks[pendingIndex++]);
       try {
+        if (!chat.canSend || !chat.canSend()) {
+          const pending = await operatorHandover(listing, order, retryBlocks);
+          return { orderId, pending, detail: "outstanding credentials prepared for the operator" };
+        }
         await mp.g2gStartDeliver(orderId).catch(() => {});
         await mp.g2gMarkDelivering(orderId).catch(() => {});
         // Throws unless the message is verifiably IN the channel, so the stamp
@@ -696,9 +730,10 @@ async function deliverOrder(order, { dryRun }) {
         // identically forever, and what it actually needs is a human on the
         // G2G order page.
         if (e.__g2gChatDropped || e.__g2gChatUnavailable) {
+          const pending = await operatorHandover(listing, order, retryBlocks);
           return {
             orderId,
-            pending: mine.length,
+            pending,
             detail: e.message,
           };
         }
@@ -711,7 +746,7 @@ async function deliverOrder(order, { dryRun }) {
     // away for free.
     return {
       orderId,
-      pending: mine.length,
+      pending: mine.filter((u) => !u.messagedAt).length,
       detail: "waiting for the operator to hand the credential over in G2G chat",
     };
   }
@@ -850,7 +885,6 @@ async function deliverOrder(order, { dryRun }) {
       error: "delivery text rendered empty for this offer — released, not shipped",
     };
   }
-  const message = buildMessage(order, blocks);
 
   // G2G wants the seller to open the delivery details before delivering; both
   // transitions are idempotent enough to re-run, and both must happen before we
@@ -898,15 +932,7 @@ async function deliverOrder(order, { dryRun }) {
     // This is a real hand-over, just a human-assisted one — so we say so, and
     // we do NOT tell G2G the order is delivered until the operator has pasted.
     handedOver = "operator";
-    await notify(
-      "G2G order " + orderId + " is paid and ready to hand over.\n\n" +
-        String(order.title || "").slice(0, 120) + "\n" +
-        "Buyer id: " + order.buyerId + "   " +
-        order.currency + " " + order.amount + "\n\n" +
-        "Paste this into the G2G chat with the buyer, then the bot will confirm " +
-        "the delivery on the next tick:\n\n" +
-        message,
-    );
+    await operatorHandover(listing, order, blocks);
   }
 
   if (handedOver === "operator") {
@@ -917,7 +943,7 @@ async function deliverOrder(order, { dryRun }) {
     // complete once G2G itself reports the delivered quantity.
     return {
       orderId,
-      pending: qty,
+      pending: unitsForOrder(listing, orderId).filter((u) => !u.messagedAt).length,
       source: stock.source,
       detail: "credential pushed to the operator for a manual paste",
     };
@@ -993,10 +1019,30 @@ async function suppliedCredentialsFor(listing, picked, orderId) {
   // spend a SECOND account on an order that already reserved one. Park instead.
   if (!orderId) return picked.map((p) => unit(p, ""));
   const supplied = require("./suppliedStock");
+  if (unitsForOrder(listing, orderId).some((u) => u.messagedAt)) {
+    // A partial retry reads only the exact outstanding ledger identities. A
+    // general claim/resume would decode already-sent passwords, and could take
+    // fresh stock if an old ledger row had disappeared.
+    const offer = await supplied.offerFor(listing);
+    if (!supplied.deliveryEnabled(offer)) return picked.map((p) => unit(p, ""));
+    const rows = await require("../models/SuppliedAccount").find({
+      _id: { $in: picked.map((p) => p.ledgerId || p.contentId).filter(Boolean) },
+      offer: listing.accountOffer, orderId, market: G2G_CLAIM_TAG,
+      status: { $in: ["sold", "fed"] },
+    }).lean();
+    const byId = new Map(rows.map((r) => [String(r._id), r]));
+    const { decrypt } = require("./secretBox");
+    return picked.map((p) => {
+      const r = byId.get(String(p.ledgerId || p.contentId || ""));
+      if (!r) return unit(p, "");
+      return unit({ login: r.login, accountId: p.accountId, ledgerId: String(r._id),
+        clientSecret: decrypt(r.clientSecret || ""), email: decrypt(r.email || ""), extra: decrypt(r.extra || "") }, decrypt(r.password || ""));
+    });
+  }
   const reserved = new Set(
     picked.map((p) => String(p.ledgerId || p.contentId || "")).filter(Boolean),
   );
-  const rows = await supplied.claimForListing(listing, picked.length, {
+  const rows = await supplied.claimForListing(listing, unitsForOrder(listing, orderId).length || picked.length, {
     orderId,
     market: G2G_CLAIM_TAG,
   });
@@ -1057,11 +1103,26 @@ async function noclaimCredentialsFor(listing, units, orderId) {
   if (!ncs.deliveryEnabled()) throw new Error(NOCLAIM_DELIVERY_OFF);
   const DropSet = require("../models/DropSet");
   const set = listing.set ? await DropSet.findById(listing.set).lean() : null;
+  if (unitsForOrder(listing, orderId).some((u) => u.messagedAt)) {
+    const rows = set && orderId ? await require("../models/UnclaimedAccount").find({
+      _id: { $in: units.map((u) => u.contentId).filter(Boolean) },
+      source: "noclaim", status: "sold", manualListing: String(listing._id),
+      note: ncs.orderNote(G2G_CLAIM_TAG, orderId),
+    }).lean() : [];
+    const byId = new Map(rows.map((r) => [String(r._id), r]));
+    const out = [];
+    for (const u of units) {
+      const r = byId.get(String(u.contentId || ""));
+      const cred = r ? await require("./unclaimedAutoList").credentialForLedger(r) : null;
+      out.push(unit({ login: (cred && cred.login) || u.login, ledgerId: u.contentId }, (cred && cred.password) || ""));
+    }
+    return out;
+  }
   // No order id means the resume cannot identify anything, and a bare claim
   // would sell a SECOND account to an order that already reserved one.
   const rows =
     set && orderId
-      ? await ncs.claimForSet(set, units.length, {
+      ? await ncs.claimForSet(set, unitsForOrder(listing, orderId).length || units.length, {
           market: G2G_CLAIM_TAG,
           listingId: String(listing._id),
           orderId,
@@ -1358,7 +1419,7 @@ async function realStockFor(row, listedElsewhere) {
     const { notListed } = require("./listedLogins");
     const set = await DropSet.findById(row.set).lean();
     if (!set) return null;
-    const avail = await availableAccountsForSet(set).catch(() => []);
+    const avail = await availableAccountsForSet(set);
     return notListed(avail, listedElsewhere || new Set()).length;
   }
   // A row whose stock is pre-reserved units: what is left is what nobody has
@@ -1377,7 +1438,12 @@ function freeUnitCount(row) {
 // left to their own rules and returned as they are. A DB error propagates —
 // syncStock reads a throw as "cannot tell", never as 0.
 async function freshFreeUnits(row) {
-  const free = ((row && row.units) || []).filter((u) => !u.orderId && !u.deliveredAt);
+  let free = ((row && row.units) || []).filter((u) => !u.orderId && !u.deliveredAt);
+  if (!free.length) return free;
+  const renters = require("./rentedAccounts");
+  const rented = await renters.rentedIndex({ fresh: true });
+  const heldIds = await renters.rentedAccountIds(free.map((u) => u.accountId).filter(Boolean));
+  free = free.filter((u) => !renters.isRented(rented, u) && !heldIds.has(String(u.accountId || "")));
   if (!free.length || !row.set || row.bulkOfferId) return free;
   return require("./dropReservation").liveUnits(free, row.set);
 }
@@ -1747,7 +1813,9 @@ async function sentByUs(orderItemId) {
   const epic = await epicProofFor(orderItemId);
   if (epic) return epic;
   const listing = await MarketplaceListing.findOne({ marketplace: "g2g", "units.orderId": orderItemId });
-  const units = listing ? unitsForOrder(listing, orderItemId).filter((u) => u.messagedAt) : [];
+  const reserved = listing ? unitsForOrder(listing, orderItemId) : [];
+  const units = reserved.filter((u) => u.messagedAt);
+  if (reserved.length && reserved.length !== units.length) return null;
   if (units.length) {
     const sentAt = new Date(Math.min(...units.map((u) => new Date(u.messagedAt).getTime())));
     return { listing, units, accounts: units.length, sentAt };
@@ -1773,16 +1841,23 @@ async function sweepDeliveryProofs({ now = Date.now() } = {}) {
   const af = getAutoFarm() || {};
   if (!af.g2gAutoDeliver) return { skipped: "g2gAutoDeliver is off" };
   const dryRun = af.g2gDeliverDryRun !== false;
-  const out = { checked: 0, uploaded: 0, stamped: 0, failed: 0, notOurs: 0, already: 0, wouldUpload: 0 };
-  const rows = [];
+  const out = { checked: 0, uploaded: 0, stamped: 0, failed: 0, notOurs: 0, already: 0, wouldUpload: 0, evidenceNeeded: [] };
+  const rows = new Map();
   for (const status of PROOF_STATUSES) {
+    let nextKey;
+    const cursors = new Set();
     for (let page = 1; page <= PROOF_PAGES; page++) {
-      const got = await mp.g2gOrders({ page, pageSize: PROOF_PAGE_SIZE, status });
-      rows.push(...got);
-      if (got.length < PROOF_PAGE_SIZE) break;
+      const got = await mp.g2gOrders({ pageSize: PROOF_PAGE_SIZE, status, nextKey, pendingProofOnly: true });
+      for (const o of got) rows.set(o.orderItemId, o);
+      nextKey = got.nextKey;
+      if (!nextKey) break;
+      const cursor = JSON.stringify(nextKey);
+      if (cursors.has(cursor)) throw new Error("G2G proofs: repeated pagination cursor");
+      cursors.add(cursor);
+      if (page === PROOF_PAGES) throw new Error("G2G pending-proof pagination exceeded its safety bound");
     }
   }
-  for (const o of rows) {
+  for (const o of rows.values()) {
     if (out.uploaded + out.failed >= PROOF_MAX_UPLOADS) break;
     const id = String(o.orderItemId || "");
     // Fully delivered: awaiting the buyer, or completed.
@@ -1790,44 +1865,46 @@ async function sweepDeliveryProofs({ now = Date.now() } = {}) {
     const st = proofState.get(id);
     if (st && (st.done || now < st.nextAt)) continue;
     out.checked++;
-    const ours = await sentByUs(id);
-    if (!ours) {
-      out.notOurs++;
-      proofState.set(id, { done: true });
-      continue;
-    }
-    const item = (await mp.g2gOrder(id)) || {};
-    // Units the owner confirmed by hand: stamp what G2G already says. A
-    // targeted update of just this order's unstamped units — never a whole-
-    // document save, which could overwrite a unit the delivery tick is
-    // reserving on the same listing right now.
-    if (ours.listing && !dryRun && ours.units.some((u) => !u.deliveredAt)) {
-      const stamp = item.order_delivered_at ? new Date(Number(item.order_delivered_at)) : new Date(now);
-      const res = await MarketplaceListing.updateOne(
-        { _id: ours.listing._id },
-        { $set: { "units.$[u].deliveredAt": stamp } },
-        { arrayFilters: [{ "u.orderId": id, "u.messagedAt": { $ne: null }, "u.deliveredAt": null }] },
-      ).catch((e) => {
-        console.error("g2g proof sweep: stamping " + id + " delivered failed:", e.message);
-        return null;
-      });
-      const n = (res && (res.modifiedCount || res.nModified)) || 0;
-      if (n) {
-        await markSuppliedDelivered(ours.listing, id);
-        out.stamped += n;
-      }
-    }
-    const needed = item.require_delivery_proof_to_credit_income || item.require_delivery_proof;
-    if (!needed || Number(item.total_uploaded_proofs) > 0) {
-      out.already++;
-      proofState.set(id, { done: true });
-      continue;
-    }
-    if (dryRun) {
-      out.wouldUpload++;
-      continue;
-    }
     try {
+      const ours = await sentByUs(id);
+      if (!ours) {
+        out.notOurs++;
+        out.evidenceNeeded.push(id);
+        continue;
+      }
+      const item = (await mp.g2gOrder(id)) || {};
+      if (!["completed", "delivering"].includes(item.order_item_status) ||
+          !(Number(item.purchased_qty) > 0 && Number(item.delivered_qty) >= Number(item.purchased_qty))) continue;
+      // Units the owner confirmed by hand: stamp what G2G already says. A
+      // targeted update of just this order's unstamped units — never a whole-
+      // document save, which could overwrite a unit the delivery tick is
+      // reserving on the same listing right now.
+      if (ours.listing && !dryRun && ours.units.some((u) => !u.deliveredAt)) {
+        const stamp = item.order_delivered_at ? new Date(Number(item.order_delivered_at)) : new Date(now);
+        const res = await MarketplaceListing.updateOne(
+          { _id: ours.listing._id },
+          { $set: { "units.$[u].deliveredAt": stamp } },
+          { arrayFilters: [{ "u.orderId": id, "u.messagedAt": { $ne: null }, "u.deliveredAt": null }] },
+        ).catch((e) => {
+          console.error("g2g proof sweep: stamping " + id + " delivered failed:", e.message);
+          return null;
+        });
+        const n = (res && (res.modifiedCount || res.nModified)) || 0;
+        if (n) {
+          await markSuppliedDelivered(ours.listing, id);
+          out.stamped += n;
+        }
+      }
+      const needed = item.require_delivery_proof_to_credit_income || item.require_delivery_proof;
+      if (!needed || Number(item.total_uploaded_proofs) > 0) {
+        out.already++;
+        proofState.set(id, { done: true });
+        continue;
+      }
+      if (dryRun) {
+        out.wouldUpload++;
+        continue;
+      }
       const png = await require("./playerauctionsProof").renderProofPng({
         orderId: id,
         offerTitle: item.offer_title || o.title || "",
@@ -1891,6 +1968,7 @@ module.exports = {
   buildMessage,
   deliveryMessages,
   sendDeliveryMessages,
+  operatorHandover,
   undeliveredUnits,
   unitsForOrder,
   pickStock,

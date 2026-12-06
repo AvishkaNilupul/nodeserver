@@ -121,7 +121,7 @@ test("the retry never runs in a dry run", () => {
     FULFILLER.indexOf("// Reserved, but nothing has reached the buyer"),
     FULFILLER.indexOf("const stock = await pickStock"),
   );
-  assert.match(branch, /if \(!dryRun && chat\.canSend/);
+  assert.match(branch, /if \(!dryRun\)/);
 });
 
 test("the operator fallback survives when chat genuinely cannot send", () => {
@@ -131,7 +131,7 @@ test("the operator fallback survives when chat genuinely cannot send", () => {
     FULFILLER.indexOf("// Reserved, but nothing has reached the buyer"),
     FULFILLER.indexOf("const stock = await pickStock"),
   );
-  assert.match(branch, /pending: mine\.length/);
+  assert.match(branch, /pending(?:,|: mine\.filter)/);
   assert.match(branch, /waiting for the operator/);
 });
 
@@ -249,7 +249,7 @@ test("a dropped message is handed to the operator, not retried forever", () => {
     FULFILLER.indexOf("const stock = await pickStock"),
   );
   assert.match(retry, /e\.__g2gChatDropped \|\| e\.__g2gChatUnavailable/);
-  assert.match(retry, /pending: mine\.length/, "report it as pending, not as an error");
+  assert.match(retry, /pending(?:,|: mine\.filter)/, "report it as pending, not as an error");
 });
 
 test("messagedAt is only stamped after a verified send", () => {

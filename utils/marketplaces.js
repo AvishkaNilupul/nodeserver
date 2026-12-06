@@ -2922,6 +2922,7 @@ function g2gError(what, e) {
   );
   err.__g2g = true;
   err.status = status;
+  err.g2gCode = Number(body && body.code) || null;
   throw err;
 }
 
@@ -3285,12 +3286,15 @@ async function g2gRequest(method, path, opts = {}) {
   // G2G answers 200 with an in-band error code for some failures.
   if (body && body.code && Number(body.code) >= 4000) {
     const msgs = Array.isArray(body.messages) ? body.messages : [];
-    throw new Error(
+    const error = new Error(
       (opts.what || "G2G") +
         " failed: " +
         (msgs.map((m) => m && m.text).filter(Boolean).join("; ") ||
           "code " + body.code),
     );
+    error.__g2g = true;
+    error.g2gCode = Number(body.code);
+    throw error;
   }
   return body.payload !== undefined ? body.payload : body;
 }
@@ -3584,6 +3588,22 @@ async function g2gResolveOfferShape({ serviceId, brandId }) {
   const collections = await g2gCollections(relationId);
   const required = collections.filter((c) => c.required);
   const attributes = (learned && learned.attributes) || [];
+  // These two Twitch-drop shelves have no prior seller offer to learn from.
+  // Their exact live taxonomy was verified on 2026-12-06: PC, with cosmetics
+  // under Others (none of the material/currency item types describe drops).
+  const defaults = {
+    lgc_game_31627: { Platform: "PC", "Item Type": "Others" },
+    lgc_game_32472: { Platform: "PC", "Item Type": "Others" },
+  };
+  if (!learned && service === G2G_ITEMS_SERVICE && defaults[brand]) {
+    for (const collection of required) {
+      const label = defaults[brand][collection.label];
+      const matches = collection.values.filter((v) => v.value === label);
+      if (matches.length === 1) {
+        attributes.push({ collection_id: collection.collectionId, dataset_id: matches[0].datasetId });
+      }
+    }
+  }
   const answered = new Set(attributes.map((a) => a.collection_id));
   const missing = required.filter((c) => !answered.has(c.collectionId));
   if (missing.length) {
@@ -3816,15 +3836,38 @@ async function g2gOrderCounts() {
 // Seller-side orders. NOTE the seller_id param is mandatory — omit it and G2G
 // answers 4001 "Missing mandatory parameter: buyer_id", which reads like a bug
 // report but just means "you didn't say which side you are".
-async function g2gOrders({ page = 1, pageSize = 30, status } = {}) {
-  const params = { seller_id: g2gSellerId(), page, limit: pageSize };
+async function g2gOrders({ page = 1, pageSize = 30, status, nextKey, pendingProofOnly = false } = {}) {
+  // Keep numeric-page callers working, but never send G2G a numeric page:
+  // that parameter is ignored and returns the first page again.
+  if (page > 1 && nextKey === undefined) {
+    let cursor;
+    const seen = new Set();
+    for (let n = 1; n <= page; n++) {
+      const rows = await g2gOrders({ pageSize, status, nextKey: cursor, pendingProofOnly });
+      if (n === page) return rows;
+      cursor = rows.nextKey;
+      if (!cursor) return [];
+      const key = JSON.stringify(cursor);
+      if (seen.has(key)) throw new Error("G2G orders: repeated pagination cursor");
+      seen.add(key);
+    }
+  }
+  const params = { seller_id: g2gSellerId(), page_size: pageSize };
   if (status) params.status = status;
-  const p = await g2gRequest("get", "/order/list_my_order", {
-    params,
-    what: "G2G orders",
-  });
+  if (nextKey) params.next_key = nextKey;
+  if (pendingProofOnly) params.include_pending_proof_only = 1;
+  let p;
+  try {
+    p = await g2gRequest("get", "/order/list_my_order", { params, what: "G2G orders" });
+  } catch (e) {
+    // The seller dashboard uses this specific application code for no results.
+    if (e.g2gCode === 4041 && (!e.status || e.status === 404)) return [];
+    throw e;
+  }
   const rows = (p && (p.results || p.orders)) || [];
-  return rows.map(g2gNormalizeOrder);
+  const result = rows.map(g2gNormalizeOrder);
+  Object.defineProperty(result, "nextKey", { value: (p && p.next) || null });
+  return result;
 }
 
 function g2gNormalizeOrder(o) {
@@ -3850,21 +3893,32 @@ function g2gNormalizeOrder(o) {
 // Paid orders that still need delivering. `seller_sub_status: "to_deliver"` is
 // the signal the seller UI itself uses for its "Preparing" tab.
 async function g2gPendingOrders({ maxPages = 5, pageSize = 30 } = {}) {
-  const out = [];
-  for (let page = 1; page <= maxPages; page++) {
-    const rows = await g2gOrders({ page, pageSize });
-    for (const o of rows) {
-      if (
-        o.status === "preparing" ||
-        o.sellerStatus === "to_deliver" ||
-        (o.deliveredQty < o.purchasedQty && o.status === "delivering")
-      ) {
-        out.push(o);
+  const out = new Map();
+  // Read the paid queues themselves so older paid orders cannot hide behind
+  // pages of completed/cancelled history.
+  for (const status of ["preparing", "delivering"]) {
+    let nextKey;
+    const cursors = new Set();
+    for (let page = 1; page <= maxPages; page++) {
+      const rows = await g2gOrders({ pageSize, status, nextKey });
+      for (const o of rows) {
+        if (
+          o.status === "preparing" ||
+          o.sellerStatus === "to_deliver" ||
+          (o.deliveredQty < o.purchasedQty && o.status === "delivering")
+        ) {
+          out.set(o.orderItemId, o);
+        }
       }
+      nextKey = rows.nextKey;
+      if (!nextKey) break;
+      const cursor = JSON.stringify(nextKey);
+      if (cursors.has(cursor)) throw new Error("G2G orders: repeated pagination cursor");
+      cursors.add(cursor);
+      if (page === maxPages) throw new Error("G2G paid-order pagination exceeded its safety bound");
     }
-    if (rows.length < pageSize) break;
   }
-  return out;
+  return [...out.values()];
 }
 
 async function g2gOrder(orderItemId) {
