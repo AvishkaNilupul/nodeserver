@@ -191,7 +191,7 @@ test("a refused cookie session is the 440 sentinel, keeps the stored line and co
     keys: { cookie: COOKIE },
     respond: (c) => {
       if (isAuth(c)) {
-        const e = httpError(401, { code: 4001, messages: [{ text: "Unauthorized" }], payload: {} });
+        const e = httpError(401, { code: 4001, messages: [{ text: "private response message" }], payload: {} });
         e.response.headers = {
           "set-cookie": [
             "refresh_token=; Max-Age=0; Domain=.g2g.com; Path=/",
@@ -204,9 +204,16 @@ test("a refused cookie session is the 440 sentinel, keeps the stored line and co
     },
   });
 
+  const lastRejection = {
+    mode: "cookie", httpStatus: 401, apiCode: 4001, rejectedAt: new Date(now).toISOString(),
+  };
+  const retryAt = new Date(now + 10 * 60 * 1000).toISOString();
   await assert.rejects(mp.g2gRefreshAccess(), (err) => {
     assert.strictEqual(err.status, 440);
-    assert.match(err.message, /^G2G refresh failed \(HTTP 440\).*Sign in.*cookie line.*Marketplace keys > G2G/);
+    assert.deepStrictEqual(err.g2gSession, { source: "upstream", lastRejection, retryAt });
+    assert.match(err.message, /^G2G refresh failed \(HTTP 401, G2G code 4001\): upstream cookie rejection/);
+    assert.match(err.message, /Sign in.*cookie line.*Marketplace keys > G2G/);
+    assert.doesNotMatch(err.message, /private response message|ssr-1|G2GSSRSESID|refresh_token|HTTP 440/);
     return true;
   });
   // The logout Set-Cookie of a refused session must never wipe what is stored.
@@ -214,7 +221,15 @@ test("a refused cookie session is the 440 sentinel, keeps the stored line and co
   assert.strictEqual(g2g().refreshToken, "rt-original");
 
   // Inside the cooldown nothing goes out.
-  await assert.rejects(mp.g2gRefreshAccess(), { status: 440 });
+  now += 60 * 1000;
+  await assert.rejects(mp.g2gRefreshAccess(), (err) => {
+    assert.strictEqual(err.status, 440);
+    assert.deepStrictEqual(err.g2gSession, { source: "cooldown", lastRejection, retryAt });
+    assert.match(err.message, /^G2G refresh failed \(local cooldown\): no renewal sent/);
+    assert.ok(err.message.includes(retryAt));
+    assert.match(err.message, /Last upstream cookie rejection \(HTTP 401, G2G code 4001\)/);
+    return true;
+  });
   assert.strictEqual(calls.filter(isAuth).length, 1);
 
   // A new paste is tried at once, cooldown or not.
@@ -227,12 +242,38 @@ test("a refused cookie session is the 440 sentinel, keeps the stored line and co
   assert.strictEqual(calls.filter(isAuth).length, 3);
 });
 
-test("a 200 that says code 4001 in-band is treated as the same dead session", async () => {
+test("both in-band session rejection codes preserve the actual HTTP 200 response", async () => {
+  for (const code of [4001, 4401]) {
+    const { mp } = loadG2G({
+      keys: { cookie: COOKIE },
+      respond: () => ({ status: 200, data: { code, messages: [{ text: "private response message" }], payload: {} } }),
+    });
+    await assert.rejects(mp.g2gRefreshAccess(), (err) => {
+      assert.strictEqual(err.status, 440);
+      assert.strictEqual(err.g2gSession.source, "upstream");
+      assert.strictEqual(err.g2gSession.lastRejection.httpStatus, 200);
+      assert.strictEqual(err.g2gSession.lastRejection.apiCode, code);
+      assert.ok(err.message.startsWith(`G2G refresh failed (HTTP 200, G2G code ${code}): upstream cookie rejection`));
+      assert.doesNotMatch(err.message, /private response message|HTTP 440/);
+      return true;
+    });
+  }
+});
+
+test("a cookie HTTP 440 reports the wire status and omits unrecognized response details", async () => {
   const { mp } = loadG2G({
     keys: { cookie: COOKIE },
-    respond: () => ({ data: { code: 4001, messages: [{ text: "Unauthorized" }], payload: {} } }),
+    respond() { throw httpError(440, { code: "private response detail" }); },
   });
-  await assert.rejects(mp.g2gRefreshAccess(), { status: 440 });
+  await assert.rejects(mp.g2gRefreshAccess(), (err) => {
+    assert.strictEqual(err.status, 440);
+    assert.strictEqual(err.g2gSession.source, "upstream");
+    assert.strictEqual(err.g2gSession.lastRejection.httpStatus, 440);
+    assert.strictEqual(err.g2gSession.lastRejection.apiCode, null);
+    assert.match(err.message, /^G2G refresh failed \(HTTP 440\): upstream cookie rejection/);
+    assert.doesNotMatch(err.message, /private response detail/);
+    return true;
+  });
 });
 
 /* -------------------- 4. seller calls on top of it ----------------------- */
@@ -376,4 +417,26 @@ test("a 401 for an old access token reuses another process replacement without r
   current = g2g;
   await mp.g2gOrderCounts();
   assert.equal(calls.length, 2);
+});
+
+test("a seller ID and cookie can read orders without separate legacy credentials", async () => {
+  const keys = {
+    cookie: "G2GSSRSESID=test-session",
+    refreshToken: "",
+    activeDeviceToken: "",
+    accessToken: "",
+  };
+  const { mp, calls } = loadG2G({
+    keys,
+    respond: (c) => isAuth(c) ? okBody({ accessToken: FRESH_TOKEN }) : okBody({ preparing: 0 }),
+  });
+  assert.equal(mp.keyStatus().g2g.configured, true);
+  assert.deepEqual(await mp.g2gOrderCounts(), { preparing: 0 });
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].params.seller_id, SELLER);
+
+  const missingSeller = loadG2G({ keys: { ...keys, userId: "" } });
+  assert.equal(missingSeller.mp.keyStatus().g2g.configured, false);
+  await assert.rejects(missingSeller.mp.g2gOrderCounts(), /not configured/);
+  assert.equal(missingSeller.calls.length, 0);
 });

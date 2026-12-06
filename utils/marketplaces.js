@@ -25,9 +25,8 @@ const FIELDS = {
   // G2G's Open API only accepts pushes for the *account* section, not the Game
   // Items category where every Twitch Drops offer lives, and the account has no
   // API key any more. So G2G is driven through its own internal seller API at
-  // sls.g2g.com, exactly like ZeusX: the operator supplies the refresh trio
-  // once and the server mints fresh access tokens from it forever via
-  // /user/refresh_access. See g2gRefreshAccess + utils/g2gSessionRefresher.
+  // sls.g2g.com. The fields below describe the legacy renewal credentials.
+  // A saved cookie session needs only the seller ID alongside it.
   //
   // `refresh_token`, `active_device_token` and `long_lived_token` are all set
   // as ORDINARY COOKIES on g2g.com as well as living in local storage, so the
@@ -123,35 +122,33 @@ function mask(v) {
   return v.slice(0, 3) + "…" + v.slice(-2);
 }
 
+function hasRequiredKeys(marketplace, keys) {
+  if (marketplace === "g2g" && keys.cookie) return Boolean(keys.userId);
+  return FIELDS[marketplace].every((field) => Boolean(keys[field]));
+}
+
 // Masked status for the UI: which marketplaces are configured, never the keys.
 function keyStatus() {
   const out = {};
   for (const mp of MARKETPLACES) {
     const keys = getKeys(mp);
     const fields = {};
-    let configured = true;
     for (const f of FIELDS[mp]) {
       fields[f] = mask(keys[f]);
-      if (!keys[f]) configured = false;
     }
-    // Optional fields are shown (masked) so the keys modal can say "saved",
-    // but they never decide `configured`.
+    // Show saved optional fields masked as well.
     for (const f of OPTIONAL_FIELDS[mp] || []) {
       if (keys[f]) fields[f] = mask(keys[f]);
     }
-    out[mp] = { configured, fields };
+    out[mp] = { configured: hasRequiredKeys(mp, keys), fields };
   }
   return out;
 }
 
 function requireKeys(marketplace) {
   const keys = getKeys(marketplace);
-  for (const f of FIELDS[marketplace]) {
-    if (!keys[f]) {
-      throw new Error(
-        marketplace + " is not configured — set its API keys first",
-      );
-    }
+  if (!hasRequiredKeys(marketplace, keys)) {
+    throw new Error(marketplace + " is not configured — set its API keys first");
   }
   return keys;
 }
@@ -2966,14 +2963,36 @@ function g2gAuthTransport() {
   return { httpAgent: g2gAuthProxy.agent, httpsAgent: g2gAuthProxy.agent, proxy: false };
 }
 
-function g2gSessionExpired() {
+function g2gSessionExpired(state, source) {
+  const { mode, httpStatus, apiCode, rejectedAt } = state.lastRejection;
+  const response = (httpStatus === null ? "HTTP status unavailable" : "HTTP " + httpStatus) +
+    (apiCode === null ? "" : ", G2G code " + apiCode);
+  const retryAt = new Date(state.retryAt).toISOString();
+  const detail = source === "cooldown"
+    ? `(local cooldown): no renewal sent. Retry at ${retryAt}. Last upstream ${mode} rejection (${response}) at ${rejectedAt}.`
+    : `(${response}): upstream ${mode} rejection at ${rejectedAt}. Retry at ${retryAt}.`;
   const err = new Error(
-    "G2G refresh failed (HTTP 440): seller session token expired. Sign in to G2G and save the new " +
+    "G2G refresh failed " + detail + " Sign in to G2G and save the new " +
       "session (the whole cookie line) under Listings > Marketplace keys > G2G.",
   );
   err.__g2g = true;
-  err.status = 440;
+  err.status = 440; // Session-expiry sentinel used by the seller request/publish paths.
+  err.g2gSession = { source, lastRejection: { ...state.lastRejection }, retryAt };
   return err;
+}
+
+function g2gRejectSession(state, mode, response) {
+  const now = Date.now();
+  const code = response.data?.code;
+  // Keep only known login codes. Response bodies and headers can contain credentials.
+  state.lastRejection = {
+    mode,
+    httpStatus: Number.isInteger(response.status) ? response.status : null,
+    apiCode: [4001, 4401, "4001", "4401"].includes(code) ? Number(code) : null,
+    rejectedAt: new Date(now).toISOString(),
+  };
+  state.retryAt = now + G2G_EXPIRED_SESSION_RETRY_MS;
+  return g2gSessionExpired(state, "upstream");
 }
 
 function g2gSessionFingerprint(keys) {
@@ -2985,7 +3004,7 @@ function g2gCheckSession(keys) {
   if (g2gSessionState?.fingerprint !== fingerprint) {
     g2gSessionState = { fingerprint, retryAt: 0, pending: null };
   }
-  if (Date.now() < g2gSessionState.retryAt) throw g2gSessionExpired();
+  if (Date.now() < g2gSessionState.retryAt) throw g2gSessionExpired(g2gSessionState, "cooldown");
   return g2gSessionState;
 }
 
@@ -3080,8 +3099,7 @@ async function g2gExchangeAccess(keys, state, lease) {
     body = r.data || {};
   } catch (e) {
     if (e.response?.status === 440) {
-      state.retryAt = Date.now() + G2G_EXPIRED_SESSION_RETRY_MS;
-      throw g2gSessionExpired();
+      throw g2gRejectSession(state, "legacy", e.response);
     }
     g2gError("G2G refresh", e);
   }
@@ -3166,9 +3184,7 @@ function g2gNormalizeCookie(raw) {
 }
 
 // setKeys hook: a pasted cookie line is normalised, and the trio plus the
-// seller id are read out of it, so pasting the cookie alone is a complete
-// G2G setup (keyStatus `configured`, requireKeys and the refresher all still
-// look at the trio). A value the caller supplied explicitly always wins.
+// seller id are read out of it when present. Explicit values win.
 function g2gWithCookieDerived(values) {
   if (typeof values.cookie !== "string" || !values.cookie.trim()) return values;
   const cookie = g2gNormalizeCookie(values.cookie);
@@ -3236,8 +3252,7 @@ async function g2gExchangeViaCookie(keys, state, lease) {
   } catch (e) {
     const status = e.response?.status;
     if (status === 401 || status === 440) {
-      state.retryAt = Date.now() + G2G_EXPIRED_SESSION_RETRY_MS;
-      throw g2gSessionExpired();
+      throw g2gRejectSession(state, "cookie", e.response);
     }
     g2gError("G2G refresh", e);
   }
@@ -3247,8 +3262,7 @@ async function g2gExchangeViaCookie(keys, state, lease) {
   if (!access) {
     // A 200 that still says "logged out" in-band is the same dead session.
     if (Number(body.code) === 4001 || Number(body.code) === 4401) {
-      state.retryAt = Date.now() + G2G_EXPIRED_SESSION_RETRY_MS;
-      throw g2gSessionExpired();
+      throw g2gRejectSession(state, "cookie", r);
     }
     throw new Error("G2G refresh: no accessToken in response");
   }
@@ -3267,16 +3281,20 @@ async function g2gExchangeViaCookie(keys, state, lease) {
 }
 
 // Refresh proactively when the access token is within `withinMs` of expiry.
-// Returns true if it actually refreshed. Cheap to call often.
+// A cached response can rotate cookies without extending access-token expiry.
+// Report success only when the exchange supplies a later, usable expiry.
 async function g2gEnsureFreshToken(withinMs) {
   const keys = getKeys("g2g");
-  if (!keys.refreshToken && !keys.cookie) return false;
+  if (!keys.userId || (!keys.refreshToken && !keys.cookie)) return false;
   const margin = Number(withinMs) || 10 * 60 * 1000; // default 10 minutes
   if (keys.accessToken && g2gTokenMsLeft(keys.accessToken) > margin) {
     return false;
   }
-  await g2gRefreshAccess();
-  return true;
+  const next = await g2gRefreshAccess();
+  if (next === keys.accessToken) return false;
+  const previousMs = keys.accessToken ? g2gTokenMsLeft(keys.accessToken) : 0;
+  const nextMs = g2gTokenMsLeft(next);
+  return Number.isFinite(nextMs) && nextMs > 0 && nextMs > previousMs;
 }
 
 // One seller-API call. Refreshes-and-retries ONCE on 401: G2G's access token is

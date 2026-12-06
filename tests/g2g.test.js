@@ -222,24 +222,27 @@ test("a refresh 440 stops seller and refresh traffic until the cooldown expires"
       return okBody({ preparing: 2 });
     },
   });
-  const isRefreshExpiry = (err) => {
+  const isRefreshExpiry = (source) => (err) => {
     assert.strictEqual(err.status, 440);
-    assert.match(
-      err.message,
-      /^G2G refresh failed \(HTTP 440\).*token expired.*Sign in.*Listings > Marketplace keys > G2G/i,
-    );
+    assert.strictEqual(err.g2gSession.source, source);
+    assert.strictEqual(err.g2gSession.lastRejection.mode, "legacy");
+    assert.strictEqual(err.g2gSession.lastRejection.httpStatus, 440);
+    assert.match(err.message, /Sign in.*Listings > Marketplace keys > G2G/i);
+    assert.match(err.message, source === "upstream"
+      ? /^G2G refresh failed \(HTTP 440\): upstream legacy rejection/
+      : /^G2G refresh failed \(local cooldown\): no renewal sent/);
     assert.doesNotMatch(err.message, /sensitive upstream detail/);
     return true;
   };
   await assert.rejects(mp.g2gOrderCounts(), (err) => {
     assert.strictEqual(err.status, 401);
     assert.match(err.message, /^G2G order counts failed \(HTTP 401\): G2G refresh failed \(HTTP 440\)/);
-    return isRefreshExpiry(err.cause);
+    return isRefreshExpiry("upstream")(err.cause);
   });
   assert.strictEqual(calls.length, 2);
   now += 10 * 60 * 1000 - 1;
-  await assert.rejects(mp.g2gRefreshAccess(), isRefreshExpiry);
-  await assert.rejects(mp.g2gSetQuantity("G178", 1), isRefreshExpiry);
+  await assert.rejects(mp.g2gRefreshAccess(), isRefreshExpiry("cooldown"));
+  await assert.rejects(mp.g2gSetQuantity("G178", 1), isRefreshExpiry("cooldown"));
   assert.strictEqual(calls.length, 2, "cooldown is local, including stock writes");
   now += 1;
   expired = false;
@@ -282,7 +285,7 @@ test("an expired refresh preserves the rejected publish step without repeating t
     assert.strictEqual(err.cause.status, 440);
     return true;
   });
-  await assert.rejects(mp.g2gPublish(offer), /^Error: G2G refresh failed \(HTTP 440\)/);
+  await assert.rejects(mp.g2gPublish(offer), /^Error: G2G refresh failed \(local cooldown\)/);
   assert.deepStrictEqual(calls.map(call => call.method), ["post", "put", "post"]);
 });
 
