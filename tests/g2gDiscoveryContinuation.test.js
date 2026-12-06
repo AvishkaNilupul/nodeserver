@@ -81,12 +81,13 @@ function loadG2G({ respond, keys } = {}) {
   const origLoad = Module._load;
   Module._load = function (request, parent, isMain) {
     if (request === "axios") return fakeAxios;
+    if (request === "./g2gSessionLock") return { withG2gSessionLock: fn => fn({assertOwned: async () => {}}) };
     try {
       const file = Module._resolveFilename(request, parent, isMain);
       // loadSettings returns the SAME object every time, so setKeys' writes are
       // visible to the next getKeys without a real saveSettings.
       if (file === settingsPath) {
-        return { loadSettings: () => store, saveSettings: async () => {} };
+        return { loadSettings: () => store, saveSettings: async () => {}, updateSettings: async mutate => mutate(store) };
       }
       // Identity crypto: the store then holds plaintext, so a test can assert
       // on what was actually written back. decrypt() already passes plain

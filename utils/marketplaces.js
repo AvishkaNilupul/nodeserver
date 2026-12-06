@@ -13,7 +13,8 @@ const axios = require("axios");
 const FormData = require("form-data");
 const otplib = require("otplib");
 
-const { loadSettings, saveSettings } = require("./settings");
+const { loadSettings, saveSettings, updateSettings } = require("./settings");
+const { withG2gSessionLock } = require("./g2gSessionLock");
 const { encrypt, decrypt } = require("./secretBox");
 const { gameflipGone } = require("./gameflipGone");
 
@@ -87,6 +88,10 @@ function allFields(marketplace) {
 
 function getKeys(marketplace) {
   const s = loadSettings();
+  return keysFromSettings(s, marketplace);
+}
+
+function keysFromSettings(s, marketplace) {
   const stored = (s.marketplaces || {})[marketplace] || {};
   const out = {};
   for (const f of allFields(marketplace)) {
@@ -2986,7 +2991,7 @@ function g2gCheckSession(keys) {
 
 // Concurrent workers share one renewal for the same saved session. A new
 // sign-in gets its own state immediately, even during an expiry cooldown.
-async function g2gRefreshAccess() {
+async function g2gRefreshAccess({ rejectedAccessToken } = {}) {
   const keys = getKeys("g2g");
   if (!(keys.cookie || keys.refreshToken) || !keys.userId) {
     throw new Error(
@@ -2994,19 +2999,63 @@ async function g2gRefreshAccess() {
         "(Marketplace keys -> G2G) to enable auto-refresh",
     );
   }
+  // A parallel process may already have replaced the token this request used.
+  if (
+    rejectedAccessToken &&
+    keys.accessToken !== rejectedAccessToken &&
+    keys.accessToken &&
+    g2gTokenMsLeft(keys.accessToken) > 0
+  )
+    return keys.accessToken;
   const state = g2gCheckSession(keys);
   if (!state.pending) {
-    // A stored cookie line is the current G2G login; the bare trio is the
-    // pre-2026-12 one and is only used when no cookie has been pasted.
-    const exchange = keys.cookie ? g2gExchangeViaCookie : g2gExchangeAccess;
-    state.pending = exchange(keys, state).finally(() => {
+    state.pending = withG2gSessionLock(async (lease) => {
+      // Read after acquiring: a waiter must use the previous holder's rotated
+      // cookie, and normally needs no second exchange at all.
+      const current = getKeys("g2g");
+      const changed = g2gSessionFingerprint(current) !== state.fingerprint;
+      if (
+        changed &&
+        current.accessToken &&
+        g2gTokenMsLeft(current.accessToken) > 0
+      )
+        return current.accessToken;
+      const active = g2gCheckSession(current);
+      const exchange = current.cookie
+        ? g2gExchangeViaCookie
+        : g2gExchangeAccess;
+      return exchange(current, active, lease);
+    }).finally(() => {
       state.pending = null;
     });
   }
   return state.pending;
 }
 
-async function g2gExchangeAccess(keys, state) {
+async function g2gSaveRotation(keys, values, lease) {
+  await lease.assertOwned();
+  const expected = g2gSessionFingerprint(keys);
+  const next = g2gWithCookieDerived(values);
+  // The fingerprint is checked UNDER the settings write lock. An operator's
+  // new login arriving during HTTP or a queued save must win over this reply.
+  await updateSettings((s) => {
+    if (g2gSessionFingerprint(keysFromSettings(s, "g2g")) !== expected)
+      throw new Error(
+        "G2G refresh failed: session changed during refresh. Retry with the saved session.",
+      );
+    s.marketplaces = s.marketplaces || {};
+    const cur = s.marketplaces.g2g || {};
+    for (const field of allFields("g2g")) {
+      if (typeof next[field] !== "string") continue;
+      const value = next[field].trim();
+      cur[field] = value ? encrypt(value) : "";
+    }
+    s.marketplaces.g2g = cur;
+  });
+}
+
+async function g2gExchangeAccess(keys, state, lease) {
+  await lease.assertOwned();
   let body;
   try {
     const r = await axios.post(
@@ -3042,13 +3091,15 @@ async function g2gExchangeAccess(keys, state) {
     throw new Error("G2G refresh: no access_token in response");
   }
   if (g2gSessionFingerprint(getKeys("g2g")) !== state.fingerprint) {
-    throw new Error("G2G refresh failed: session changed during refresh. Retry with the saved session.");
+    throw new Error(
+      "G2G refresh failed: session changed during refresh. Retry with the saved session.",
+    );
   }
   const next = { accessToken: access };
   if (d.refresh_token) next.refreshToken = d.refresh_token;
   if (d.active_device_token) next.activeDeviceToken = d.active_device_token;
   if (d.long_lived_token) next.longLivedToken = d.long_lived_token;
-  await setKeys("g2g", next);
+  await g2gSaveRotation(keys, next, lease);
   return access;
 }
 
@@ -3166,7 +3217,8 @@ function g2gAbsorbCookies(jar, setCookie) {
   return changed;
 }
 
-async function g2gExchangeViaCookie(keys, state) {
+async function g2gExchangeViaCookie(keys, state, lease) {
+  await lease.assertOwned();
   let r;
   try {
     r = await axios.post(G2G_WEB + G2G_AUTH_PATH, "", {
@@ -3201,14 +3253,16 @@ async function g2gExchangeViaCookie(keys, state) {
     throw new Error("G2G refresh: no accessToken in response");
   }
   if (g2gSessionFingerprint(getKeys("g2g")) !== state.fingerprint) {
-    throw new Error("G2G refresh failed: session changed during refresh. Retry with the saved session.");
+    throw new Error(
+      "G2G refresh failed: session changed during refresh. Retry with the saved session.",
+    );
   }
   const next = { accessToken: access };
   const jar = g2gCookieJar(keys.cookie);
   if (g2gAbsorbCookies(jar, r.headers && r.headers["set-cookie"])) {
     next.cookie = g2gJarHeader(jar);
   }
-  await setKeys("g2g", next);
+  await g2gSaveRotation(keys, next, lease);
   return access;
 }
 
@@ -3258,7 +3312,7 @@ async function g2gRequest(method, path, opts = {}) {
     if (status === 401 && !opts.__retried) {
       let fresh;
       try {
-        fresh = await g2gRefreshAccess();
+        fresh = await g2gRefreshAccess({ rejectedAccessToken: token });
       } catch (refreshError) {
         if (refreshError.status === 440) {
           // The publisher uses this prefix and status to distinguish a

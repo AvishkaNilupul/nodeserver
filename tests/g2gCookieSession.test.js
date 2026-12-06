@@ -37,7 +37,7 @@ function httpError(status, data) {
   return e;
 }
 
-function loadG2G({ respond, keys } = {}) {
+function loadG2G({ respond, keys, beforeUpdate } = {}) {
   const calls = [];
   const store = {
     marketplaces: {
@@ -83,10 +83,11 @@ function loadG2G({ respond, keys } = {}) {
   const origLoad = Module._load;
   Module._load = function (request, parent, isMain) {
     if (request === "axios") return fakeAxios;
+    if (request === "./g2gSessionLock") return { withG2gSessionLock: fn => fn({assertOwned: async () => {}}) };
     try {
       const file = Module._resolveFilename(request, parent, isMain);
       if (file === settingsPath) {
-        return { loadSettings: () => store, saveSettings: async () => {} };
+        return { loadSettings: () => store, saveSettings: async () => {}, updateSettings: async mutate => { if(beforeUpdate) await beforeUpdate(store); mutate(store); } };
       }
       if (file === secretPath) {
         const same = (v) => (v == null ? "" : String(v));
@@ -338,4 +339,41 @@ test('invalid login egress refuses renewal without an unproxied fallback', async
     if (original === undefined) delete process.env.G2G_AUTH_PROXY_URL;
     else process.env.G2G_AUTH_PROXY_URL = original;
   }
+});
+
+test("an operator login saved after HTTP but before the settings commit defeats the stale rotation atomically", async () => {
+  const { mp, g2g } = loadG2G({
+    keys: { cookie: COOKIE },
+    respond: () =>
+      okBody(
+        { accessToken: FRESH_TOKEN },
+        { "set-cookie": ["refresh_token=5700688.old-response; Path=/"] },
+      ),
+    beforeUpdate: (store) => {
+      store.marketplaces.g2g.cookie = "G2GSSRSESID=new-operator-login";
+      store.marketplaces.g2g.accessToken = "new-operator-token";
+    },
+  });
+  await assert.rejects(mp.g2gRefreshAccess(), /session changed during refresh/);
+  assert.equal(g2g().cookie, "G2GSSRSESID=new-operator-login");
+  assert.equal(g2g().accessToken, "new-operator-token");
+});
+test("a 401 for an old access token reuses another process replacement without rotating login again", async () => {
+  let current;
+  const { mp, calls, g2g } = loadG2G({
+    keys: { cookie: COOKIE },
+    respond: (call) => {
+      if (isAuth(call))
+        throw Error("must not renew an already rotated session");
+      if (call.headers.authorization === STALE_TOKEN) {
+        current().accessToken = FRESH_TOKEN;
+        throw httpError(401, { message: "expired" });
+      }
+      assert.equal(call.headers.authorization, FRESH_TOKEN);
+      return okBody({ preparing: 0 });
+    },
+  });
+  current = g2g;
+  await mp.g2gOrderCounts();
+  assert.equal(calls.length, 2);
 });

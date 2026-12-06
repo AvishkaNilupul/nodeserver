@@ -93,12 +93,13 @@ function loadG2G({ respond, keys } = {}) {
   const origLoad = Module._load;
   Module._load = function (request, parent, isMain) {
     if (request === "axios") return fakeAxios;
+    if (request === "./g2gSessionLock") return { withG2gSessionLock: fn => fn({assertOwned: async () => {}}) };
     try {
       const file = Module._resolveFilename(request, parent, isMain);
       // loadSettings returns the SAME object every time, so setKeys' writes are
       // visible to the next getKeys without a real saveSettings.
       if (file === settingsPath) {
-        return { loadSettings: () => store, saveSettings: async () => {} };
+        return { loadSettings: () => store, saveSettings: async () => {}, updateSettings: async mutate => mutate(store) };
       }
       // Identity crypto: the store then holds plaintext, so a test can assert
       // on what was actually written back. decrypt() already passes plain
@@ -292,6 +293,7 @@ test("overlapping renewals share one request and leave a new sign-in intact", as
   });
   const first = mp.g2gRefreshAccess();
   const second = mp.g2gRefreshAccess();
+  await new Promise(resolve => setImmediate(resolve));
   assert.strictEqual(refreshCalls(calls).length, 1);
   await mp.setKeys("g2g", { refreshToken: "new-login", accessToken: FRESH_TOKEN });
   release(okBody({ access_token: "old-session", refresh_token: "rotated-old-login" }));
