@@ -83,7 +83,10 @@ test("the timer renews a cookie-only 15-minute session before expiry, without se
   assert.equal(f.requests(), 1);
   assert.ok(f.now() >= (expires - 180) * 1000 && f.now() < expires * 1000);
   assert.equal(f.keys.accessToken, token(expires * 2));
-  assert.equal(f.log.mock.callCount(), 1);
+  // One scheduler "renewed" line, plus the one cookie diagnostic per exchange.
+  const lines = f.log.mock.calls.map((c) => String(c.arguments[0]));
+  assert.equal(lines.filter((l) => !l.startsWith("g2g cookie diag:")).length, 1);
+  assert.equal(lines.filter((l) => l.startsWith("g2g cookie diag:")).length, 1);
   await f.nextTick();
   assert.equal(f.requests(), 1);
 });

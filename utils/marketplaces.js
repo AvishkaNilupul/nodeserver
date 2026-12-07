@@ -3233,6 +3233,53 @@ function g2gAbsorbCookies(jar, setCookie) {
   return changed;
 }
 
+function g2gDescribeSetCookie(setCookieHeaders, priorJar, now = Date.now()) {
+  const lines = [].concat(setCookieHeaders || []);
+  return lines.map((line) => {
+    // Only a valid cookie name may be copied from a raw header into the log.
+    const [pair, ...attrs] = String(line).split(";");
+    const match = /^\s*([!#$%&'*+.^_`|~\w-]+)\s*=(.*)$/.exec(pair);
+    if (!match) return "invalid";
+    const [, name, rawValue] = match;
+    const value = rawValue.trim();
+    let maxAge, expires;
+    for (const attr of attrs) {
+      const age = /^max-age\s*=\s*(-?\d+)$/i.exec(attr.trim());
+      if (age) maxAge = Number(age[1]);
+      const date = /^expires\s*=\s*(.+)$/i.exec(attr.trim());
+      if (date) expires = Date.parse(date[1]);
+    }
+    const seconds = Number.isFinite(maxAge) ? maxAge : Math.floor((expires - now) / 1000);
+    const lifetime = Number.isFinite(seconds) ? seconds + "s" : "session";
+    const cleared = !value || value === '""' || maxAge <= 0 || expires <= now;
+    const change = !priorJar.has(name) ? "new" : priorJar.get(name) === value ? "same" : "rotated";
+    return `${name}[${lifetime} ${change}${cleared ? " cleared" : ""}]`;
+  }).join(", ") || "none";
+}
+
+function g2gLogCookieExchange(ok, response, cookie) {
+  try {
+    const body = response?.data || {};
+    const data = body.payload || body.data || body;
+    const access = data.accessToken || data.access_token;
+    let exp = "-";
+    if (access) {
+      try {
+        const payload = JSON.parse(Buffer.from(access.split(".")[1], "base64url").toString("utf8"));
+        if (Number.isFinite(payload.exp)) exp = new Date(payload.exp * 1000).toISOString();
+      } catch { /* Keep the cookie diagnostic even for an unreadable token. */ }
+    }
+    const status = Number.isInteger(response?.status) ? response.status : "-";
+    const code = /^\d{4}$/.test(body.code) ? Number(body.code) : "-";
+    // No response at all (timeout, relay down) is not a G2G refusal.
+    const outcome = ok ? "ok" : response ? `refused ${status} ${code}` : "no-response";
+    const cookies = g2gDescribeSetCookie(response?.headers?.["set-cookie"], g2gCookieJar(cookie));
+    const line = `g2g cookie diag: ${outcome} exp=${exp} set-cookie=${cookies}`;
+    if (ok) console.log(line);
+    else console.error(line);
+  } catch { /* Diagnostics must never affect the exchange. */ }
+}
+
 async function g2gExchangeViaCookie(keys, state, lease) {
   await lease.assertOwned();
   let r;
@@ -3250,6 +3297,7 @@ async function g2gExchangeViaCookie(keys, state, lease) {
       timeout: 20000,
     });
   } catch (e) {
+    g2gLogCookieExchange(false, e.response, keys.cookie);
     const status = e.response?.status;
     if (status === 401 || status === 440) {
       throw g2gRejectSession(state, "cookie", e.response);
@@ -3259,6 +3307,7 @@ async function g2gExchangeViaCookie(keys, state, lease) {
   const body = (r && r.data) || {};
   const d = body.payload || body.data || body;
   const access = d.accessToken || d.access_token;
+  g2gLogCookieExchange(!!access, r, keys.cookie);
   if (!access) {
     // A 200 that still says "logged out" in-band is the same dead session.
     if (Number(body.code) === 4001 || Number(body.code) === 4401) {
@@ -7487,6 +7536,7 @@ module.exports = {
   G2G_STATUS,
   g2gRefreshAccess,
   g2gNormalizeCookie,
+  g2gDescribeSetCookie,
   g2gEnsureFreshToken,
   g2gTokenMsLeft,
   g2gTest,
