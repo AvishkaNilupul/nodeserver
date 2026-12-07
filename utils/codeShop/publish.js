@@ -407,7 +407,7 @@ function createPublisher(deps = {}) {
 
   async function publishEldorado(product, { shelf, price, coverPath }) {
     const t = product.texts || {};
-    const path = await coverPath();
+    const path = await coverPath("square");
     let made;
     try {
       made = await mp().eldoradoPublish({
@@ -536,7 +536,7 @@ function createPublisher(deps = {}) {
       totalUnit: share,
       minUnitPerOrder: 1,
       deliveryGuarantee: m.PA_DELIVERY && m.PA_DELIVERY.min20,
-      coverImagePath: await coverPath(),
+      coverImagePath: await coverPath("portrait"),
     };
     let made;
     try {
@@ -642,9 +642,13 @@ function createPublisher(deps = {}) {
 
     const enabled = cfg.markets || {};
     const results = [];
-    // One cover per call, shared by the markets, deleted in `finally`.
-    let coverJob = null;
-    const coverPath = () => coverJob || (coverJob = Promise.resolve().then(() => cover().build(product)));
+    const coverJobs = new Map();
+    const coverPath = (shape) => {
+      if (!coverJobs.has(shape)) {
+        coverJobs.set(shape, Promise.resolve().then(() => cover().build(product, { square: shape === "square" })));
+      }
+      return coverJobs.get(shape);
+    };
     try {
       const only = Array.isArray(markets) ? new Set(markets.map(str)) : null;
       const named = [...new Set((Array.isArray(product.markets) ? product.markets : []).map(str))].filter((m) => !only || only.has(m));
@@ -667,7 +671,7 @@ function createPublisher(deps = {}) {
         await reportMarket(product, r, actor);
       }
     } finally {
-      if (coverJob) {
+      for (const coverJob of coverJobs.values()) {
         const file = await coverJob.catch(() => null);
         if (file) await fsp.unlink(file).catch(() => {});
       }

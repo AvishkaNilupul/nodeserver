@@ -17,7 +17,7 @@ const path = require("path");
 const { COVER_FALLBACK } = require("./textGuard");
 
 const PUBLIC_DIR = path.join(__dirname, "..", "..", "public");
-// The largest grid gridFor() hands out (6 x 3); rewards past it are cut.
+// Rewards past the first 18 are cut for either shape.
 const MAX_TILES = 18;
 const FILLER_PX = 512;
 const PURPLE = "#7c3aed";
@@ -31,6 +31,29 @@ function gridFor(n) {
   if (k <= 4) return { cols: 2, rows: 2 };
   if (k <= 12) return { cols: Math.ceil(k / 2), rows: 2 };
   return { cols: Math.min(6, Math.ceil(k / 3)), rows: 3 };
+}
+
+// Score the same text bands and cards the square generator will render.
+function squareGridFor(n, texts = {}) {
+  const { promoCoverText, promoSquareLayout } = require("../setImage");
+  const { titleLines, serviceText, bullets } = promoCoverText({
+    title: texts.coverTitle, serviceText: texts.coverServiceText, bullets: texts.coverBullets,
+  });
+  const count = Math.min(MAX_TILES, Math.max(0, Math.floor(Number(n) || 0)));
+  const candidates = [];
+  for (let cols = 2; cols <= 6; cols++) {
+    for (let rows = 2; rows <= 6; rows++) {
+      const spare = cols * rows - count;
+      if (spare < 0) continue;
+      const { cardW } = promoSquareLayout({
+        cols, rows, titleLineCount: titleLines.length, hasService: !!serviceText, bulletCount: bullets.length,
+      });
+      candidates.push({ cols, rows, cardW, spare });
+    }
+  }
+  candidates.sort((a, b) => b.cardW - a.cardW || a.spare - b.spare || a.rows - b.rows);
+  const { cols, rows } = candidates[0];
+  return { cols, rows };
 }
 
 // A tile the generator can actually read: an https URL, or an absolute path
@@ -84,14 +107,15 @@ function createCover(deps = {}) {
   // image (a cover of nothing but fillers says nothing about the product), and
   // when the cover title or service text is empty: the generator would put its
   // farming-service default on a code bundle's picture.
-  async function build(product) {
+  async function build(product, opts = {}) {
     const p = product || {};
     const slots = Array.isArray(p.slots) ? p.slots : [];
     const texts = p.texts || {};
     if (isBlank(texts.coverTitle)) throw new Error("the cover title is empty: " + COVER_FALLBACK);
     if (isBlank(texts.coverServiceText)) throw new Error("the cover service text is empty: " + COVER_FALLBACK);
     const n = slots.length;
-    const { cols, rows } = gridFor(n);
+    const square = opts?.square === true;
+    const { cols, rows } = square ? squareGridFor(n, texts) : gridFor(n);
     const total = cols * rows;
     const current = await require("./tiktok").images(deps, slots);
     const images = slots.slice(0, MAX_TILES).map((s) => tileRef(current.get(s.slotKey) || (/:tiktok-/.test(s.slotKey) ? "" : s.image)));
@@ -113,6 +137,7 @@ function createCover(deps = {}) {
         bullets: Array.isArray(texts.coverBullets) ? texts.coverBullets : [],
         itemImages,
         twitchTiles: false,
+        square,
         cols,
         rows,
       });
@@ -124,4 +149,4 @@ function createCover(deps = {}) {
   return { build };
 }
 
-module.exports = { createCover, gridFor, MAX_TILES, PUBLIC_DIR };
+module.exports = { createCover, gridFor, squareGridFor, MAX_TILES, PUBLIC_DIR };

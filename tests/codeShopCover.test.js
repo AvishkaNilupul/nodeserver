@@ -178,3 +178,45 @@ test("the filler is deleted even when the render throws", async () => {
   assert.equal(fake.calls[0].fillers.length, 1, "a filler was on disk during the failed render");
   // afterEach checks it is gone.
 });
+
+const longTitle = "Champions of the Embers of the Uncrowned Kingdom Code Bundle";
+const fourBullets = ["Instant Automatic Delivery", "Redeem on Your Own Account", "Includes Every Reward", "One Bundle Per Account"];
+
+test("squareGridFor chooses the largest cards for the actual text, then the least padding", () => {
+  const { squareGridFor } = require("../utils/codeShop/cover");
+  const short = product([], { coverTitle: "Code Bundle", coverBullets: [] }).texts;
+  const long = product([], { coverTitle: longTitle, coverBullets: fourBullets }).texts;
+  for (const [n, shortGrid, longGrid] of [
+    [1, [2, 2], [2, 2]], [4, [2, 2], [2, 2]], [5, [3, 2], [3, 2]],
+    [7, [3, 3], [4, 2]], [12, [4, 3], [6, 2]], [13, [4, 4], [5, 3]],
+    [18, [5, 4], [6, 3]], [40, [5, 4], [6, 3]],
+  ]) {
+    for (const [texts, [cols, rows]] of [[short, shortGrid], [long, longGrid]]) {
+      assert.deepEqual(squareGridFor(n, texts), { cols, rows }, n + " slots / " + texts.coverTitle);
+    }
+  }
+});
+
+test("the square grid fills spare cells and cuts rewards after 18", async () => {
+  const fake = fakeSetImage();
+  const images = Array.from({ length: 21 }, (_, i) => "/reward-" + i + ".png");
+  images[4] = "";
+  await createCover({ setImage: fake.setImage }).build(product(images, { coverTitle: "Code Bundle", coverBullets: [] }), { square: true });
+  const { opts, fillers: [filler] } = fake.calls[0];
+  assert.equal(opts.square, true);
+  assert.deepEqual([opts.cols, opts.rows], [5, 4]);
+  assert.deepEqual(opts.itemImages, [...images.slice(0, 18).map((ref) => ref || filler), filler, filler]);
+});
+
+for (const n of [1, 4, 12, 18]) {
+  test("renders a 1024px square with three title lines and four bullets for " + n + " slots", async (t) => {
+    const dir = fs.mkdtempSync(path.join(PUBLIC_DIR, "square-test-"));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    await sharp({ create: { width: 32, height: 24, channels: 4, background: "#3068be" } }).png().toFile(path.join(dir, "tile.png"));
+    const inputs = product(Array(n).fill("/" + path.basename(dir) + "/tile.png"), { coverTitle: longTitle, coverBullets: fourBullets });
+    const file = await createCover().build(inputs, { square: true });
+    t.after(() => fs.unlinkSync(file));
+    const { width, height } = await sharp(file).metadata();
+    assert.deepEqual([width, height], [1024, 1024]);
+  });
+}

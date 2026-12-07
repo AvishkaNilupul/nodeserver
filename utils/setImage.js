@@ -402,22 +402,15 @@ function twitchCellSet(total, enabled) {
   return set;
 }
 
-// Build the promo cover PNG. `itemImages` is a list of image refs (local
-// /public paths or https URLs); tiles cycle through them, so a game with only
-// a few cached drop images still fills the grid. Returns the temp file path.
-// Caller may delete the file when done.
-async function buildPromoCoverImage(opts) {
-  opts = opts || {};
-  const cols = Math.max(2, Math.min(6, parseInt(opts.cols, 10) || 5));
-  const rows = Math.max(2, Math.min(6, parseInt(opts.rows, 10) || 3));
-  const title = String(opts.title || "Twitch Drops Automatic Farming");
-  const serviceText = String(opts.serviceText || "").trim();
-  const bullets = (Array.isArray(opts.bullets) ? opts.bullets : [])
-    .map((b) => String(b || "").trim())
-    .filter(Boolean)
-    .slice(0, 4);
-  const twitchTiles = opts.twitchTiles !== false;
+function promoCoverText({ title, serviceText, bullets }) {
+  return {
+    titleLines: wrapTitle(title || "Twitch Drops Automatic Farming", 22, 3),
+    serviceText: String(serviceText || "").trim(),
+    bullets: (Array.isArray(bullets) ? bullets : []).map((b) => String(b || "").trim()).filter(Boolean).slice(0, 4),
+  };
+}
 
+function promoPortraitLayout(cols, rows, titleLines, serviceText, bullets) {
   const W = 1024;
   const M = 56;
   const GAP = 20;
@@ -427,7 +420,6 @@ async function buildPromoCoverImage(opts) {
 
   const titleFs = 60;
   const titleLineH = titleFs + 12;
-  const titleLines = wrapTitle(title, 22, 3);
   const titleH = titleLines.length * titleLineH;
   const serviceFs = 42;
 
@@ -440,6 +432,80 @@ async function buildPromoCoverImage(opts) {
   const bulletsBlock = bullets.length ? 34 + bullets.length * bulletLineH : 0;
   const H = gridTop + gridH + bulletsBlock + 52;
 
+  return { W, H, GAP, cardW, gridX, gridTop, gridH, topPad, titleFs, titleLineH, titleH,
+    serviceFs, bulletFs, bulletLineH, bulletsTop: gridTop + gridH + 34, bulletX: gridX, bulletCount: bullets.length };
+}
+
+// Reserve the text bands first. Remove only trailing bullets when the height
+// budget squeezes the cards below 110px, then centre the resulting block.
+function promoSquareLayout({ cols, rows, titleLineCount = 1, hasService = false, bulletCount = 0 }) {
+  bulletCount = Math.max(0, Math.min(4, Math.floor(bulletCount) || 0));
+  const W = 1024;
+  const margin = 40;
+  const GAP = 16;
+  const titleFs = 64;
+  const titleLineH = 76;
+  const titleH = titleLineCount * titleLineH;
+  const serviceFs = 40;
+  const headerH = titleH + (hasService ? serviceFs + 12 : 0) + 20;
+  const bulletFs = 32;
+  const bulletLineH = 44;
+  const gridWidthLimit = Math.floor((W - 2 * margin - (cols - 1) * GAP) / cols);
+  const rowGaps = (rows - 1) * GAP;
+  let cardW, footerH;
+  while (true) {
+    // Include the shadow below the last card even when the footer is empty.
+    footerH = bulletCount ? 20 + bulletCount * bulletLineH : 6;
+    const gridHeightLimit = Math.floor((W - 2 * margin - headerH - footerH - rowGaps) / rows);
+    cardW = Math.min(gridWidthLimit, gridHeightLimit);
+    if (cardW >= 110 || bulletCount === 0) break;
+    bulletCount--;
+  }
+  const gridH = rows * cardW + rowGaps;
+  const gridX = Math.round((W - cols * cardW - (cols - 1) * GAP) / 2);
+  const topPad = Math.floor((W - headerH - gridH - footerH) / 2);
+  const gridTop = topPad + headerH;
+  return { W, H: W, GAP, cardW, gridX, gridTop, gridH, topPad, titleFs, titleLineH, titleH,
+    serviceFs, bulletFs, bulletLineH, bulletsTop: gridTop + gridH + 20, bulletX: gridX, margin, bulletCount };
+}
+
+// Measure square-cover lines with Pango (the SVG renderer's text engine).
+// Condense over-wide lines horizontally so long game names and custom copy
+// keep their full font height. Ordinary lines retain their natural width.
+async function promoTextLine(value, x, y, size, weight, fill, centered, maxWidth) {
+  let transform = "";
+  if (maxWidth) {
+    value = value.replace(/\s+/g, " ").trim();
+    const text = '<span weight="' + weight + '">' + escXml(value) + '</span>';
+    const { width } = await sharp({ text: { text, font: "Arial, sans-serif " + size } }).metadata();
+    if (width + 8 > maxWidth) {
+      transform = ` transform="translate(${x} 0) scale(${maxWidth / (width + 8)} 1) translate(${-x} 0)"`;
+    }
+  }
+  const anchor = centered ? ' text-anchor="middle"' : "";
+  return `<text x="${x}" y="${y}" font-family="Arial, sans-serif" font-weight="${weight}" font-size="${size}" fill="${fill}"${anchor}${transform}>${escXml(value)}</text>`;
+}
+
+// Build the promo cover PNG. `itemImages` is a list of image refs (local
+// /public paths or https URLs); tiles cycle through them, so a game with only
+// a few cached drop images still fills the grid. Returns the temp file path.
+// Caller may delete the file when done.
+async function buildPromoCoverImage(opts) {
+  opts = opts || {};
+  const cols = Math.max(2, Math.min(6, parseInt(opts.cols, 10) || 5));
+  const rows = Math.max(2, Math.min(6, parseInt(opts.rows, 10) || 3));
+  const { titleLines, serviceText, bullets } = promoCoverText(opts);
+  const twitchTiles = opts.twitchTiles !== false;
+  const square = opts.square === true;
+  const layout = square
+    ? promoSquareLayout({ cols, rows, titleLineCount: titleLines.length, hasService: !!serviceText, bulletCount: bullets.length })
+    : promoPortraitLayout(cols, rows, titleLines, serviceText, bullets);
+  const { W, H, GAP, cardW, gridX, gridTop, titleFs, titleLineH, titleH, topPad, serviceFs,
+    bulletsTop, bulletX, bulletCount, bulletFs, bulletLineH } = layout;
+  // Square: titles may span the canvas between the margins; bullets start at
+  // the grid's left edge (as on the portrait cover) and may run to the right margin.
+  const maxTextWidth = square ? W - 2 * layout.margin : null;
+  const maxBulletWidth = square ? W - bulletX - layout.margin : null;
   const total = cols * rows;
   const twitchSet = twitchCellSet(total, twitchTiles);
 
@@ -473,30 +539,11 @@ async function buildPromoCoverImage(opts) {
     Math.round(H * 0.4) +
     '" fill="rgba(255,255,255,0.10)"/>';
 
-  // Title lines.
-  titleLines.forEach((ln, i) => {
-    svg +=
-      '<text x="' +
-      W / 2 +
-      '" y="' +
-      (topPad + titleFs + i * titleLineH) +
-      '" font-family="Arial, sans-serif" font-weight="800" font-size="' +
-      titleFs +
-      '" fill="#ffffff" text-anchor="middle">' +
-      escXml(ln) +
-      "</text>";
-  });
+  for (const [i, line] of titleLines.entries()) {
+    svg += await promoTextLine(line, W / 2, topPad + titleFs + i * titleLineH, titleFs, 800, "#ffffff", true, maxTextWidth);
+  }
   if (serviceText) {
-    svg +=
-      '<text x="' +
-      W / 2 +
-      '" y="' +
-      (topPad + titleH + serviceFs) +
-      '" font-family="Arial, sans-serif" font-weight="700" font-size="' +
-      serviceFs +
-      '" fill="#f3e8ff" text-anchor="middle">' +
-      escXml(serviceText.toUpperCase()) +
-      "</text>";
+    svg += await promoTextLine(serviceText.toUpperCase(), W / 2, topPad + titleH + serviceFs, serviceFs, 700, "#f3e8ff", true, maxTextWidth);
   }
 
   // White tile cards + Twitch glyphs (item images are composited after).
@@ -543,19 +590,10 @@ async function buildPromoCoverImage(opts) {
   }
 
   // Footer bullets (left-aligned, "* " prefixed).
-  const bulletsTop = gridTop + gridH + 34;
-  bullets.forEach((b, i) => {
-    svg +=
-      '<text x="' +
-      gridX +
-      '" y="' +
-      (bulletsTop + bulletFs + i * bulletLineH) +
-      '" font-family="Arial, sans-serif" font-weight="700" font-size="' +
-      bulletFs +
-      '" fill="#ffffff">' +
-      escXml("* " + b.replace(/^\*\s*/, "")) +
-      "</text>";
-  });
+  for (const [i, b] of bullets.slice(0, bulletCount).entries()) {
+    svg += await promoTextLine("* " + b.replace(/^\*\s*/, ""), bulletX, bulletsTop + bulletFs + i * bulletLineH,
+      bulletFs, 700, "#ffffff", false, maxBulletWidth);
+  }
   svg += "</svg>";
 
   // Composite the drop item images into the non-Twitch cells.
@@ -1069,6 +1107,8 @@ async function buildBulkFarmCoverImage(game, days, opts) {
 }
 
 module.exports = {
+  promoSquareLayout,
+  promoCoverText,
   buildSetGridImage,
   buildPromoCoverImage,
   buildBulkCoverImage,
