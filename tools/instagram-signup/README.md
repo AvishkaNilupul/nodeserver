@@ -17,3 +17,5 @@ Storage: `~/Library/Application Support/InstagramAccountGenerator/accounts.vault
 Local APIs require a random per-process token. Host and Origin checks reject cross-site requests and DNS rebinding. Only the assigned Instagram tab receives its identity; proxy credentials only answer its configured proxy's authentication challenges. Signup drivers preserve uncertainty and never manufacture a success record from a filled form or a username availability result.
 
 Tests: `node --test tests/instagramSignup.test.js`.
+
+Native Chromium driver checks: run `node tests/fixtures/instagram-signup-driver-server.cjs` and open `http://127.0.0.1:4194/`. These use dummy identities and local fixtures, without external requests or mail reservations.

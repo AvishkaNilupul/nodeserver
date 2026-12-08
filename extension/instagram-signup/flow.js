@@ -1,7 +1,10 @@
 /* DOM-only driver: native fields and clicks, no private signup APIs or challenge solving. */
 (function (root) {
   const visible = element => !!element && !element.disabled && element.getAttribute('aria-disabled') !== 'true' && element.getClientRects().length > 0;
-  const label = element => [element.getAttribute('aria-label'), element.getAttribute('placeholder'), element.name, element.textContent].filter(Boolean).join(' ').trim();
+  const label = element => [element.getAttribute('aria-label'), element.getAttribute('placeholder'), element.name, element.textContent,
+    ...[...(element.labels || [])].map(node => node.textContent),
+    ...(element.getAttribute('aria-labelledby') || '').split(/\s+/).filter(Boolean).map(id => element.ownerDocument.getElementById(id)?.textContent),
+  ].filter(Boolean).join(' ').trim();
   const controls = document => [...document.querySelectorAll('input,select,[role="combobox"]')].filter(visible);
   function fill(element, value) {
     if (!element || element.value === value) return;
@@ -46,7 +49,7 @@
         }
         return {stage: 'verification', poll: true};
       }
-      const email = fields.find(element => /mobile number or email|email address/i.test(label(element)) || element.name === 'emailOrPhone');
+      const email = fields.find(element => /mobile number or email|email address/i.test(label(element)) || ['emailOrPhone', 'email'].includes(element.name) || element.type === 'email');
       if (email) {
         fill(email, identity.email);
         fill(fields.find(element => element.type === 'password'), identity.password);
