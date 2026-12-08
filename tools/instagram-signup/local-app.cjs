@@ -58,7 +58,8 @@ function publicBatch(batch) {
   return {id: batch.id, target: batch.target, createdAt: batch.createdAt, finishedAt: batch.finishedAt || null,
     status: batch.status, items, counts, requested: batch.requested, available: batch.available};
 }
-function createApp({dataDir = DEFAULT_DIR, port = PORT, mail = createMail(), prepare = prepareProxy, signer, apiSessionRoot} = {}) {
+function createApp({dataDir = DEFAULT_DIR, port = PORT, mail = createMail(), prepare = prepareProxy,
+  prepareDirect = () => require('../instagram-api/proxy.cjs').prepareDirectConnection(), signer, apiSessionRoot} = {}) {
   const vault = new LocalVault(dataDir), app = express(), tickets = new Map();
   const token = crypto.randomBytes(32).toString('base64url');
   let starting = false, preparing = false, statusCache = null, statusAt = 0;
@@ -189,12 +190,19 @@ function createApp({dataDir = DEFAULT_DIR, port = PORT, mail = createMail(), pre
     try {
       const settings = validSettings(vault.data.settings);
       if (settings.signerMode !== 'puppeteer') throw Object.assign(Error('Switch signer mode to Puppeteer first'), {input: true});
-      const country = cleanCountry(req.body.country || settings.country);
-      const proxy = await prepare(country);
-      const location = {ip: proxy.host, country, city: '', region: '', kind: 'proxy', source: 'cloud-proxy-exit', verifiedAt: new Date().toISOString()};
+      if (req.body.network !== undefined && !['direct','proxy'].includes(req.body.network)) throw Object.assign(Error('Choose direct or proxy networking'),{input:true});
+      const networkMode = req.body.network === 'direct' ? 'direct' : 'proxy';
+      const configuredCountry = cleanCountry(req.body.country || settings.country);
+      const connection = networkMode === 'direct' ? await prepareDirect() : await prepare(configuredCountry);
+      if (networkMode === 'direct' && (!require('net').isIP(connection.location?.ip) || !/^[A-Z]{2}$/.test(connection.location?.country))) throw Error('Direct connection could not be verified');
+      const country = networkMode === 'direct' ? connection.location.country : configuredCountry;
+      const proxy = networkMode === 'direct' ? null : connection;
+      const location = networkMode === 'direct'
+        ? {...connection.location,kind:'direct',source:'direct-local-network',verifiedAt:new Date().toISOString()}
+        : {ip: proxy.host, country, city: '', region: '', kind: 'proxy', source: 'cloud-proxy-exit', verifiedAt: new Date().toISOString()};
       const session = {id: crypto.randomUUID(), email: null, username: settings.usernamePrefix + '_' + crypto.randomBytes(3).toString('hex'),
         password: settings.password, birthDate: settings.birthDate, fullName: settings.fullName, autoSubmit: settings.autoSubmit,
-        requestedCountry: settings.country, proxy, creationLocation: location, proxyHistory: [{...location, kind: 'start'}],
+        requestedCountry: networkMode === 'direct' ? country : settings.country, configuredCountry, networkMode, proxy, creationLocation: location, proxyHistory: [{...location, kind: 'start'}],
         status: 'allocating', stage: 'reserved', createdAt: new Date().toISOString(), events: [], emailVerified: false,
         completionEvidence: null, mailPending: false, saveCookies:settings.saveCookies, resendCodeOnce:req.body.resendCodeOnce === true, source: 'instagram-puppeteer'};
       vault.data.sessions.push(session); event(session, 'reserved'); vault.save();
@@ -232,6 +240,7 @@ function createApp({dataDir = DEFAULT_DIR, port = PORT, mail = createMail(), pre
                 if (extra.fingerprintSeed) session.fingerprintSeed = extra.fingerprintSeed;
                 if (extra.signerTimezone || extra.timezone) session.signerTimezone = extra.signerTimezone || extra.timezone;
                 if (extra.signerChromeVersion || extra.chromeVersion) session.signerChromeVersion = extra.signerChromeVersion || extra.chromeVersion;
+                if (extra.directConnectionVerified === true) {session.directConnectionVerified = true;session.browserCountry = extra.browserCountry;}
                 if (extra.phase) session.signerPhase = extra.phase;
                 if (extra.resendEvidence) session.resendEvidence = {attempted:extra.resendEvidence.attempted === true,
                   entryClicked:extra.resendEvidence.entryClicked === true,confirmationClicked:extra.resendEvidence.confirmationClicked === true,

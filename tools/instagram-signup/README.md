@@ -42,3 +42,10 @@ A newly captured session can exist before that account has an API service. The U
 ### One-time confirmation-code resend
 
 A diagnostic signup can opt in with `POST /api/signer/start` body `{"resendCodeOnce":true}`. This keeps one account identity, profile and reserved mailbox: wait up to30 seconds for the initial code, use the visible “I didn’t get the code” control once, confirm a resend only inside its visible dialog/menu when present, then wait up to120 seconds for a code. An uncertain click is not retried. A changed/checkpoint page is not clicked. `resendEvidence` records the attempted/clicked state; a click alone is not evidence of email delivery. Failure retains the account and browser for inspection. Normal starts omit this flag and keep their existing behavior.
+
+
+### Explicit direct-network diagnostic signup
+
+`POST /api/signer/start` with `{"network":"direct"}` uses the normal local connection for that one signup. It never prepares a proxy or falls back to one. Chrome receives `--no-proxy-server`, and a real browser navigation to the IP-check endpoint must match the independent direct backend check before Instagram navigation. Failure stops the attempt. Global saved settings and ordinary proxy starts are unchanged.
+
+The session records `networkMode`, verified direct location and browser verification. For a direct run, `requestedCountry` follows the observed connection so subsequent account tools remain consistent; the UI's selected country is retained separately as `configuredCountry`. Display name, birthday, password, mailbox authority and completion/cookie checks are unchanged. `resendCodeOnce:true` may be combined with this diagnostic option. This does not change OS VPN/routing settings or make the cloud mail reader local.

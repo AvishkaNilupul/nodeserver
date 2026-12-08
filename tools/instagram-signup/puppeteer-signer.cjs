@@ -8,6 +8,7 @@ const crypto = require('crypto');
 const fingerprint = require('./fingerprint.cjs');
 const {completionEvidence} = require('./completion.cjs');
 const {pollWithOneResend} = require('./resend.cjs');
+const {browserConnectionOptions,verifyDirectBrowser} = require('./network.cjs');
 const {makeRng, sleep, humanType, hoverAndClick, idleScroll, warmUp} = require('./humanize.cjs');
 
 // Extra stealth evasions applied on every new document, BEFORE the fingerprint
@@ -175,6 +176,7 @@ async function runSigner({identity, proxy, country, dataDir, mail, callbacks = {
   const dir = profileDir(dataDir, identity.id);
   const stage = async (name, extra = {}) => { try { return await callbacks.onStage?.(name, extra); } catch { return {cookiesSaved:false}; } };
   await stage('opening', {username, fullName});
+  const connectionOptions = browserConnectionOptions(identity.networkMode, proxy);
   // Real Chrome channel preferred — its TLS/HTTP2 fingerprint differs from
   // vanilla Chromium and Meta trains integrity on the former. Fall back to
   // Chromium automatically if Chrome is not installed on this Mac.
@@ -189,7 +191,7 @@ async function runSigner({identity, proxy, country, dataDir, mail, callbacks = {
     colorScheme: fp.prefersColorScheme || 'light',
     acceptDownloads: false,
     bypassCSP: false,
-    proxy: proxyOption(proxy),
+    proxy: connectionOptions.proxy,
     permissions: [],
     extraHTTPHeaders: {
       'Accept-Language': fp.languages.map((l, i) => i === 0 ? l : `${l};q=${(0.9 - i * 0.1).toFixed(1)}`).join(','),
@@ -204,7 +206,7 @@ async function runSigner({identity, proxy, country, dataDir, mail, callbacks = {
       'sec-ch-ua-model': '""',
       'sec-ch-ua-wow64': '?0',
     },
-    args: launchArgs(fp),
+    args: [...launchArgs(fp),...connectionOptions.args],
     ignoreDefaultArgs: ['--enable-automation', '--enable-blink-features=IdleDetection'],
   };
   // Prefer launching the user's REAL installed Chrome (not Playwright's bundled
@@ -386,6 +388,7 @@ async function runSigner({identity, proxy, country, dataDir, mail, callbacks = {
     return true;
   };
   try {
+    if (identity.networkMode === 'direct') await stage('opening',await verifyDirectBrowser(page,identity));
     await stage('filling', {phase: 'warmup', fingerprintSeed: fp.seed, signerTimezone: fp.timezone, signerChromeVersion: fp.chromeVersion});
     await warmUp(page, {rng});
     // Capture whether warmup landed on a blocked / logged-out IG root.
