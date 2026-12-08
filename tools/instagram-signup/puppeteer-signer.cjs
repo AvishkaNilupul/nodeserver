@@ -172,7 +172,7 @@ async function runSigner({identity, proxy, country, dataDir, mail, callbacks = {
   // Rewrite poorly-shaped fullName/username at signer time if they look algorithmic.
   const {fullName, username} = signerIdentity(identity, rng);
   const dir = profileDir(dataDir, identity.id);
-  const stage = async (name, extra = {}) => { try { await callbacks.onStage?.(name, extra); } catch {} };
+  const stage = async (name, extra = {}) => { try { return await callbacks.onStage?.(name, extra); } catch { return {cookiesSaved:false}; } };
   await stage('opening', {username, fullName});
   // Real Chrome channel preferred — its TLS/HTTP2 fingerprint differs from
   // vanilla Chromium and Meta trains integrity on the former. Fall back to
@@ -590,7 +590,7 @@ async function runSigner({identity, proxy, country, dataDir, mail, callbacks = {
       }
       const completion = completionEvidence({url, body, username, fullName, verificationSubmitted});
       if (completion) {
-        await stage('created', completion);
+        result.keepBrowserOpen = await captureCreatedSession(context, identity, completion, stage);
         lastStage = 'created';
         break;
       }
@@ -637,10 +637,19 @@ async function runSigner({identity, proxy, country, dataDir, mail, callbacks = {
   } finally {
     // Close the browser only on 'created'. Leave it open on every non-created
     // outcome so the operator can inspect what IG rendered.
-    if (result.finalStage === 'created') {
+    if (result.finalStage === 'created' && !result.keepBrowserOpen) {
       await context.close().catch(() => {});
     }
   }
 }
 
-module.exports = {runSigner, humanUsername, humanFullName, signerIdentity, profileDir};
+async function captureCreatedSession(context, identity, completion, stage) {
+  let storageState;
+  if (identity.saveCookies !== false) {
+    try {storageState = await context.storageState();} catch {}
+  }
+  const saved = await stage('created', {...completion, storageState});
+  return identity.saveCookies !== false && (!storageState || saved?.cookiesSaved === false);
+}
+
+module.exports = {runSigner, humanUsername, humanFullName, signerIdentity, profileDir, captureCreatedSession};

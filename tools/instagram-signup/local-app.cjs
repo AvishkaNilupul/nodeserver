@@ -24,7 +24,8 @@ function validSettings(value, previous = {}) {
   const prefix = String(value.usernamePrefix || 'akari.studio').toLowerCase().replace(/[^a-z0-9_.]/g, '').slice(0, 21).replace(/\.+/g, '.').replace(/^\.|\.$/g, '');
   if (!prefix) throw Error('Enter a username prefix');
   const mode = value.signerMode === 'puppeteer' ? 'puppeteer' : 'extension';
-  return {password, birthDate, fullName, usernamePrefix: prefix, country: cleanCountry(value.country || 'US'), autoSubmit: value.autoSubmit === true, signerMode: mode};
+  return {password, birthDate, fullName, usernamePrefix: prefix, country: cleanCountry(value.country || 'US'), autoSubmit: value.autoSubmit === true, signerMode: mode,
+    saveCookies: value.saveCookies === undefined ? previous.saveCookies !== false : value.saveCookies !== false};
 }
 function publicSession(session) {
   const {password, proxy, ...value} = session;
@@ -35,17 +36,57 @@ function event(session, stage) {
   session.events ||= [];
   if (session.events.at(-1)?.stage !== stage) session.events.push({stage, at: session.updatedAt});
 }
-function createApp({dataDir = DEFAULT_DIR, port = PORT, mail = createMail(), prepare = prepareProxy, signer} = {}) {
+const BATCH_FOLLOW_CONCURRENCY = 3;
+const BATCH_FOLLOW_MAX = 100;
+const BATCH_FOLLOW_HISTORY = 24;
+function cleanTargetUsername(value) {
+  const normalised = String(value || '').trim().replace(/^@/, '');
+  if (!/^[A-Za-z0-9._]{1,30}$/.test(normalised)) throw Object.assign(Error('Enter an Instagram username, up to 30 letters, numbers, dots or underscores.'), {input: true});
+  return normalised;
+}
+function publicBatchItem(item) {
+  const {accountId, username, state, error, startedAt, finishedAt, operation} = item;
+  const result = operation?.result || null;
+  const outcome = result && operation?.state === 'complete' && result.verified === true
+    ? {verified: true, following: !!result.following, requested: !!result.requested, changed: result.changed !== false}
+    : null;
+  return {accountId, username, state, error, startedAt, finishedAt, operationState: operation?.state || null, outcome};
+}
+function publicBatch(batch) {
+  const items = batch.items.map(publicBatchItem);
+  const counts = items.reduce((acc, item) => {acc[item.state] = (acc[item.state] || 0) + 1; return acc;}, {});
+  return {id: batch.id, target: batch.target, createdAt: batch.createdAt, finishedAt: batch.finishedAt || null,
+    status: batch.status, items, counts, requested: batch.requested, available: batch.available};
+}
+function createApp({dataDir = DEFAULT_DIR, port = PORT, mail = createMail(), prepare = prepareProxy, signer, apiSessionRoot} = {}) {
   const vault = new LocalVault(dataDir), app = express(), tickets = new Map();
   const token = crypto.randomBytes(32).toString('base64url');
   let starting = false, preparing = false, statusCache = null, statusAt = 0;
   const finishing = new Set();
+  const batches = new Map();
+  const busyAccounts = new Set();
   vault.data.settings ||= {fullName: 'Akari Studio', usernamePrefix: 'akari.studio', country: 'US', autoSubmit: true, signerMode: 'extension'};
   if (!vault.data.settings.signerMode) vault.data.settings.signerMode = 'extension';
+  if (typeof vault.data.settings.saveCookies !== 'boolean') vault.data.settings.saveCookies = true;
   const puppeteerRuns = new Map();
   const origins = new Set(['http://127.0.0.1:' + port, 'http://localhost:' + port]);
-  const active = () => vault.data.sessions.find(session => !['created', 'parked'].includes(session.status));
+  const active = () => vault.data.sessions.find(session => !['created', 'parked', 'dead'].includes(session.status));
   const find = id => vault.data.sessions.find(s => s.id === id) || vault.data.accounts.find(s => s.id === id);
+  async function saveCompletionCookies(session, storageState) {
+    if (session.saveCookies === false) session.cookieSave = {status:'disabled'};
+    else {
+      try {
+        const saved = await require('../instagram-api/session.cjs').saveSignupSession(session, storageState, apiSessionRoot);
+        session.cookieSave = {status:'saved',savedAt:saved.savedAt,cookieCount:saved.cookieCount,encrypted:true};
+      } catch {
+        session.cookieSave = {status:'failed',error:'Login cookies could not be saved. The account and browser profile are retained.'};
+      }
+    }
+    const account = vault.data.accounts.find(value => value.id === session.id);
+    if (account) account.cookieSave = structuredClone(session.cookieSave);
+    vault.save();
+    return {cookiesSaved:session.cookieSave.status === 'saved' || session.cookieSave.status === 'disabled'};
+  }
   app.disable('x-powered-by');
   app.use((req, res, next) => {
     if (!['127.0.0.1:' + port, 'localhost:' + port].includes(req.get('host'))) return res.sendStatus(403);
@@ -56,7 +97,7 @@ function createApp({dataDir = DEFAULT_DIR, port = PORT, mail = createMail(), pre
       'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'"});
     next();
   });
-  app.use(express.json({limit: '24kb'}));
+  app.use(express.json({limit: '12mb'}));
   const auth = (req, res, next) => {
     const supplied = req.get('X-Local-Token');
     if (typeof supplied !== 'string' || Buffer.byteLength(supplied) !== Buffer.byteLength(token) ||
@@ -75,7 +116,7 @@ function createApp({dataDir = DEFAULT_DIR, port = PORT, mail = createMail(), pre
     const history = new Map(vault.data.accounts.map(s => [s.id, s]));
     for (const session of vault.data.sessions) history.set(session.id, session);
     res.json({ok: true, pool: statusCache, settings: {...settings, passwordSaved: !!password}, countries,
-      active: active() ? publicSession(active()) : null, history: [...history.values()].map(publicSession).reverse()});
+      active: active() ? publicSession(active()) : null, history: [...history.values()].map(s => ({...publicSession(s), apiSession: require('../instagram-api/session.cjs').accountSession(s, apiSessionRoot)})).reverse()});
   });
   app.post('/api/settings', auth, (req, res, next) => {
     try {vault.data.settings = validSettings(req.body, vault.data.settings); vault.save(); res.json({ok: true});}
@@ -111,7 +152,7 @@ function createApp({dataDir = DEFAULT_DIR, port = PORT, mail = createMail(), pre
         password: settings.password, birthDate: settings.birthDate, fullName: settings.fullName, autoSubmit: settings.autoSubmit,
         requestedCountry: settings.country, proxy, creationLocation: location, proxyHistory: [{...location, kind: 'start'}],
         status: 'allocating', stage: 'reserved', createdAt: new Date().toISOString(), events: [], emailVerified: false,
-        completionEvidence: null, mailPending: false, source: 'instagram-extension'};
+        completionEvidence: null, mailPending: false, saveCookies:settings.saveCookies, source: 'instagram-extension'};
       // Save the identity before returning it to a browser. Interrupted work keeps this same inbox.
       vault.data.sessions.push(session); event(session, 'reserved'); vault.save();
       try {
@@ -155,7 +196,7 @@ function createApp({dataDir = DEFAULT_DIR, port = PORT, mail = createMail(), pre
         password: settings.password, birthDate: settings.birthDate, fullName: settings.fullName, autoSubmit: settings.autoSubmit,
         requestedCountry: settings.country, proxy, creationLocation: location, proxyHistory: [{...location, kind: 'start'}],
         status: 'allocating', stage: 'reserved', createdAt: new Date().toISOString(), events: [], emailVerified: false,
-        completionEvidence: null, mailPending: false, source: 'instagram-puppeteer'};
+        completionEvidence: null, mailPending: false, saveCookies:settings.saveCookies, source: 'instagram-puppeteer'};
       vault.data.sessions.push(session); event(session, 'reserved'); vault.save();
       try {
         const picked = await mail.reserve();
@@ -184,7 +225,7 @@ function createApp({dataDir = DEFAULT_DIR, port = PORT, mail = createMail(), pre
           const outcome = await runSigner({identity: session, proxy, country, dataDir,
             mail: {pollCode},
             callbacks: {
-              onStage: (name, extra = {}) => {
+              onStage: async (name, extra = {}) => {
                 if (!STAGES.has(name)) return;
                 if (extra.username) session.username = extra.username;
                 if (extra.fullName) session.fullName = extra.fullName;
@@ -206,6 +247,7 @@ function createApp({dataDir = DEFAULT_DIR, port = PORT, mail = createMail(), pre
                   if (!vault.data.accounts.some(x => x.id === session.id)) vault.data.accounts.push(structuredClone(session));
                 }
                 vault.save();
+                if (name === 'created') return saveCompletionCookies(session, extra.storageState);
               },
             },
           });
@@ -309,9 +351,24 @@ function createApp({dataDir = DEFAULT_DIR, port = PORT, mail = createMail(), pre
         if (!vault.data.accounts.some(value => value.id === session.id)) vault.data.accounts.push(structuredClone(session));
         vault.save();
       }
+      if (session.saveCookies === true && session.cookieSave?.status !== 'saved') await saveCompletionCookies(session, req.body.storageState);
       if (session.mailPending) await finalize(session);
+      if (session.cookieSave?.status === 'failed') return res.status(409).json({ok:false,error:session.cookieSave.error});
       res.json({ok: true});
     } catch (error) {next(error);} finally {finishing.delete(session.id);}
+  });
+  app.post('/api/accounts/:id/api-connect', auth, async (req, res) => {
+    const account = find(req.params.id);
+    if (!account || account.status !== 'created') return res.sendStatus(404);
+    try {res.json({ok: true, ...await require('./account-actions.cjs').runAccountAction(account, {action:'check'}, apiSessionRoot)});}
+    catch (error) {res.status(409).json({ok: false, code:error.code, error: 'Direct API session could not be verified. No proxy or browser fallback was used.'});}
+  });
+  app.post('/api/accounts/:id/actions', auth, async (req, res) => {
+    const account = find(req.params.id);
+    if (!account || account.status !== 'created') return res.sendStatus(404);
+    try {res.json({ok:true, ...await require('./account-actions.cjs').runAccountAction(account, req.body, apiSessionRoot)});}
+    catch (error) {res.status(error.input ? 400 : 409).json({ok:false, code:error.code, uncertain:!!error.uncertain,
+      error:error.input ? error.message : 'Direct API action could not finish. Check the operation result before trying again; no proxy or browser fallback was used.'});}
   });
   app.post('/api/accounts/:id/reveal', auth, (req, res) => {
     const session = find(req.params.id);
@@ -319,9 +376,96 @@ function createApp({dataDir = DEFAULT_DIR, port = PORT, mail = createMail(), pre
     const {proxy, ...details} = session;
     res.json({ok: true, account: details});
   });
+  function eligibleFollowers(target) {
+    const {accountSession} = require('../instagram-api/session.cjs');
+    const lower = target.toLowerCase();
+    return vault.data.accounts.filter(account => {
+      if (account.status !== 'created') return false;
+      if (account.username.toLowerCase() === lower) return false;
+      if (busyAccounts.has(account.id)) return false;
+      const session = accountSession(account, apiSessionRoot);
+      return session && session.backend === 'http' && session.serviceConfigured !== false;
+    });
+  }
+  app.get('/api/batch/follow/eligible', auth, (req, res) => {
+    let target;
+    try {target = cleanTargetUsername(req.query.username || '');}
+    catch {return res.json({ok: true, count: 0, invalid: true});}
+    res.json({ok: true, count: eligibleFollowers(target).length});
+  });
+  app.post('/api/batch/follow', auth, (req, res, next) => {
+    try {
+      const target = cleanTargetUsername(req.body?.username);
+      const requested = Number(req.body?.count);
+      if (!Number.isInteger(requested) || requested < 1 || requested > BATCH_FOLLOW_MAX)
+        throw Object.assign(Error('Choose a count between 1 and ' + BATCH_FOLLOW_MAX + '.'), {input: true});
+      const pool = eligibleFollowers(target);
+      if (!pool.length) return res.status(409).json({ok: false, error: 'No idle created accounts with a direct API session are available right now.'});
+      const picked = pool.slice(0, requested);
+      for (const account of picked) busyAccounts.add(account.id);
+      const batch = {
+        id: crypto.randomUUID(), target, createdAt: new Date().toISOString(), finishedAt: null,
+        status: 'running', cancelRequested: false, requested, available: pool.length,
+        items: picked.map(account => ({accountId: account.id, username: account.username, state: 'queued'})),
+      };
+      batches.set(batch.id, batch);
+      while (batches.size > BATCH_FOLLOW_HISTORY) batches.delete(batches.keys().next().value);
+      const {runAccountAction} = require('./account-actions.cjs');
+      const concurrency = Math.min(BATCH_FOLLOW_CONCURRENCY, batch.items.length);
+      let cursor = 0;
+      const worker = async () => {
+        while (true) {
+          const index = cursor++;
+          if (index >= batch.items.length) return;
+          const item = batch.items[index];
+          if (batch.cancelRequested) {item.state = 'skipped'; item.error = 'Batch stopped before this account ran'; busyAccounts.delete(item.accountId); continue;}
+          item.state = 'running'; item.startedAt = new Date().toISOString();
+          const account = find(item.accountId);
+          if (!account) {item.state = 'failed'; item.error = 'Account record disappeared'; item.finishedAt = new Date().toISOString(); busyAccounts.delete(item.accountId); continue;}
+          const key = crypto.randomBytes(16).toString('hex');
+          item.operationKey = key;
+          try {
+            const result = await runAccountAction(account, {action: 'follow', key, username: target}, apiSessionRoot);
+            item.operation = result.operation;
+            const state = result.operation?.state;
+            item.state = state === 'complete' ? 'complete' : state === 'failed' ? 'failed' : 'uncertain';
+            if (state !== 'complete') item.error = result.operation?.error || 'Follow did not confirm';
+          } catch (error) {
+            item.state = error.uncertain ? 'uncertain' : 'failed';
+            item.error = error.input ? error.message
+              : error.code === 'BUSY' ? 'Account was already busy with another action'
+              : error.code === 'API_UNAVAILABLE' ? 'Account API could not be reached'
+              : 'Follow could not finish; check the account before retrying';
+          } finally {
+            item.finishedAt = new Date().toISOString();
+            busyAccounts.delete(item.accountId);
+          }
+        }
+      };
+      Promise.all(Array.from({length: concurrency}, worker))
+        .catch(() => {})
+        .finally(() => {
+          batch.status = batch.cancelRequested ? 'stopped' : 'done';
+          batch.finishedAt = new Date().toISOString();
+          for (const item of batch.items) busyAccounts.delete(item.accountId);
+        });
+      res.json({ok: true, batch: publicBatch(batch)});
+    } catch (error) {next(error);}
+  });
+  app.get('/api/batch/follow/:id', auth, (req, res) => {
+    const batch = batches.get(req.params.id);
+    if (!batch) return res.sendStatus(404);
+    res.json({ok: true, batch: publicBatch(batch)});
+  });
+  app.post('/api/batch/follow/:id/stop', auth, (req, res) => {
+    const batch = batches.get(req.params.id);
+    if (!batch) return res.sendStatus(404);
+    batch.cancelRequested = true;
+    res.json({ok: true, batch: publicBatch(batch)});
+  });
   app.use((error, _req, res, _next) => res.status(error.input ? 400 : 503).json({ok: false,
     error: error.input ? error.message : 'Operation could not finish. Check cloud mail/proxy connectivity; keep the same signup to resume.'}));
   return {app, vault, token};
 }
 if (require.main === module) createApp().app.listen(PORT, '127.0.0.1', () => console.log('Instagram Studio: http://127.0.0.1:' + PORT));
-module.exports = {createApp, DEFAULT_DIR, PORT, validSettings, publicSession};
+module.exports = {createApp, DEFAULT_DIR, PORT, validSettings, publicSession, cleanTargetUsername, BATCH_FOLLOW_MAX, BATCH_FOLLOW_CONCURRENCY};

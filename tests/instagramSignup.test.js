@@ -4,7 +4,7 @@ const {createApp, validSettings} = require('../tools/instagram-signup/local-app.
 const {LocalVault} = require('../tools/epic-signup/local-vault.cjs');
 const {confirmationCode, createMail, expiredGrant} = require('../tools/instagram-signup/mail.cjs');
 const {completionEvidence} = require('../tools/instagram-signup/completion.cjs');
-const SETTINGS = {password:'test-only-password', birthDate:'2001-04-05', fullName:'Test Studio', usernamePrefix:'test.studio', country:'US', autoSubmit:true};
+const SETTINGS = {password:'test-only-password', birthDate:'2001-04-05', fullName:'Test Studio', usernamePrefix:'test.studio', country:'US', autoSubmit:true,saveCookies:false};
 const PROXY = {host:'rp.scrapegw.com', port:6060, scheme:'http', username:'test-user', password:'proxy-test-secret',
   location:{ip:'203.0.113.12', country:'US', city:'Example'}, expiresAt:new Date(Date.now()+600000).toISOString()};
 async function harness(t, overrides = {}) {
@@ -81,9 +81,9 @@ test('signer persists its chosen identity before completion and automatically sa
   let observedEarly=false, completed=0;
   const h=await harness(t,{mail:{status:async()=>({authority:'cloud'}),reserve:async()=>({email:'test@example.test'}),
     complete:async s=>{assert.equal(s.username,'actual.person');completed++;}},signer:async({callbacks})=>{
-      callbacks.onStage('opening',{username:'actual.person',fullName:'Actual Person'});
+      await callbacks.onStage('opening',{username:'actual.person',fullName:'Actual Person'});
       observedEarly=h.vault.data.sessions[0].username==='actual.person';
-      callbacks.onStage('confirming');callbacks.onStage('created',{username:'actual.person',source:'instagram-home-feed'});
+      await callbacks.onStage('confirming');await callbacks.onStage('created',{username:'actual.person',source:'instagram-home-feed'});
       return {finalStage:'created'};
     }});
   await h.request('/api/settings',{...SETTINGS,signerMode:'puppeteer'});
@@ -202,4 +202,31 @@ test('extension isolates account credentials and never responds to website authe
   assert.equal((await auth({isProxy:true,tabId:8,challenger:{host:'proxy.test',port:6060}})).authCredentials,undefined);
   assert.equal((await auth({isProxy:true,tabId:7,challenger:{host:'attacker.test',port:6060}})).authCredentials,undefined);
   assert.equal((await auth({requestId:'one',isProxy:true,tabId:7,challenger:{host:'proxy.test',port:6060}})).authCredentials.password,'proxy-secret');
+});
+
+test('account details expose only encrypted-session metadata and reject connect without local authentication', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'instagram-sessions-'));
+  t.after(() => fs.rmSync(root, {recursive:true, force:true}));
+  const app = await harness(t, {apiSessionRoot:root, mail:{status:async()=>({authority:'fixture'})}});
+  const account = {id:'saved-account', username:'test.first', status:'created'};
+  app.vault.data.accounts.push(account);
+  const {saveSession} = require('../tools/instagram-api/session.cjs');
+  await saveSession({account, dataDir:path.join(root,account.id), apiPort:4116, state:'ready', identity:account.username,
+    context:{storageState:async()=>({cookies:[{name:'sessionid',domain:'.instagram.com',value:'never-expose-cookie',expires:-1}],origins:[]})}});
+  const result = await app.request('/api/state');
+  assert.equal(result.data.history[0].apiSession.apiUrl,'http://127.0.0.1:4116');
+  assert.equal(result.data.history[0].apiSession.encrypted,true);
+  assert.ok(!result.text.includes('never-expose-cookie'));
+  const revealed = await app.request('/api/accounts/saved-account/reveal',{});
+  assert.ok(!revealed.text.includes('never-expose-cookie'));
+  assert.equal((await app.request('/api/accounts/saved-account/api-connect',{}, {'X-Local-Token':'wrong'})).status,403);
+  assert.equal((await app.request('/api/accounts/missing/api-connect',{})).status,404);
+});
+
+test('Studio publishing routes require local authentication and a created account before parsing an action', async t => {
+  const h = await harness(t,{mail:{status:async()=>({authority:'fixture'})}});
+  h.vault.data.accounts.push({id:'working',username:'example.working',status:'created'},{id:'retired',username:'example.retired',status:'dead'});
+  assert.equal((await h.request('/api/accounts/working/actions',{action:'check'},{'X-Local-Token':'wrong'})).status,403);
+  assert.equal((await h.request('/api/accounts/retired/actions',{action:'check'})).status,404);
+  assert.equal((await h.request('/api/accounts/working/actions',{action:'unsupported'})).status,400);
 });

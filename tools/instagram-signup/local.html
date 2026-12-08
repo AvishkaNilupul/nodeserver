@@ -38,6 +38,7 @@
               <label class="radio"><input type="radio" name="signerMode" id="signerExt" value="extension"><span>Extension helper<small>Your Chrome Steam Testing profile drives signup.</small></span></label>
               <label class="radio"><input type="radio" name="signerMode" id="signerPup" value="puppeteer"><span>Puppeteer anti-detect<small>Fresh Chromium per account, rotated fingerprint, humanized interaction. No extension needed.</small></span></label>
             </fieldset>
+            <label class="check"><input id="saveCookies" type="checkbox" checked><span>Save login cookies after signup<small>Keep the verified session encrypted with this account for later use.</small></span></label>
             <div class="actions"><button class="secondary" type="submit">Save settings</button><button class="text-button" id="testProxy" type="button">Test selected proxy ↗</button></div>
             <p id="settingsSaved" class="hint"></p>
           </form>
@@ -49,11 +50,58 @@
       </div>
     </section>
     <section id="history" class="view" hidden>
-      <div class="card history-card"><div class="history-heading"><div><h2>Account History</h2><p>Created accounts and interrupted signups, with their original details.</p></div><input id="search" type="search" placeholder="Search username, email or IP…" aria-label="Search account history"></div><div id="historyTable" class="table-wrap"></div></div>
+      <div id="batchPanel" class="card batch-card" hidden>
+        <div class="batch-head">
+          <div>
+            <h2>Follow in batch</h2>
+            <p class="hint">Pick a target and how many of your idle created accounts should follow it. They run three at a time through their saved direct API sessions.</p>
+          </div>
+          <span class="batch-available" id="batchAvailableLabel">— available</span>
+        </div>
+        <form id="batchForm" class="batch-form">
+          <label class="batch-field batch-target">
+            <span>Target username</span>
+            <input id="batchTarget" type="text" maxlength="31" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="@username" required>
+          </label>
+          <label class="batch-field batch-count">
+            <span>Accounts to use</span>
+            <input id="batchCount" type="number" min="1" max="100" step="1" value="5" required>
+          </label>
+          <div class="batch-actions">
+            <button id="batchStart" type="submit" class="secondary">Start batch</button>
+            <button id="batchStop" type="button" class="text-button" hidden>Stop queue</button>
+          </div>
+          <p id="batchFeedback" class="hint" role="status" aria-live="polite"></p>
+        </form>
+        <div id="batchProgress" class="batch-progress" hidden></div>
+      </div>
+      <div class="card history-card"><div class="history-heading"><div><h2>Account History</h2><p id="historyDescription">Successfully created accounts, with their saved details.</p></div><input id="search" type="search" placeholder="Search username, email or IP…" aria-label="Search account history"></div>
+        <div class="history-filters" role="group" aria-label="Account groups">
+          <button type="button" class="history-filter active" data-history-filter="created" aria-pressed="true" aria-controls="historyTable">Created <b id="createdHistoryCount">0</b></button>
+          <button type="button" class="history-filter" data-history-filter="aside" aria-pressed="false" aria-controls="historyTable">Set aside / Dead <b id="asideHistoryCount">0</b></button>
+        </div>
+        <div id="historyTable" class="table-wrap"></div></div>
     </section>
     <footer>Passwords stay in the encrypted vault on this Mac. IPs and locations are recorded from the verified browser connection.</footer>
   </main>
 </div>
-<dialog id="details"><div class="dialog-head"><div><span class="eyebrow">ACCOUNT RECORD</span><h2 id="detailTitle"></h2></div><button id="closeDetails" class="close" aria-label="Close account details">×</button></div><div id="detailSummary"></div><div class="actions"><button id="reveal" class="secondary">Reveal password</button><button id="export" class="secondary">Download account JSON</button><button id="restore" class="secondary" hidden>Restore signup</button><button id="retryMail" class="secondary" hidden>Retry mail finalization</button><button id="recover" class="secondary" hidden>Check saved completion</button></div><pre id="detailJson"></pre></dialog>
+<dialog id="details"><div class="dialog-head"><div><span class="eyebrow">ACCOUNT RECORD</span><h2 id="detailTitle"></h2></div><button id="closeDetails" class="close" aria-label="Close account details">×</button></div><div id="detailSummary"></div><p id="apiSessionSummary" class="hint"></p><div class="actions"><button id="apiConnect" class="secondary" hidden>Check direct API session</button></div><div class="actions"><button id="reveal" class="secondary">Reveal password</button><button id="export" class="secondary">Download account JSON</button><button id="restore" class="secondary" hidden>Restore signup</button><button id="retryMail" class="secondary" hidden>Retry mail finalization</button><button id="recover" class="secondary" hidden>Check saved completion</button></div><section id="accountControls" class="account-controls" hidden>
+  <h3 id="manageTitle">Manage account</h3>
+  <p class="hint">Direct connection · No proxy · No account browser</p>
+  <form id="accountActionForm">
+    <fieldset id="actionFields">
+      <label for="accountAction">Action</label>
+      <select id="accountAction"><option value="upload">Publish image post</option><option value="photo">Change profile picture</option><option value="bio">Update bio</option><option value="follow">Follow account</option><option value="unfollow">Unfollow account</option></select>
+      <div id="imageFields"><label for="actionImage">Image</label><input id="actionImage" type="file" accept="image/jpeg,image/png"><p class="hint">JPEG or PNG, up to 8 MB. One image per post.</p><img id="imagePreview" class="image-preview" alt="Selected image preview" hidden></div>
+      <div id="captionFields"><label for="actionCaption">Caption</label><textarea id="actionCaption" maxlength="2200" rows="3" placeholder="Write a caption…"></textarea></div>
+      <div id="bioFields" hidden><label for="actionBio">Bio</label><textarea id="actionBio" maxlength="150" rows="3" placeholder="Up to 150 characters"></textarea></div>
+      <div id="followFields" hidden><label for="actionUsername">Instagram username</label><input id="actionUsername" type="text" maxlength="31" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="@username"><p class="hint">One account per action. Private accounts may show a pending follow request.</p></div>
+      <button id="submitAccountAction" type="submit" class="secondary">Publish image</button>
+    </fieldset>
+  </form>
+  <p id="actionFeedback" class="hint" role="status" aria-live="polite"></p>
+  <a id="actionPostLink" class="text-button" target="_blank" rel="noopener noreferrer" hidden>View published post ↗</a>
+  <button id="checkActionResult" type="button" class="secondary" hidden>Check operation result</button>
+</section><details class="raw-account"><summary>Saved account details</summary><pre id="detailJson"></pre></details></dialog>
 <script src="/ui.js"></script>
 </body></html>

@@ -4,7 +4,7 @@
   "version": "0.1.0",
   "description": "Local Instagram signup, verified private proxy, cloud Outlook confirmation and encrypted account history.",
   "incognito": "spanning",
-  "permissions": ["storage", "tabs", "proxy", "webRequest", "webRequestAuthProvider", "alarms"],
+  "permissions": ["storage", "tabs", "proxy", "webRequest", "webRequestAuthProvider", "alarms", "cookies"],
   "host_permissions": ["http://127.0.0.1/*", "https://instagram.com/*", "https://www.instagram.com/*", "https://ipwho.is/*"],
   "background": {"service_worker": "background.js"},
   "action": {"default_title": "Open Instagram Studio"},

@@ -28,7 +28,17 @@ async function finish(active) {
   if (locks.has('finish')) return;
   locks.add('finish');
   try {
-    await api('/api/session/' + active.session.id + '/complete', {evidence: active.completionEvidence});
+    let storageState;
+    if (active.session.saveCookies === true) {
+      const stores = await chrome.cookies.getAllCookieStores();
+      const store = stores.find(value => value.tabIds.includes(active.tabId));
+      if (!store) throw Error('The signup cookie store is unavailable; the account window is retained.');
+      const cookies = await chrome.cookies.getAll({storeId:store.id,domain:'instagram.com'});
+      storageState = {cookies:cookies.filter(c => /(^|\.)instagram\.com$/.test(c.domain.replace(/^\./,''))).map(c => ({
+        name:c.name,value:c.value,domain:c.domain,path:c.path,expires:c.expirationDate ?? -1,httpOnly:c.httpOnly,secure:c.secure,
+        sameSite:({no_restriction:'None',strict:'Strict',lax:'Lax'})[c.sameSite] || 'Lax'})),origins:[]};
+    }
+    await api('/api/session/' + active.session.id + '/complete', {evidence: active.completionEvidence,storageState});
     await chrome.storage.session.remove(['active', 'pending']);
     await chrome.storage.session.set({lastError: ''});
     await chrome.windows.remove(active.windowId).catch(() => {});
