@@ -196,7 +196,7 @@ function createApp({dataDir = DEFAULT_DIR, port = PORT, mail = createMail(), pre
         password: settings.password, birthDate: settings.birthDate, fullName: settings.fullName, autoSubmit: settings.autoSubmit,
         requestedCountry: settings.country, proxy, creationLocation: location, proxyHistory: [{...location, kind: 'start'}],
         status: 'allocating', stage: 'reserved', createdAt: new Date().toISOString(), events: [], emailVerified: false,
-        completionEvidence: null, mailPending: false, saveCookies:settings.saveCookies, source: 'instagram-puppeteer'};
+        completionEvidence: null, mailPending: false, saveCookies:settings.saveCookies, resendCodeOnce:req.body.resendCodeOnce === true, source: 'instagram-puppeteer'};
       vault.data.sessions.push(session); event(session, 'reserved'); vault.save();
       try {
         const picked = await mail.reserve();
@@ -233,6 +233,10 @@ function createApp({dataDir = DEFAULT_DIR, port = PORT, mail = createMail(), pre
                 if (extra.signerTimezone || extra.timezone) session.signerTimezone = extra.signerTimezone || extra.timezone;
                 if (extra.signerChromeVersion || extra.chromeVersion) session.signerChromeVersion = extra.signerChromeVersion || extra.chromeVersion;
                 if (extra.phase) session.signerPhase = extra.phase;
+                if (extra.resendEvidence) session.resendEvidence = {attempted:extra.resendEvidence.attempted === true,
+                  entryClicked:extra.resendEvidence.entryClicked === true,confirmationClicked:extra.resendEvidence.confirmationClicked === true,
+                  reason:['clicked','page-changed','control-unavailable','pending'].includes(extra.resendEvidence.reason) ? extra.resendEvidence.reason : 'pending',
+                  observedAt:new Date().toISOString()};
                 if (extra.diagnosticUrl) session.diagnosticUrl = String(extra.diagnosticUrl).slice(0, 400);
                 if (extra.diagnosticBody) session.diagnosticBody = String(extra.diagnosticBody).slice(0, 1200);
                 if (extra.diagnosticScreenshot) session.diagnosticScreenshot = String(extra.diagnosticScreenshot).slice(0, 400);

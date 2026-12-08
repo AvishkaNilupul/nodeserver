@@ -37,3 +37,8 @@ If an older signer timed out after a successful confirmation, open the active at
 An account is saved before cookie persistence or cloud-mail finalization. Cookie-save failure is shown explicitly and retains the signup browser/profile. A checkpoint is not completion and does not create a saved authenticated session. Cookie capture does not perform posts, follows or other account actions.
 
 A newly captured session can exist before that account has an API service. The UI says **Login cookies saved** and does not enable API controls until a service is configured; it never invents an API port. Existing configured sessions keep their port. Installing the account's HTTP API later can use the saved session without copying the browser profile or submitting a password. The extension helper's source also supports capture from its assigned private cookie store; after updating an existing installation, reload it and approve its added Cookies permission before using that mode. The Puppeteer signer needs no extension permission change.
+
+
+### One-time confirmation-code resend
+
+A diagnostic signup can opt in with `POST /api/signer/start` body `{"resendCodeOnce":true}`. This keeps one account identity, profile and reserved mailbox: wait up to30 seconds for the initial code, use the visible “I didn’t get the code” control once, confirm a resend only inside its visible dialog/menu when present, then wait up to120 seconds for a code. An uncertain click is not retried. A changed/checkpoint page is not clicked. `resendEvidence` records the attempted/clicked state; a click alone is not evidence of email delivery. Failure retains the account and browser for inspection. Normal starts omit this flag and keep their existing behavior.

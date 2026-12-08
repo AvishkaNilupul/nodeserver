@@ -7,6 +7,7 @@ const fs = require('fs');
 const crypto = require('crypto');
 const fingerprint = require('./fingerprint.cjs');
 const {completionEvidence} = require('./completion.cjs');
+const {pollWithOneResend} = require('./resend.cjs');
 const {makeRng, sleep, humanType, hoverAndClick, idleScroll, warmUp} = require('./humanize.cjs');
 
 // Extra stealth evasions applied on every new document, BEFORE the fingerprint
@@ -455,6 +456,7 @@ async function runSigner({identity, proxy, country, dataDir, mail, callbacks = {
     const deadline = Date.now() + 180_000;
     let lastStage = 'submitted';
     let verificationSubmitted = false;
+    let resendFlowUsed = false;
     // Capture the original form body so we can tell if IG hasn't advanced.
     const initialBody = (await page.locator('body').innerText().catch(() => '')) || '';
     let stuckChecksLeft = 6; // ~15s @ 2.5s per iter
@@ -509,7 +511,28 @@ async function runSigner({identity, proxy, country, dataDir, mail, callbacks = {
           await sleep(1500);
           continue;
         }
-        const code = mail ? await mail.pollCode(identity, {timeout: 120_000}).catch(() => null) : null;
+        let code;
+        if (mail && identity.resendCodeOnce === true && !resendFlowUsed) {
+          resendFlowUsed = true;
+          const outcome = await pollWithOneResend({mail,identity,page,onResend:async evidence => {
+            let diagnosticScreenshot;
+            if (evidence.entryClicked) {
+              const directory = path.join(dir,'diagnostic');fs.mkdirSync(directory,{recursive:true,mode:0o700});
+              diagnosticScreenshot = path.join(directory,`resend-state-${Date.now()}.png`);
+              await page.screenshot({path:diagnosticScreenshot,fullPage:false}).catch(()=>{});
+            }
+            await stage('verification',{phase:evidence.entryClicked ? 'code-resend-clicked' : 'requesting-code-resend',resendEvidence:evidence,diagnosticScreenshot});
+          }});
+          code = outcome.code;
+          if (!code) {
+            await diagnose(outcome.evidence?.reason === 'control-unavailable' ? 'resend-control-unavailable' : 'email-timeout-after-one-resend');
+            const finalBody = await page.locator('body').innerText().catch(()=>'');
+            lastStage = /\/challenge\/|\/checkpoint\/|\/accounts\/(?:suspended|disabled)/.test(page.url()) || /confirm you.?re (?:human|a real person)|video selfie|confirm your identity/i.test(finalBody)
+              ? 'challenge' : /enter.*(?:mobile|phone).*number|add.*phone number to continue/i.test(finalBody) ? 'phone-required' : 'needs-action';
+            await stage(lastStage,{phase:'email-timeout-after-one-resend'});
+            break;
+          }
+        } else code = mail ? await mail.pollCode(identity, {timeout: 120_000}).catch(() => null) : null;
         if (code) {
           const codeField = await findField('confirmation|verification|security|one.?time|otp|\\bcode\\b|digit');
           if (codeField) await humanTypeHandle(codeField, code);
