@@ -1,0 +1,197 @@
+const express = require('express');
+const crypto = require('crypto');
+const fs = require('fs');
+const path = require('path');
+const os = require('os');
+const {LocalVault} = require('../epic-signup/local-vault.cjs');
+const {prepareProxy, browserLocation, countries, cleanCountry} = require('../steam-signup/regions.cjs');
+const {createMail} = require('./mail.cjs');
+
+const PORT = 4114;
+const DEFAULT_DIR = path.join(os.homedir(), 'Library', 'Application Support', 'InstagramAccountGenerator');
+const STAGES = new Set(['reserved', 'opening', 'filling', 'ready', 'submitted', 'verification', 'confirming',
+  'challenge', 'phone-required', 'needs-action', 'checking-profile', 'failed', 'created', 'interrupted']);
+function validSettings(value, previous = {}) {
+  const password = value.password || previous.password;
+  if (typeof password !== 'string' || password.length < 8 || password.length > 128) throw Error('Enter a password of 8–128 characters');
+  const birthDate = value.birthDate;
+  const parsed = new Date(birthDate + 'T00:00:00Z');
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(birthDate || '') || !Number.isFinite(+parsed) || parsed.toISOString().slice(0, 10) !== birthDate ||
+      +parsed > Date.now() || +parsed < Date.UTC(1900, 0, 1)) throw Error('Enter a valid birthday');
+  const fullName = String(value.fullName || '').trim();
+  if (!fullName || fullName.length > 64) throw Error('Enter a name of 1–64 characters');
+  const prefix = String(value.usernamePrefix || 'akari.studio').toLowerCase().replace(/[^a-z0-9_.]/g, '').slice(0, 21).replace(/\.+/g, '.').replace(/^\.|\.$/g, '');
+  if (!prefix) throw Error('Enter a username prefix');
+  return {password, birthDate, fullName, usernamePrefix: prefix, country: cleanCountry(value.country || 'US'), autoSubmit: value.autoSubmit === true};
+}
+function publicSession(session) {
+  const {password, proxy, ...value} = session;
+  return {...value, passwordSaved: !!password};
+}
+function event(session, stage) {
+  session.stage = stage; session.updatedAt = new Date().toISOString();
+  session.events ||= [];
+  if (session.events.at(-1)?.stage !== stage) session.events.push({stage, at: session.updatedAt});
+}
+function createApp({dataDir = DEFAULT_DIR, port = PORT, mail = createMail(), prepare = prepareProxy} = {}) {
+  const vault = new LocalVault(dataDir), app = express(), tickets = new Map();
+  const token = crypto.randomBytes(32).toString('base64url');
+  let starting = false, preparing = false, statusCache = null, statusAt = 0;
+  const finishing = new Set();
+  vault.data.settings ||= {fullName: 'Akari Studio', usernamePrefix: 'akari.studio', country: 'US', autoSubmit: true};
+  const origins = new Set(['http://127.0.0.1:' + port, 'http://localhost:' + port]);
+  const active = () => vault.data.sessions.find(session => !['created', 'parked'].includes(session.status));
+  const find = id => vault.data.sessions.find(s => s.id === id) || vault.data.accounts.find(s => s.id === id);
+  app.disable('x-powered-by');
+  app.use((req, res, next) => {
+    if (!['127.0.0.1:' + port, 'localhost:' + port].includes(req.get('host'))) return res.sendStatus(403);
+    const origin = req.get('origin');
+    if (origin && !origins.has(origin) && !/^chrome-extension:\/\/[a-p]{32}$/.test(origin)) return res.sendStatus(403);
+    if (req.get('sec-fetch-site') === 'cross-site' && !origin?.startsWith('chrome-extension://')) return res.sendStatus(403);
+    res.set({'Cache-Control': 'no-store', 'X-Frame-Options': 'DENY', 'X-Content-Type-Options': 'nosniff',
+      'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'"});
+    next();
+  });
+  app.use(express.json({limit: '24kb'}));
+  const auth = (req, res, next) => {
+    const supplied = req.get('X-Local-Token');
+    if (typeof supplied !== 'string' || Buffer.byteLength(supplied) !== Buffer.byteLength(token) ||
+        !crypto.timingSafeEqual(Buffer.from(supplied), Buffer.from(token))) return res.sendStatus(403);
+    next();
+  };
+  app.get('/health', (_req, res) => res.json({ok: true, service: 'instagram-signup'}));
+  app.get('/', (_req, res) => res.type('html').send(fs.readFileSync(path.join(__dirname, 'local.html'), 'utf8').replace('__TOKEN__', token)));
+  for (const file of ['ui.js', 'style.css']) app.get('/' + file, (_req, res) => res.sendFile(path.join(__dirname, file)));
+  app.get('/api/state', auth, async (_req, res) => {
+    if (Date.now() - statusAt > 15000) {
+      try {statusCache = await mail.status();} catch {statusCache = {authority: 'unavailable', error: 'Cloud Outlook is unavailable'};}
+      statusAt = Date.now();
+    }
+    const {password, ...settings} = vault.data.settings;
+    const history = new Map(vault.data.accounts.map(s => [s.id, s]));
+    for (const session of vault.data.sessions) history.set(session.id, session);
+    res.json({ok: true, pool: statusCache, settings: {...settings, passwordSaved: !!password}, countries,
+      active: active() ? publicSession(active()) : null, history: [...history.values()].map(publicSession).reverse()});
+  });
+  app.post('/api/settings', auth, (req, res, next) => {
+    try {vault.data.settings = validSettings(req.body, vault.data.settings); vault.save(); res.json({ok: true});}
+    catch (error) {error.input = true; next(error);}
+  });
+  app.post('/api/proxy/prepare', auth, async (req, res, next) => {
+    if (preparing) return res.status(409).json({ok: false, error: 'A proxy check is already running'});
+    preparing = true;
+    try {
+      const country = cleanCountry(req.body.country || vault.data.settings.country);
+      const proxy = await prepare(country);
+      for (const [id, p] of tickets) if (Date.parse(p.expiresAt) <= Date.now()) tickets.delete(id);
+      if (tickets.size >= 8) tickets.delete(tickets.keys().next().value);
+      const ticket = crypto.randomUUID(); tickets.set(ticket, proxy);
+      res.json({ok: true, ticket, proxy});
+    } catch (error) {next(error);} finally {preparing = false;}
+  });
+  function consume(body, expectedCountry) {
+    const proxy = tickets.get(body.ticket);
+    if (!proxy) throw Error('Test the proxy again');
+    const location = browserLocation(body.browserLocation, proxy);
+    if (expectedCountry && location.country !== expectedCountry) throw Error('The proxy exit does not match the saved country');
+    tickets.delete(body.ticket);
+    return {proxy, location};
+  }
+  app.post('/api/start', auth, async (req, res, next) => {
+    if (starting || active()) return res.status(409).json({ok: false, error: 'Resume or set aside the existing signup first'});
+    starting = true;
+    try {
+      const settings = validSettings(vault.data.settings);
+      const {proxy, location} = consume(req.body, settings.country);
+      const session = {id: crypto.randomUUID(), email: null, username: settings.usernamePrefix + '_' + crypto.randomBytes(3).toString('hex'),
+        password: settings.password, birthDate: settings.birthDate, fullName: settings.fullName, autoSubmit: settings.autoSubmit,
+        requestedCountry: settings.country, proxy, creationLocation: location, proxyHistory: [{...location, kind: 'start'}],
+        status: 'allocating', stage: 'reserved', createdAt: new Date().toISOString(), events: [], emailVerified: false,
+        completionEvidence: null, mailPending: false, source: 'instagram-extension'};
+      // Save the identity before returning it to a browser. Interrupted work keeps this same inbox.
+      vault.data.sessions.push(session); event(session, 'reserved'); vault.save();
+      try {session.email = await mail.reserve(); session.status = 'reserved';}
+      catch (error) {session.allocationUncertain = true; event(session, 'needs-action'); vault.save(); throw error;}
+      vault.save(); statusAt = 0;
+      res.json({ok: true, session});
+    } catch (error) {next(error);} finally {starting = false;}
+  });
+  app.post('/api/resume', auth, async (req, res, next) => {
+    if (starting) return res.sendStatus(409);
+    starting = true;
+    try {
+      const session = active();
+      if (!session) return res.status(409).json({ok: false, error: 'No signup to resume'});
+      if (!session.email || session.allocationUncertain) return res.status(409).json({ok: false, error: 'Cloud inbox reservation needs reconciliation before resuming. Do not allocate another inbox.'});
+      const {proxy, location} = consume(req.body, session.requestedCountry);
+      session.proxy = proxy; session.creationLocation = location; session.proxyHistory.push({...location, kind: 'resume'});
+      session.lastResumedAt = new Date().toISOString(); event(session, 'opening'); vault.save();
+      res.json({ok: true, session});
+    } catch (error) {next(error);} finally {starting = false;}
+  });
+  app.post('/api/session/:id/park', auth, (req, res) => {
+    const session = active();
+    if (starting || !session || session.id !== req.params.id || finishing.has(session.id)) return res.sendStatus(409);
+    session.status = 'parked'; event(session, 'interrupted'); vault.save(); res.json({ok: true});
+  });
+  app.post('/api/session/:id/restore', auth, (req, res) => {
+    const session = find(req.params.id);
+    if (starting || active() || session?.status !== 'parked') return res.sendStatus(409);
+    session.status = 'reserved'; vault.save(); res.json({ok: true});
+  });
+  app.post('/api/session/:id/stage', auth, (req, res) => {
+    const session = active();
+    if (!session || session.id !== req.params.id || !STAGES.has(req.body.stage) || req.body.stage === 'created') return res.sendStatus(409);
+    event(session, req.body.stage);
+    // Persist useful browser metadata; do not accept arbitrary page text or credentials into event logs.
+    if (req.body.browser) {
+      const value = req.body.browser;
+      session.browser = {userAgent: String(value.userAgent || '').slice(0, 400), language: String(value.language || '').slice(0, 30),
+        timezone: String(value.timezone || '').slice(0, 100), viewport: String(value.viewport || '').slice(0, 40),
+        extensionVersion: String(value.extensionVersion || '').slice(0, 30)};
+    }
+    vault.save(); res.json({ok: true});
+  });
+  app.post('/api/session/:id/verification', auth, async (req, res, next) => {
+    const session = active();
+    if (!session || session.id !== req.params.id) return res.sendStatus(409);
+    try {const result = await mail.verify(session); res.json({ok: true, ...(result || {})});}
+    catch (error) {next(error);}
+  });
+  async function finalize(session) {
+    await mail.complete(session); session.mailPending = false;
+    const account = vault.data.accounts.find(value => value.id === session.id);
+    if (account) account.mailPending = false;
+    vault.save(); statusAt = 0;
+  }
+  app.post('/api/session/:id/complete', auth, async (req, res, next) => {
+    const session = find(req.params.id);
+    if (!session || finishing.has(session.id)) return res.sendStatus(409);
+    finishing.add(session.id);
+    try {
+      if (session.status !== 'created') {
+        if (session !== active() || req.body.evidence?.source !== 'instagram-own-profile' ||
+            req.body.evidence.username !== session.username || req.body.evidence.emailVerified !== true) return res.sendStatus(400);
+        session.status = 'created'; session.emailVerified = true; session.completedAt = new Date().toISOString();
+        session.completionEvidence = {source: 'instagram-own-profile', username: session.username, observedAt: session.completedAt};
+        session.mailPending = true; event(session, 'created');
+        delete session.proxy;
+        if (!vault.data.accounts.some(value => value.id === session.id)) vault.data.accounts.push(structuredClone(session));
+        vault.save();
+      }
+      if (session.mailPending) await finalize(session);
+      res.json({ok: true});
+    } catch (error) {next(error);} finally {finishing.delete(session.id);}
+  });
+  app.post('/api/accounts/:id/reveal', auth, (req, res) => {
+    const session = find(req.params.id);
+    if (!session) return res.sendStatus(404);
+    const {proxy, ...details} = session;
+    res.json({ok: true, account: details});
+  });
+  app.use((error, _req, res, _next) => res.status(error.input ? 400 : 503).json({ok: false,
+    error: error.input ? error.message : 'Operation could not finish. Check cloud mail/proxy connectivity; keep the same signup to resume.'}));
+  return {app, vault, token};
+}
+if (require.main === module) createApp().app.listen(PORT, '127.0.0.1', () => console.log('Instagram Studio: http://127.0.0.1:' + PORT));
+module.exports = {createApp, DEFAULT_DIR, PORT, validSettings, publicSession};

@@ -1,0 +1,117 @@
+const test = require('node:test'), assert = require('node:assert/strict');
+const fs = require('fs'), os = require('os'), path = require('path'), http = require('http'), vm = require('vm');
+const {createApp, validSettings} = require('../tools/instagram-signup/local-app.cjs');
+const {LocalVault} = require('../tools/epic-signup/local-vault.cjs');
+const {confirmationCode} = require('../tools/instagram-signup/mail.cjs');
+const SETTINGS = {password:'test-only-password', birthDate:'2001-04-05', fullName:'Test Studio', usernamePrefix:'test.studio', country:'US', autoSubmit:true};
+const PROXY = {host:'rp.scrapegw.com', port:6060, scheme:'http', username:'test-user', password:'proxy-test-secret',
+  location:{ip:'203.0.113.12', country:'US', city:'Example'}, expiresAt:new Date(Date.now()+600000).toISOString()};
+async function harness(t, overrides = {}) {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'instagram-test-'));
+  const result = createApp({dataDir:directory, port:4114, prepare:async()=>PROXY, ...overrides});
+  const server = result.app.listen(0, '127.0.0.1'); await new Promise(resolve=>server.once('listening',resolve));
+  t.after(()=>{server.close(); fs.rmSync(directory,{recursive:true,force:true});});
+  function request(route, body, headers = {}) {
+    return new Promise((resolve,reject)=>{
+      const req = http.request({host:'127.0.0.1', port:server.address().port, path:route, method:body===undefined?'GET':'POST',
+        headers:{Host:'127.0.0.1:4114','X-Local-Token':result.token,'Content-Type':'application/json',...headers}},res=>{
+        let text=''; res.on('data',chunk=>text+=chunk); res.on('end',()=>{let data;try{data=JSON.parse(text);}catch{} resolve({status:res.statusCode,data,text});});
+      }); req.on('error',reject); req.end(body===undefined?undefined:JSON.stringify(body));
+    });
+  }
+  async function ticket(country = 'US') {const {data} = await request('/api/proxy/prepare',{country});return {ticket:data.ticket,browserLocation:{country:'US',ip:PROXY.location.ip}};}
+  return {...result, directory, request, ticket};
+}
+test('Instagram code reader rejects stale, forged, login and password-reset mail',()=>{
+  const now=Date.parse('2026-12-08T01:30:00Z'), since='2026-12-08T01:20:00Z';
+  const message={from:{emailAddress:{address:'security@mail.instagram.com'}},subject:'002971 is your Instagram code',receivedDateTime:'2026-12-08T01:25:45Z',body:'Confirmation code 002971'};
+  assert.equal(confirmationCode([message],since,now).code,'002971');
+  for(const change of [{receivedDateTime:'2026-12-08T00:59:00Z'},{receivedDateTime:'2026-12-08T02:00:00Z'},
+    {from:{emailAddress:{address:'security@mail.instagram.com.attacker.test'}}},{subject:'Your Instagram login code'},
+    {subject:'Reset password confirmation'},{subject:'Unrelated message'}]) assert.equal(confirmationCode([{...message,...change}],since,now),null);
+  assert.equal(confirmationCode([message],'invalid',now),null);
+});
+test('saved settings validate dates and keep an encrypted saved password when left blank',()=>{
+  assert.equal(validSettings({...SETTINGS,password:''},SETTINGS).password,SETTINGS.password);
+  assert.throws(()=>validSettings({...SETTINGS,birthDate:'2001-02-30'}),/birthday/);
+  assert.throws(()=>validSettings({...SETTINGS,birthDate:'2099-01-01'}),/birthday/);
+  assert.throws(()=>validSettings({...SETTINGS,password:'tiny'}),/password/);
+  assert.throws(()=>validSettings({...SETTINGS,country:'ZZ'}));
+});
+test('signup validates browser proof before atomic mail allocation and resumes the same identity',async t=>{
+  let picks=0, finishes=0;
+  const mail={status:async()=>({authority:'cloud',eligible:3}),reserve:async()=>{picks++;await new Promise(r=>setTimeout(r,20));return 'test@outlook.com';},
+    verify:async()=>({code:'123456'}),complete:async()=>{finishes++;if(finishes===1)throw Error('temporary cloud failure');}};
+  const h=await harness(t,{mail}), {request,ticket,vault}=h;
+  assert.equal((await request('/api/state',undefined,{'X-Local-Token':'bad'})).status,403);
+  assert.equal((await request('/api/state',undefined,{Host:'attacker.test'})).status,403);
+  assert.equal((await request('/api/settings',SETTINGS,{Origin:'https://attacker.test'})).status,403);
+  assert.equal((await request('/api/settings',SETTINGS)).status,200);
+  assert.equal((await request('/api/start',{})).status,503);assert.equal(picks,0);
+  const wrong=await ticket();wrong.browserLocation.ip='203.0.113.99';
+  assert.equal((await request('/api/start',wrong)).status,503);assert.equal(picks,0);
+  const first=await ticket(), second=await ticket();
+  const results=await Promise.all([request('/api/start',first),request('/api/start',second)]);
+  assert.deepEqual(results.map(r=>r.status).sort(),[200,409]);assert.equal(picks,1);
+  const session=results.find(r=>r.status===200).data.session;
+  assert.equal((await request('/api/start',await ticket())).status,409);
+  const resumed=(await request('/api/resume',await ticket())).data.session;
+  assert.equal(resumed.email,session.email);assert.equal(resumed.username,session.username);assert.equal(resumed.password,session.password);assert.equal(picks,1);
+  assert.equal(resumed.proxyHistory.length,2);
+  const state=await request('/api/state');assert.ok(!state.text.includes(SETTINGS.password));assert.ok(!state.text.includes(PROXY.password));
+  assert.equal(state.data.active.creationLocation.ip,PROXY.location.ip);
+  const url='/api/session/'+session.id;
+  assert.equal((await request(url+'/complete',{evidence:{source:'instagram-own-profile',username:'different',emailVerified:true}})).status,400);
+  assert.equal(vault.data.accounts.length,0);
+  const evidence={source:'instagram-own-profile',username:session.username,emailVerified:true};
+  assert.equal((await request(url+'/complete',{evidence})).status,503);
+  assert.equal(vault.data.accounts.length,1);assert.equal(vault.data.accounts[0].mailPending,true);
+  assert.equal((await request(url+'/complete',{evidence})).status,200);assert.equal(vault.data.accounts.length,1);assert.equal(finishes,2);
+  assert.equal(vault.data.accounts[0].mailPending,false);assert.equal(vault.data.accounts[0].proxy,undefined);
+  const saved=fs.readFileSync(path.join(h.directory,'accounts.vault'),'utf8');assert.ok(!saved.includes(SETTINGS.password));assert.ok(!saved.includes('test@outlook.com'));
+  const reloaded=new LocalVault(h.directory);assert.equal(reloaded.data.accounts[0].password,SETTINGS.password);
+  assert.equal((await request('/api/accounts/'+session.id+'/reveal',{})).data.account.password,SETTINGS.password);
+  assert.equal((await request('/api/accounts/'+session.id+'/reveal',{}, {'X-Local-Token':'bad'})).status,403);
+});
+test('an ambiguous mail-allocation failure blocks another reservation across service restarts',async t=>{
+  let picks=0;
+  const mail={status:async()=>({authority:'cloud'}),reserve:async()=>{picks++;throw Error('response lost');}};
+  const h=await harness(t,{mail});await h.request('/api/settings',SETTINGS);
+  assert.equal((await h.request('/api/start',await h.ticket())).status,503);
+  assert.equal(h.vault.data.sessions[0].allocationUncertain,true);
+  assert.equal((await h.request('/api/start',await h.ticket())).status,409);assert.equal(picks,1);
+  assert.equal((await h.request('/api/resume',await h.ticket())).status,409);
+  assert.equal(new LocalVault(h.directory).data.sessions[0].allocationUncertain,true);
+});
+test('interrupted history is preserved and restoration cannot overtake another active signup',async t=>{
+  let picks=0;
+  const h=await harness(t,{mail:{status:async()=>({authority:'cloud'}),reserve:async()=>`test${++picks}@outlook.com`}});
+  await h.request('/api/settings',SETTINGS);
+  const first=(await h.request('/api/start',await h.ticket())).data.session;
+  await h.request('/api/session/'+first.id+'/park',{});
+  const second=(await h.request('/api/start',await h.ticket())).data.session;
+  assert.equal((await h.request('/api/session/'+first.id+'/restore',{})).status,409);
+  await h.request('/api/session/'+second.id+'/park',{});
+  assert.equal((await h.request('/api/session/'+first.id+'/restore',{})).status,200);
+  assert.equal((await h.request('/api/state')).data.history.length,2);
+});
+test('extension isolates account credentials and never responds to website authentication with proxy secrets',async()=>{
+  let listener, authListener;const state={active:{session:{id:'example',username:'test.studio_123',password:'account-secret'},
+    proxy:{host:'proxy.test',port:6060,username:'proxy-user',password:'proxy-secret'},tabId:7,windowId:1}};
+  const event=()=>({addListener(){}});
+  const chrome={runtime:{id:'extension-id',onMessage:{addListener:f=>listener=f}},storage:{session:{get:async()=>state}},
+    action:{onClicked:event()},windows:{onRemoved:event()},alarms:{create(){},onAlarm:event()},
+    webRequest:{onAuthRequired:{addListener:f=>authListener=f},onCompleted:event(),onErrorOccurred:event()}};
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname,'../extension/instagram-signup/background.js'),'utf8'),{chrome,URL,Set,Map,AbortSignal});
+  const send=sender=>new Promise(resolve=>listener({type:'identity'},sender,resolve));
+  for(const sender of [{id:'extension-id',frameId:0,tab:{id:8},url:'https://www.instagram.com/'},
+    {id:'extension-id',frameId:0,tab:{id:7},url:'https://attacker.test/'},
+    {id:'extension-id',frameId:1,tab:{id:7},url:'https://www.instagram.com/'}])assert.equal((await send(sender)).ok,false);
+  const identity=await send({id:'extension-id',frameId:0,tab:{id:7},url:'https://www.instagram.com/accounts/emailsignup/'});
+  assert.equal(identity.identity.password,'account-secret');assert.equal(identity.identity.proxy,undefined);
+  const auth=details=>new Promise(resolve=>authListener(details,resolve));
+  assert.equal((await auth({isProxy:false,tabId:7,challenger:{host:'proxy.test',port:6060}})).authCredentials,undefined);
+  assert.equal((await auth({isProxy:true,tabId:8,challenger:{host:'proxy.test',port:6060}})).authCredentials,undefined);
+  assert.equal((await auth({isProxy:true,tabId:7,challenger:{host:'attacker.test',port:6060}})).authCredentials,undefined);
+  assert.equal((await auth({requestId:'one',isProxy:true,tabId:7,challenger:{host:'proxy.test',port:6060}})).authCredentials.password,'proxy-secret');
+});

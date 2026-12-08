@@ -1,0 +1,16 @@
+{
+  "manifest_version": 3,
+  "name": "Instagram Studio — Cloud Outlook",
+  "version": "0.1.0",
+  "description": "Local Instagram signup, verified private proxy, cloud Outlook confirmation and encrypted account history.",
+  "incognito": "spanning",
+  "permissions": ["storage", "tabs", "proxy", "webRequest", "webRequestAuthProvider", "alarms"],
+  "host_permissions": ["http://127.0.0.1/*", "https://instagram.com/*", "https://www.instagram.com/*", "https://ipwho.is/*"],
+  "background": {"service_worker": "background.js"},
+  "action": {"default_title": "Open Instagram Studio"},
+  "content_scripts": [
+    {"matches": ["http://127.0.0.1/*"], "js": ["bridge.js"], "run_at": "document_idle"},
+    {"matches": ["https://ipwho.is/*"], "js": ["proxy-check.js"], "run_at": "document_idle"},
+    {"matches": ["https://instagram.com/*", "https://www.instagram.com/*"], "js": ["flow.js", "content.js"], "run_at": "document_idle"}
+  ]
+}

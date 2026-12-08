@@ -1,0 +1,19 @@
+# Instagram Studio
+
+Local dashboard: `http://127.0.0.1:4114/`. Open it in the **Steam Testing** Chrome profile.
+
+Run `node tools/instagram-signup/install-local.cjs` on macOS for login startup and automatic process recovery, or `node tools/instagram-signup/local-app.cjs` directly. Uses the repository's existing dependencies.
+
+Load `extension/instagram-signup/` through Chrome's Extensions → Developer mode → Load unpacked. Enable **Allow in Incognito**, then reload the local dashboard. The helper requests local service, Instagram and IP-check access, plus private proxy control and authentication. No third-party CAPTCHA solver or private Instagram API is used.
+
+Save the account password, birthday, display name, username prefix and signup country. **Start signup** opens one private window, verifies the country and IP against the prepared cloud residential exit, reserves an Instagram-purpose Outlook inbox, fills the native signup, reads a fresh confirmation code through cloud Outlook, then checks the matching signed-in profile. Automatic mode submits the required signup terms; visual, phone, identity or unsupported form checks pause for the operator. There is no batch queue. A valid current flow does not guarantee Instagram will accept every signup.
+
+Close other private windows before starting. Normal windows keep their original proxy. The helper closes its completed private window and clears the private-session proxy. An interrupted signup keeps its email and credentials; Resume reuses that identity after verifying the new connection. Set aside preserves it in history. Unknown mailbox-allocation outcomes block further allocation for reconciliation rather than silently taking another inbox. Never clear the cloud usage ledger to retry a signup.
+
+**Account History** includes completed and interrupted work: username, email, password (explicit reveal), birthday, display name, requested country, browser-observed IP/country/city/region/time, connection history, creation/completion times, stage events, browser user agent/language/timezone/viewport where observed, verification evidence and mail-finalization state. JSON download includes credentials when explicitly selected. Imported historical fields identify their source; unavailable data stays unknown. Proxy country is not proof of the Instagram account's registered country. Signup creation and later fresh-login verification are separate facts.
+
+Storage: `~/Library/Application Support/InstagramAccountGenerator/accounts.vault`, AES-256-GCM; `vault.key` in the same protected directory. Settings and passwords are encrypted. Back up both files together. There is no plaintext credential log, no browser-cookie export, no copying of Outlook tokens or proxy passwords to account history, and no marketplace publishing or cloud account upload. Downloaded JSON files contain the account password and are ordinary plaintext exports.
+
+Local APIs require a random per-process token. Host and Origin checks reject cross-site requests and DNS rebinding. Only the assigned Instagram tab receives its identity; proxy credentials only answer its configured proxy's authentication challenges. Signup drivers preserve uncertainty and never manufacture a success record from a filled form or a username availability result.
+
+Tests: `node --test tests/instagramSignup.test.js`.

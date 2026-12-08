@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="local-token" content="__TOKEN__">
+  <title>Instagram Studio</title><link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<div class="shell">
+  <aside>
+    <a href="/" class="brand"><span class="brand-icon">◎</span><span>Instagram<span class="brand-sub">LOCAL STUDIO</span></span></a>
+    <nav aria-label="Studio sections">
+      <button class="nav active" data-tab="create" aria-current="page"><span>＋</span>Create account</button>
+      <button class="nav" data-tab="history"><span>◷</span>Account History <b id="historyCount">0</b></button>
+    </nav>
+    <div class="sidebar-bottom"><span class="dot"></span> On this Mac<p>Encrypted local storage<br>Cloud Outlook · Private proxy</p></div>
+  </aside>
+  <main>
+    <header><div class="eyebrow">YOUR ACCOUNT WORKSPACE</div><div class="header-row"><h1 id="title">Create an account</h1><span class="local-pill">LOCAL · 4114</span></div><p id="subtitle">One place for signup, verification and every account you create.</p></header>
+    <div class="stats">
+      <div class="stat"><span>Created accounts</span><strong id="createdCount">—</strong><small>Saved in your local vault</small></div>
+      <div class="stat"><span>Outlook inboxes</span><strong id="mailCount">—</strong><small id="mailState">Checking cloud connection…</small></div>
+      <div class="stat"><span>Browser helper</span><strong class="word" id="helperState">Checking</strong><small id="helperDetail">Use your Steam Testing profile</small></div>
+    </div>
+    <p id="notice" class="notice" role="status" hidden></p>
+    <section id="create" class="view">
+      <div class="create-grid">
+        <div class="card">
+          <div class="card-heading"><span class="step">01</span><div><h2>Account details</h2><p>Save these once. Each signup picks up your settings.</p></div></div>
+          <form id="settingsForm">
+            <label for="fullName">Display name</label><input id="fullName" autocomplete="off" maxlength="64" required>
+            <label for="prefix">Username prefix</label><input id="prefix" autocomplete="off" maxlength="21" required><p class="hint">A unique suffix is added for each account.</p>
+            <div class="field-row"><div><label for="password">Password</label><div class="password-wrap"><input id="password" type="password" autocomplete="new-password" minlength="8" maxlength="128"><button type="button" id="togglePassword" aria-label="Show entered password">Show</button></div></div><div><label for="birthday">Birthday</label><input id="birthday" type="date" required></div></div>
+            <label for="country">Signup country</label><select id="country"></select>
+            <label class="check"><input id="automatic" type="checkbox" checked><span>Automatically fill and submit signup forms<small>Uses the password and birthday saved above. Visual or phone checks pause for you.</small></span></label>
+            <div class="actions"><button class="secondary" type="submit">Save settings</button><button class="text-button" id="testProxy" type="button">Test selected proxy ↗</button></div>
+            <p id="settingsSaved" class="hint"></p>
+          </form>
+        </div>
+        <div class="right-column">
+          <div class="card launch-card"><div class="orbit">◎</div><span class="eyebrow">READY WHEN YOU ARE</span><h2>From inbox to Instagram.</h2><p>We check the private connection, pick an Outlook inbox, fill your details, verify the email and save the completed account.</p><button id="start" class="primary" disabled>Start signup <span>↗</span></button><button id="resume" class="secondary wide" hidden>Resume existing signup</button><button id="connect" class="text-button">Reconnect browser helper</button><p class="hint">Starting automatic signup submits the required Instagram terms with your saved details. One account runs at a time.</p></div>
+          <div class="card progress-card"><h2>Current activity</h2><div id="activeState" class="empty-small">No signup running. Your next account starts here.</div><div class="actions"><button id="park" class="text-button" hidden>Set aside this signup</button></div></div>
+        </div>
+      </div>
+    </section>
+    <section id="history" class="view" hidden>
+      <div class="card history-card"><div class="history-heading"><div><h2>Account History</h2><p>Created accounts and interrupted signups, with their original details.</p></div><input id="search" type="search" placeholder="Search username, email or IP…" aria-label="Search account history"></div><div id="historyTable" class="table-wrap"></div></div>
+    </section>
+    <footer>Passwords stay in the encrypted vault on this Mac. IPs and locations are recorded from the verified browser connection.</footer>
+  </main>
+</div>
+<dialog id="details"><div class="dialog-head"><div><span class="eyebrow">ACCOUNT RECORD</span><h2 id="detailTitle"></h2></div><button id="closeDetails" class="close" aria-label="Close account details">×</button></div><div id="detailSummary"></div><div class="actions"><button id="reveal" class="secondary">Reveal password</button><button id="export" class="secondary">Download account JSON</button><button id="restore" class="secondary" hidden>Restore signup</button><button id="retryMail" class="secondary" hidden>Retry mail finalization</button></div><pre id="detailJson"></pre></dialog>
+<script src="/ui.js"></script>
+</body></html>
