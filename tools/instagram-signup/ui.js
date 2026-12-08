@@ -68,6 +68,7 @@ function showDetails(account) {
   $('detailSummary').textContent = account.email + ' · ' + (account.status === 'created' ? 'Created ' + date(account.completedAt) : stages[account.stage] || account.status);
   $('detailJson').textContent = JSON.stringify({...account, password: '•••••••• (encrypted locally)'}, null, 2);
   $('reveal').textContent = 'Reveal password'; $('restore').hidden = account.status !== 'parked'; $('retryMail').hidden = !account.mailPending;
+  $('recover').hidden = account.source !== 'instagram-puppeteer' || account.status === 'created' || !account.verificationSubmitted || account.id !== state.active?.id;
   if (!$('details').open) $('details').showModal();
 }
 $('closeDetails').onclick = () => {selected = null; $('detailJson').textContent = ''; $('details').close();};
@@ -88,6 +89,7 @@ $('export').onclick = async () => {
 };
 $('restore').onclick = async () => {try {await api('/api/session/' + selected.id + '/restore', {}); $('details').close(); await refresh(); tab('create');} catch(error) {notice(error.message, true);}};
 $('retryMail').onclick = async () => {try {await api('/api/session/' + selected.id + '/complete', {}); $('details').close(); await refresh(); notice('Cloud mail usage finalized.');} catch(error) {notice(error.message, true);}};
+$('recover').onclick = async () => {try {await api('/api/session/' + selected.id + '/recover', {}); $('details').close(); await refresh(); notice('Saved completion verified. Account added to history.');} catch(error) {notice(error.message, true);}};
 $('search').oninput = renderHistory;
 async function refresh() {
   if (refreshBusy) return; refreshBusy = true;
@@ -100,7 +102,11 @@ async function refresh() {
     if (!loaded) {
       for (const country of state.countries) {const option = document.createElement('option'); option.value = country.code; option.textContent = country.name + ' (' + country.code + ')'; $('country').append(option);}
       $('fullName').value = state.settings.fullName; $('prefix').value = state.settings.usernamePrefix; $('country').value = state.settings.country;
-      $('birthday').value = state.settings.birthDate || ''; $('automatic').checked = state.settings.autoSubmit; loaded = true;
+      $('birthday').value = state.settings.birthDate || ''; $('automatic').checked = state.settings.autoSubmit;
+      const mode = state.settings.signerMode === 'puppeteer' ? 'puppeteer' : 'extension';
+      if ($('signerExt')) $('signerExt').checked = mode === 'extension';
+      if ($('signerPup')) $('signerPup').checked = mode === 'puppeteer';
+      loaded = true;
     }
     $('password').placeholder = state.settings.passwordSaved ? 'Saved securely — leave blank to keep' : 'Enter account password';
     const active = state.active;
@@ -111,7 +117,9 @@ async function refresh() {
       const connection = document.createElement('p'); connection.className = 'hint'; connection.textContent = 'Browser exit: ' + active.creationLocation.ip + ' · ' + active.creationLocation.country;
       $('activeState').append(stage, identity, connection);
     } else $('activeState').textContent = 'No signup running. Your next account starts here.';
-    $('park').hidden = !active; $('resume').hidden = !active; $('start').disabled = !!active || !helper || busy; $('resume').disabled = !helper || busy;
+    const signerMode = (document.querySelector('input[name="signerMode"]:checked') || {}).value || state.settings.signerMode || 'extension';
+    const needsHelper = signerMode === 'extension';
+    $('park').hidden = !active; $('resume').hidden = !active; $('start').disabled = !!active || busy || (needsHelper && !helper); $('resume').disabled = busy || (needsHelper && !helper);
     renderHistory();
   } catch (error) {notice(error.message, true);} finally {refreshBusy = false;}
 }
@@ -122,8 +130,9 @@ async function connect() {
   await refresh();
 }
 async function save() {
+  const signerMode = (document.querySelector('input[name="signerMode"]:checked') || {}).value || 'extension';
   await api('/api/settings', {password: $('password').value, birthDate: $('birthday').value, fullName: $('fullName').value,
-    usernamePrefix: $('prefix').value, country: $('country').value, autoSubmit: $('automatic').checked});
+    usernamePrefix: $('prefix').value, country: $('country').value, autoSubmit: $('automatic').checked, signerMode});
   $('password').value = ''; $('settingsSaved').textContent = 'Settings saved in your encrypted local vault.';
 }
 $('settingsForm').onsubmit = async event => {event.preventDefault(); try {await save(); await refresh(); notice('Settings saved.');} catch(error) {notice(error.message,true);}};
@@ -131,8 +140,20 @@ $('togglePassword').onclick = () => {const show = $('password').type === 'passwo
 $('testProxy').onclick = async () => {const button = $('testProxy'); button.disabled = true; notice('Testing the selected proxy…'); try {const result = await api('/api/proxy/prepare', {country: $('country').value}); notice('Verified ' + result.proxy.location.country + ' · ' + result.proxy.location.ip + ' · ' + result.proxy.location.city + '. No inbox reserved.');} catch(error) {notice(error.message,true);} finally {button.disabled=false;}};
 async function run(type) {
   if (busy) return; busy = true; $('start').disabled = true; $('resume').disabled = true;
-  try {if (type === 'start') await save(); notice('Checking the private browser and proxy before reserving an inbox…'); const result = await extension(type); if (!result?.ok) throw Error(result?.error || 'Could not start signup'); notice('Signup opened in its private window. Progress and history update here.');}
-  catch(error) {notice(error.message,true);} finally {busy = false; await refresh();}
+  try {
+    if (type === 'start') await save();
+    const mode = (document.querySelector('input[name="signerMode"]:checked') || {}).value || 'extension';
+    if (mode === 'puppeteer' && type === 'start') {
+      notice('Launching anti-detect Chromium. The signup window opens in its own profile; progress updates here.');
+      const result = await api('/api/signer/start', {country: $('country').value});
+      if (!result?.ok) throw Error(result?.error || 'Could not start anti-detect signer');
+    } else {
+      notice('Checking the private browser and proxy before reserving an inbox…');
+      const result = await extension(type);
+      if (!result?.ok) throw Error(result?.error || 'Could not start signup');
+      notice('Signup opened in its private window. Progress and history update here.');
+    }
+  } catch(error) {notice(error.message,true);} finally {busy = false; await refresh();}
 }
 $('start').onclick = () => run('start'); $('resume').onclick = () => run('resume'); $('connect').onclick = connect;
 $('park').onclick = async () => {try {await api('/api/session/' + state.active.id + '/park', {}); notice('Signup set aside. Its identity and inbox are preserved. Close its private window before starting another.'); await refresh();} catch(error) {notice(error.message,true);}};

@@ -1,0 +1,13 @@
+{
+  "name": "instagram-signup",
+  "version": "0.2.0",
+  "description": "Local Instagram Studio: Outlook-verified signup with optional anti-detect Chromium signer (per-identity fingerprint rotation, humanized interaction, proxy-only WebRTC).",
+  "private": true,
+  "engines": {"node": ">=18"},
+  "scripts": {
+    "install-chromium": "npx rebrowser-playwright install chromium"
+  },
+  "dependencies": {
+    "rebrowser-playwright": "^1.52.0"
+  }
+}

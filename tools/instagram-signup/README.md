@@ -21,3 +21,10 @@ Local APIs require a random per-process token. Host and Origin checks reject cro
 Tests: `node --test tests/instagramSignup.test.js`.
 
 Native Chromium driver checks: run `node tests/fixtures/instagram-signup-driver-server.cjs` and open `http://127.0.0.1:4194/`. These use dummy identities and local fixtures, without external requests or mail reservations.
+
+
+### Signer completion and recovery
+
+The Puppeteer signer saves its chosen username and display name before filling the form. After submitting the email confirmation, it recognizes the matching account on the signed-in home feed or its own editable profile. Generic feed wording or a home URL alone does not count as completion.
+
+If an older signer timed out after a successful confirmation, open the active attempt in Account History and choose **Check saved completion**. Recovery checks that identity's private post-confirmation captures for matching account evidence, retains the original observed completion time, saves the account and credentials in the encrypted vault, then finalizes the existing cloud mailbox reservation. A cloud outage leaves the completed account saved with a retryable mail-pending flag. Recovery neither creates another account nor proves a fresh sign-in. If matching evidence is unavailable, it preserves the attempt for inspection.

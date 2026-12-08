@@ -33,6 +33,11 @@
             <div class="field-row"><div><label for="password">Password</label><div class="password-wrap"><input id="password" type="password" autocomplete="new-password" minlength="8" maxlength="128"><button type="button" id="togglePassword" aria-label="Show entered password">Show</button></div></div><div><label for="birthday">Birthday</label><input id="birthday" type="date" required></div></div>
             <label for="country">Signup country</label><select id="country"></select>
             <label class="check"><input id="automatic" type="checkbox" checked><span>Automatically fill and submit signup forms<small>Uses the password and birthday saved above. Visual or phone checks pause for you.</small></span></label>
+            <fieldset class="signer-mode">
+              <legend>Signer</legend>
+              <label class="radio"><input type="radio" name="signerMode" id="signerExt" value="extension"><span>Extension helper<small>Your Chrome Steam Testing profile drives signup.</small></span></label>
+              <label class="radio"><input type="radio" name="signerMode" id="signerPup" value="puppeteer"><span>Puppeteer anti-detect<small>Fresh Chromium per account, rotated fingerprint, humanized interaction. No extension needed.</small></span></label>
+            </fieldset>
             <div class="actions"><button class="secondary" type="submit">Save settings</button><button class="text-button" id="testProxy" type="button">Test selected proxy ↗</button></div>
             <p id="settingsSaved" class="hint"></p>
           </form>
@@ -49,6 +54,6 @@
     <footer>Passwords stay in the encrypted vault on this Mac. IPs and locations are recorded from the verified browser connection.</footer>
   </main>
 </div>
-<dialog id="details"><div class="dialog-head"><div><span class="eyebrow">ACCOUNT RECORD</span><h2 id="detailTitle"></h2></div><button id="closeDetails" class="close" aria-label="Close account details">×</button></div><div id="detailSummary"></div><div class="actions"><button id="reveal" class="secondary">Reveal password</button><button id="export" class="secondary">Download account JSON</button><button id="restore" class="secondary" hidden>Restore signup</button><button id="retryMail" class="secondary" hidden>Retry mail finalization</button></div><pre id="detailJson"></pre></dialog>
+<dialog id="details"><div class="dialog-head"><div><span class="eyebrow">ACCOUNT RECORD</span><h2 id="detailTitle"></h2></div><button id="closeDetails" class="close" aria-label="Close account details">×</button></div><div id="detailSummary"></div><div class="actions"><button id="reveal" class="secondary">Reveal password</button><button id="export" class="secondary">Download account JSON</button><button id="restore" class="secondary" hidden>Restore signup</button><button id="retryMail" class="secondary" hidden>Retry mail finalization</button><button id="recover" class="secondary" hidden>Check saved completion</button></div><pre id="detailJson"></pre></dialog>
 <script src="/ui.js"></script>
 </body></html>

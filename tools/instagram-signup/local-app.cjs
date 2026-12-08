@@ -6,10 +6,11 @@ const os = require('os');
 const {LocalVault} = require('../epic-signup/local-vault.cjs');
 const {prepareProxy, browserLocation, countries, cleanCountry} = require('../steam-signup/regions.cjs');
 const {createMail} = require('./mail.cjs');
+const {savedCompletion} = require('./completion.cjs');
 
 const PORT = 4114;
 const DEFAULT_DIR = path.join(os.homedir(), 'Library', 'Application Support', 'InstagramAccountGenerator');
-const STAGES = new Set(['reserved', 'opening', 'filling', 'ready', 'submitted', 'verification', 'confirming',
+const STAGES = new Set(['reserved', 'opening', 'filling', 'ready', 'submitted', 'verification', 'confirming', 'debug-capture',
   'challenge', 'phone-required', 'needs-action', 'checking-profile', 'failed', 'created', 'interrupted', 'mail-unavailable']);
 function validSettings(value, previous = {}) {
   const password = value.password || previous.password;
@@ -22,7 +23,8 @@ function validSettings(value, previous = {}) {
   if (!fullName || fullName.length > 64) throw Error('Enter a name of 1–64 characters');
   const prefix = String(value.usernamePrefix || 'akari.studio').toLowerCase().replace(/[^a-z0-9_.]/g, '').slice(0, 21).replace(/\.+/g, '.').replace(/^\.|\.$/g, '');
   if (!prefix) throw Error('Enter a username prefix');
-  return {password, birthDate, fullName, usernamePrefix: prefix, country: cleanCountry(value.country || 'US'), autoSubmit: value.autoSubmit === true};
+  const mode = value.signerMode === 'puppeteer' ? 'puppeteer' : 'extension';
+  return {password, birthDate, fullName, usernamePrefix: prefix, country: cleanCountry(value.country || 'US'), autoSubmit: value.autoSubmit === true, signerMode: mode};
 }
 function publicSession(session) {
   const {password, proxy, ...value} = session;
@@ -33,12 +35,14 @@ function event(session, stage) {
   session.events ||= [];
   if (session.events.at(-1)?.stage !== stage) session.events.push({stage, at: session.updatedAt});
 }
-function createApp({dataDir = DEFAULT_DIR, port = PORT, mail = createMail(), prepare = prepareProxy} = {}) {
+function createApp({dataDir = DEFAULT_DIR, port = PORT, mail = createMail(), prepare = prepareProxy, signer} = {}) {
   const vault = new LocalVault(dataDir), app = express(), tickets = new Map();
   const token = crypto.randomBytes(32).toString('base64url');
   let starting = false, preparing = false, statusCache = null, statusAt = 0;
   const finishing = new Set();
-  vault.data.settings ||= {fullName: 'Akari Studio', usernamePrefix: 'akari.studio', country: 'US', autoSubmit: true};
+  vault.data.settings ||= {fullName: 'Akari Studio', usernamePrefix: 'akari.studio', country: 'US', autoSubmit: true, signerMode: 'extension'};
+  if (!vault.data.settings.signerMode) vault.data.settings.signerMode = 'extension';
+  const puppeteerRuns = new Map();
   const origins = new Set(['http://127.0.0.1:' + port, 'http://localhost:' + port]);
   const active = () => vault.data.sessions.find(session => !['created', 'parked'].includes(session.status));
   const find = id => vault.data.sessions.find(s => s.id === id) || vault.data.accounts.find(s => s.id === id);
@@ -138,6 +142,94 @@ function createApp({dataDir = DEFAULT_DIR, port = PORT, mail = createMail(), pre
       res.json({ok: true, session});
     } catch (error) {next(error);} finally {starting = false;}
   });
+  app.post('/api/signer/start', auth, async (req, res, next) => {
+    if (starting || active()) return res.status(409).json({ok: false, error: 'Resume or set aside the existing signup first'});
+    starting = true;
+    try {
+      const settings = validSettings(vault.data.settings);
+      if (settings.signerMode !== 'puppeteer') throw Object.assign(Error('Switch signer mode to Puppeteer first'), {input: true});
+      const country = cleanCountry(req.body.country || settings.country);
+      const proxy = await prepare(country);
+      const location = {ip: proxy.host, country, city: '', region: '', kind: 'proxy', source: 'cloud-proxy-exit', verifiedAt: new Date().toISOString()};
+      const session = {id: crypto.randomUUID(), email: null, username: settings.usernamePrefix + '_' + crypto.randomBytes(3).toString('hex'),
+        password: settings.password, birthDate: settings.birthDate, fullName: settings.fullName, autoSubmit: settings.autoSubmit,
+        requestedCountry: settings.country, proxy, creationLocation: location, proxyHistory: [{...location, kind: 'start'}],
+        status: 'allocating', stage: 'reserved', createdAt: new Date().toISOString(), events: [], emailVerified: false,
+        completionEvidence: null, mailPending: false, source: 'instagram-puppeteer'};
+      vault.data.sessions.push(session); event(session, 'reserved'); vault.save();
+      try {
+        const picked = await mail.reserve();
+        session.email = typeof picked === 'string' ? picked : picked.email;
+        session.mailboxChecks = typeof picked === 'string' ? [] : picked.rejected;
+        session.status = 'reserved';
+      } catch (error) {
+        if (error.reservedEmail) session.email = error.reservedEmail;
+        if (error.mailboxChecks) session.mailboxChecks = error.mailboxChecks;
+        session.allocationUncertain = true; event(session, 'needs-action'); vault.save(); throw error;
+      }
+      vault.save(); statusAt = 0;
+      const runSigner = signer || require('./puppeteer-signer.cjs').runSigner;
+      const pollCode = async (identity, {timeout = 120_000} = {}) => {
+        const deadline = Date.now() + timeout;
+        while (Date.now() < deadline) {
+          try {const r = await mail.verify(identity); const code = typeof r === 'string' ? r : r?.code; if (code) return code;}
+          catch (error) {if (error.code === 'EXPIRED_MAIL_GRANT') throw error;}
+          await new Promise(r => setTimeout(r, 3000));
+        }
+        return null;
+      };
+      puppeteerRuns.set(session.id, {startedAt: Date.now()});
+      (async () => {
+        try {
+          const outcome = await runSigner({identity: session, proxy, country, dataDir,
+            mail: {pollCode},
+            callbacks: {
+              onStage: (name, extra = {}) => {
+                if (!STAGES.has(name)) return;
+                if (extra.username) session.username = extra.username;
+                if (extra.fullName) session.fullName = extra.fullName;
+                if (extra.fingerprintSeed) session.fingerprintSeed = extra.fingerprintSeed;
+                if (extra.signerTimezone || extra.timezone) session.signerTimezone = extra.signerTimezone || extra.timezone;
+                if (extra.signerChromeVersion || extra.chromeVersion) session.signerChromeVersion = extra.signerChromeVersion || extra.chromeVersion;
+                if (extra.phase) session.signerPhase = extra.phase;
+                if (extra.diagnosticUrl) session.diagnosticUrl = String(extra.diagnosticUrl).slice(0, 400);
+                if (extra.diagnosticBody) session.diagnosticBody = String(extra.diagnosticBody).slice(0, 1200);
+                if (extra.diagnosticScreenshot) session.diagnosticScreenshot = String(extra.diagnosticScreenshot).slice(0, 400);
+                if (extra.error) session.lastSignerError = String(extra.error).slice(0, 600);
+                if (name === 'confirming') session.verificationSubmitted = true;
+                event(session, name);
+                if (name === 'created') {
+                  session.status = 'created'; session.emailVerified = true; session.completedAt = new Date().toISOString();
+                  session.completionEvidence = {source: extra.source || 'instagram-own-profile', username: session.username, observedAt: session.completedAt};
+                  session.mailPending = true;
+                  delete session.proxy;
+                  if (!vault.data.accounts.some(x => x.id === session.id)) vault.data.accounts.push(structuredClone(session));
+                }
+                vault.save();
+              },
+            },
+          });
+          if (outcome?.finalStage === 'created' && session.mailPending) {
+            try {await mail.complete(session); session.mailPending = false; const account = vault.data.accounts.find(v => v.id === session.id); if (account) account.mailPending = false; vault.save(); statusAt = 0;}
+            catch {}
+          }
+        } catch (error) {
+          session.lastSignerError = String(error.message || error).slice(0, 400);
+          if (!['created', 'challenge', 'phone-required'].includes(session.stage)) event(session, 'failed');
+          vault.save();
+        } finally {puppeteerRuns.delete(session.id);}
+      })().catch(() => {});
+      res.json({ok: true, session});
+    } catch (error) {next(error);} finally {starting = false;}
+  });
+  app.post('/api/signer/cancel', auth, (req, res) => {
+    const session = active();
+    if (!session || session.source !== 'instagram-puppeteer') return res.sendStatus(409);
+    puppeteerRuns.delete(session.id);
+    session.status = 'parked'; event(session, 'interrupted'); vault.save();
+    res.json({ok: true});
+  });
+  app.get('/api/signer/running', auth, (_req, res) => res.json({ok: true, running: [...puppeteerRuns.keys()]}));
   app.post('/api/session/:id/park', auth, (req, res) => {
     const session = active();
     if (starting || !session || session.id !== req.params.id || finishing.has(session.id)) return res.sendStatus(409);
@@ -179,6 +271,29 @@ function createApp({dataDir = DEFAULT_DIR, port = PORT, mail = createMail(), pre
     if (account) account.mailPending = false;
     vault.save(); statusAt = 0;
   }
+  app.post('/api/session/:id/recover', auth, async (req, res, next) => {
+    const session = find(req.params.id);
+    if (!session || session.source !== 'instagram-puppeteer' || starting || finishing.has(session.id) || puppeteerRuns.has(session.id)) return res.sendStatus(409);
+    if (session.status !== 'created' && session !== active()) return res.sendStatus(409);
+    finishing.add(session.id);
+    try {
+      if (session.status !== 'created') {
+        const {signerIdentity} = require('./puppeteer-signer.cjs');
+        const identity = signerIdentity(session);
+        const evidence = savedCompletion(dataDir, session, identity);
+        if (!evidence) return res.status(409).json({ok: false, error: 'No matching saved completion evidence. Keep this signup for inspection.'});
+        if (session.username !== identity.username) session.requestedUsername = session.username;
+        Object.assign(session, identity, {status: 'created', emailVerified: true, completedAt: evidence.observedAt,
+          completionEvidence: evidence, mailPending: true});
+        event(session, 'created');
+        delete session.proxy;
+        if (!vault.data.accounts.some(value => value.id === session.id)) vault.data.accounts.push(structuredClone(session));
+        vault.save();
+      }
+      if (session.mailPending) await finalize(session);
+      res.json({ok: true});
+    } catch (error) {next(error);} finally {finishing.delete(session.id);}
+  });
   app.post('/api/session/:id/complete', auth, async (req, res, next) => {
     const session = find(req.params.id);
     if (!session || finishing.has(session.id)) return res.sendStatus(409);

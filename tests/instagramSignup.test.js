@@ -3,6 +3,7 @@ const fs = require('fs'), os = require('os'), path = require('path'), http = req
 const {createApp, validSettings} = require('../tools/instagram-signup/local-app.cjs');
 const {LocalVault} = require('../tools/epic-signup/local-vault.cjs');
 const {confirmationCode, createMail, expiredGrant} = require('../tools/instagram-signup/mail.cjs');
+const {completionEvidence} = require('../tools/instagram-signup/completion.cjs');
 const SETTINGS = {password:'test-only-password', birthDate:'2001-04-05', fullName:'Test Studio', usernamePrefix:'test.studio', country:'US', autoSubmit:true};
 const PROXY = {host:'rp.scrapegw.com', port:6060, scheme:'http', username:'test-user', password:'proxy-test-secret',
   location:{ip:'203.0.113.12', country:'US', city:'Example'}, expiresAt:new Date(Date.now()+600000).toISOString()};
@@ -37,6 +38,61 @@ test('saved settings validate dates and keep an encrypted saved password when le
   assert.throws(()=>validSettings({...SETTINGS,birthDate:'2099-01-01'}),/birthday/);
   assert.throws(()=>validSettings({...SETTINGS,password:'tiny'}),/password/);
   assert.throws(()=>validSettings({...SETTINGS,country:'ZZ'}));
+});
+test('completion requires confirmed email and the expected signed-in identity, not generic feed words', () => {
+  const proof = {url:'https://www.instagram.com/', username:'example.person', fullName:'Example Person',
+    body:'example.person\nExample Person\nSwitch\nSuggested for you\nMessages', verificationSubmitted:true};
+  assert.equal(completionEvidence(proof).source, 'instagram-home-feed');
+  for (const change of [{verificationSubmitted:false}, {username:'someone.else'}, {fullName:'Someone Else'},
+    {body:'Suggested for you\nSee all\nSwitch\nMessages'}, {url:'https://www.instagram.com/accounts/suspended/'},
+    {url:'https://www.instagram.com.attacker.test/'}, {url:'https://www.instagram.com/accounts/emailsignup/'},
+    {body:proof.body+'\nConfirm you’re human'}]) assert.equal(completionEvidence({...proof,...change}),null);
+  assert.equal(completionEvidence({...proof,url:'https://www.instagram.com/example.person/',body:'example.person\nEdit profile'}).source,'instagram-own-profile');
+  assert.equal(completionEvidence({...proof,url:'https://www.instagram.com/someone.else/'}),null);
+  assert.equal(completionEvidence({...proof,url:'https://www.instagram.com/accounts/edit/',body:'Edit profile'}),null);
+});
+test('saved completion recovers the actual signer username and saves credentials before retryable cloud finalization', async t => {
+  let completed=0;
+  const h=await harness(t,{mail:{status:async()=>({authority:'cloud'}),complete:async session=>{
+    completed++; assert.equal(session.username,'leowalker.50'); if(completed===1)throw Error('offline');
+  }}});
+  const session={...SETTINGS,id:'00000000-0000-4000-8000-000000000001',username:'example_abc123',fullName:'Example Person',email:'held@example.test',
+    source:'instagram-puppeteer',status:'reserved',stage:'debug-capture',createdAt:'2026-12-08T06:41:59.554Z',verificationSubmitted:true,proxy:PROXY};
+  h.vault.data.sessions.push(session); h.vault.save();
+  const directory=path.join(h.directory,'profiles',session.id,'diagnostic');fs.mkdirSync(directory,{recursive:true});
+  const capture={url:'https://www.instagram.com/',ts:'2026-12-08T06:43:19.636Z',bodyText:'leowalker.50\nExample Person\nSwitch\nSuggested for you\nMessages'};
+  const route='/api/session/'+session.id+'/recover';
+  assert.equal((await h.request(route,{})).status,409); assert.equal(h.vault.data.accounts.length,0);
+  fs.writeFileSync(path.join(directory,'post-confirm-1000.json'),JSON.stringify({...capture,bodyText:'wrong.person\nExample Person\nSwitch\nMessages'}));
+  assert.equal((await h.request(route,{})).status,409); assert.equal(h.vault.data.accounts.length,0);
+  fs.writeFileSync(path.join(directory,'post-confirm-2000.json'),JSON.stringify(capture));
+  assert.equal((await h.request(route,{}, {'X-Local-Token':'bad'})).status,403);
+  assert.equal((await h.request(route,{})).status,503);
+  const account=new LocalVault(h.directory).data.accounts[0];
+  assert.equal(account.username,'leowalker.50');assert.equal(account.requestedUsername,'example_abc123');assert.equal(account.password,SETTINGS.password);
+  assert.equal(account.status,'created');assert.equal(account.mailPending,true);assert.equal(account.proxy,undefined);
+  assert.equal(account.completedAt,capture.ts);assert.equal(account.completionEvidence.observedAt,capture.ts);
+  assert.equal((await h.request(route,{})).status,200);assert.equal(completed,2);
+  assert.equal(h.vault.data.accounts.length,1);assert.equal(h.vault.data.accounts[0].mailPending,false);
+  const state=(await h.request('/api/state')).data;
+  assert.equal(state.active,null);assert.equal(state.history.length,1);assert.equal(state.history[0].username,'leowalker.50');assert.equal(state.history[0].password,undefined);
+});
+test('signer persists its chosen identity before completion and automatically saves a completed account',async t=>{
+  let observedEarly=false, completed=0;
+  const h=await harness(t,{mail:{status:async()=>({authority:'cloud'}),reserve:async()=>({email:'test@example.test'}),
+    complete:async s=>{assert.equal(s.username,'actual.person');completed++;}},signer:async({callbacks})=>{
+      callbacks.onStage('opening',{username:'actual.person',fullName:'Actual Person'});
+      observedEarly=h.vault.data.sessions[0].username==='actual.person';
+      callbacks.onStage('confirming');callbacks.onStage('created',{username:'actual.person',source:'instagram-home-feed'});
+      return {finalStage:'created'};
+    }});
+  await h.request('/api/settings',{...SETTINGS,signerMode:'puppeteer'});
+  assert.equal((await h.request('/api/signer/start',{})).status,200);
+  for(let i=0;i<30 && !completed;i++)await new Promise(r=>setTimeout(r,10));
+  assert.equal(observedEarly,true);assert.equal(completed,1);
+  const account=new LocalVault(h.directory).data.accounts[0];
+  assert.equal(account.username,'actual.person');assert.equal(account.fullName,'Actual Person');assert.equal(account.password,SETTINGS.password);
+  assert.equal(account.completionEvidence.source,'instagram-home-feed');assert.equal(account.mailPending,false);
 });
 test('mail preflight skips only a proven expired grant and reads the replacement before returning it',async t=>{
   let picks=0, reads=0, marked=0;
