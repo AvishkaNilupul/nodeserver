@@ -10,7 +10,7 @@ const {createMail} = require('./mail.cjs');
 const PORT = 4114;
 const DEFAULT_DIR = path.join(os.homedir(), 'Library', 'Application Support', 'InstagramAccountGenerator');
 const STAGES = new Set(['reserved', 'opening', 'filling', 'ready', 'submitted', 'verification', 'confirming',
-  'challenge', 'phone-required', 'needs-action', 'checking-profile', 'failed', 'created', 'interrupted']);
+  'challenge', 'phone-required', 'needs-action', 'checking-profile', 'failed', 'created', 'interrupted', 'mail-unavailable']);
 function validSettings(value, previous = {}) {
   const password = value.password || previous.password;
   if (typeof password !== 'string' || password.length < 8 || password.length > 128) throw Error('Enter a password of 8–128 characters');
@@ -110,8 +110,17 @@ function createApp({dataDir = DEFAULT_DIR, port = PORT, mail = createMail(), pre
         completionEvidence: null, mailPending: false, source: 'instagram-extension'};
       // Save the identity before returning it to a browser. Interrupted work keeps this same inbox.
       vault.data.sessions.push(session); event(session, 'reserved'); vault.save();
-      try {session.email = await mail.reserve(); session.status = 'reserved';}
-      catch (error) {session.allocationUncertain = true; event(session, 'needs-action'); vault.save(); throw error;}
+      try {
+        const picked = await mail.reserve();
+        session.email = typeof picked === 'string' ? picked : picked.email;
+        session.mailboxChecks = typeof picked === 'string' ? [] : picked.rejected;
+        session.status = 'reserved';
+      }
+      catch (error) {
+        if (error.reservedEmail) session.email = error.reservedEmail;
+        if (error.mailboxChecks) session.mailboxChecks = error.mailboxChecks;
+        session.allocationUncertain = true; event(session, 'needs-action'); vault.save(); throw error;
+      }
       vault.save(); statusAt = 0;
       res.json({ok: true, session});
     } catch (error) {next(error);} finally {starting = false;}
@@ -156,7 +165,13 @@ function createApp({dataDir = DEFAULT_DIR, port = PORT, mail = createMail(), pre
     const session = active();
     if (!session || session.id !== req.params.id) return res.sendStatus(409);
     try {const result = await mail.verify(session); res.json({ok: true, ...(result || {})});}
-    catch (error) {next(error);}
+    catch (error) {
+      if (error.code === 'EXPIRED_MAIL_GRANT') {
+        session.mailIssue = {code: 'expired-mail-grant', observedAt: new Date().toISOString()};
+        event(session, 'mail-unavailable'); vault.save();
+      }
+      next(error);
+    }
   });
   async function finalize(session) {
     await mail.complete(session); session.mailPending = false;

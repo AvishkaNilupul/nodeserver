@@ -1,10 +1,17 @@
 const $ = id => document.getElementById(id);
-const token = document.querySelector('meta[name="local-token"]').content;
+let token = document.querySelector('meta[name="local-token"]').content;
 let state, helper = false, busy = false, selected = null, revealed = false, loaded = false, refreshBusy = false, historySignature = null;
 async function api(path, body) {
-  const response = await fetch(path, {method: body === undefined ? 'GET' : 'POST',
+  const request = () => fetch(path, {method: body === undefined ? 'GET' : 'POST',
     headers: {'X-Local-Token': token, 'Content-Type': 'application/json'}, body: body === undefined ? undefined : JSON.stringify(body)});
-  const data = await response.json();
+  let response = await request();
+  if (response.status === 403) {
+    const page = await fetch('/');
+    const replacement = (await page.text()).match(/name="local-token" content="([A-Za-z0-9_-]{43})"/)?.[1];
+    if (!page.ok || !replacement) throw Error('Reload this page to reconnect to the local service. Saved work is preserved.');
+    token = replacement; response = await request();
+  }
+  const data = await response.json().catch(() => ({ok:false,error:'Local service unavailable. Keep this signup and reconnect.'}));
   if (!response.ok || !data.ok) throw Error(data.error || 'The local service could not finish this operation');
   return data;
 }
@@ -31,7 +38,7 @@ function tab(name) {
 }
 for (const button of document.querySelectorAll('[data-tab]')) button.onclick = () => tab(button.dataset.tab);
 const date = value => value ? new Date(value).toLocaleString([], {dateStyle: 'medium', timeStyle: 'short'}) : 'Not recorded';
-const stages = {'reserved':'Inbox reserved','opening':'Opening Instagram','filling':'Filling saved details','ready':'Waiting for manual Submit','submitted':'Signup submitted','verification':'Waiting for Outlook code','confirming':'Confirming email','challenge':'Complete the visual check in the private window','phone-required':'Phone verification needs your input','needs-action':'Check the private window','checking-profile':'Verifying the signed-in profile','failed':'Needs attention','created':'Account created','interrupted':'Window closed — resume this signup'};
+const stages = {'reserved':'Inbox reserved','opening':'Opening Instagram','filling':'Filling saved details','ready':'Waiting for manual Submit','submitted':'Signup submitted','verification':'Waiting for Outlook code','confirming':'Confirming email','challenge':'Complete the visual check in the private window','phone-required':'Phone verification needs your input','needs-action':'Check the private window','checking-profile':'Verifying the signed-in profile','failed':'Needs attention','created':'Account created','interrupted':'Window closed — resume this signup','mail-unavailable':'Outlook access expired — email confirmation is blocked'};
 function renderHistory() {
   const term = $('search').value.trim().toLowerCase();
   const rows = (state?.history || []).filter(s => [s.username, s.email, s.creationLocation?.ip, s.status].join(' ').toLowerCase().includes(term));

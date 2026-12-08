@@ -2,7 +2,7 @@ const test = require('node:test'), assert = require('node:assert/strict');
 const fs = require('fs'), os = require('os'), path = require('path'), http = require('http'), vm = require('vm');
 const {createApp, validSettings} = require('../tools/instagram-signup/local-app.cjs');
 const {LocalVault} = require('../tools/epic-signup/local-vault.cjs');
-const {confirmationCode} = require('../tools/instagram-signup/mail.cjs');
+const {confirmationCode, createMail, expiredGrant} = require('../tools/instagram-signup/mail.cjs');
 const SETTINGS = {password:'test-only-password', birthDate:'2001-04-05', fullName:'Test Studio', usernamePrefix:'test.studio', country:'US', autoSubmit:true};
 const PROXY = {host:'rp.scrapegw.com', port:6060, scheme:'http', username:'test-user', password:'proxy-test-secret',
   location:{ip:'203.0.113.12', country:'US', city:'Example'}, expiresAt:new Date(Date.now()+600000).toISOString()};
@@ -37,6 +37,32 @@ test('saved settings validate dates and keep an encrypted saved password when le
   assert.throws(()=>validSettings({...SETTINGS,birthDate:'2099-01-01'}),/birthday/);
   assert.throws(()=>validSettings({...SETTINGS,password:'tiny'}),/password/);
   assert.throws(()=>validSettings({...SETTINGS,country:'ZZ'}));
+});
+test('mail preflight skips only a proven expired grant and reads the replacement before returning it',async t=>{
+  let picks=0, reads=0, marked=0;
+  const server=http.createServer((req,res)=>{
+    let body='';req.on('data',c=>body+=c);req.on('end',()=>{
+      res.setHeader('Content-Type','application/json');
+      if(req.url==='/api/pool/capabilities')return res.end(JSON.stringify({authority:'cloud'}));
+      if(req.url==='/api/pool/pick')return res.end(JSON.stringify({ok:true,email:++picks===1?'expired@example.test':'healthy@example.test'}));
+      if(req.url.includes('/read?')){reads++;return res.end(JSON.stringify(req.url.includes('expired')?{ok:false,error:'AADSTS70000: grant is expired. The user must sign in again.'}:{ok:true,messages:[]}));}
+      if(req.url==='/api/pool/release'){const data=JSON.parse(body);assert.equal(data.status,'fail');assert.equal(data.for,'instagram');marked++;return res.end('{"ok":true}');}
+      res.writeHead(404);res.end('{}');
+    });
+  }).listen(0,'127.0.0.1');await new Promise(r=>server.once('listening',r));t.after(()=>server.close());
+  const result=await createMail('http://127.0.0.1:'+server.address().port).reserve();
+  assert.equal(result.email,'healthy@example.test');assert.equal(result.rejected[0].reason,'expired-mail-grant');
+  assert.equal(picks,2);assert.equal(reads,2);assert.equal(marked,1);
+  assert.equal(expiredGrant('AADSTS70000: scope consent missing'),false);
+  assert.equal(expiredGrant('Server temporarily unavailable'),false);
+});
+test('expired mail during verification preserves the active attempt and records its actual blocker',async t=>{
+  const h=await harness(t,{mail:{status:async()=>({authority:'cloud'}),reserve:async()=>'test@outlook.com',verify:async()=>{const error=Error('expired');error.code='EXPIRED_MAIL_GRANT';throw error;}}});
+  await h.request('/api/settings',SETTINGS);const {session}=(await h.request('/api/start',await h.ticket())).data;
+  assert.equal((await h.request('/api/session/'+session.id+'/verification',{})).status,503);
+  assert.equal(h.vault.data.sessions[0].mailIssue.code,'expired-mail-grant');
+  assert.equal(h.vault.data.sessions[0].stage,'mail-unavailable');
+  assert.equal(h.vault.data.accounts.length,0);
 });
 test('signup validates browser proof before atomic mail allocation and resumes the same identity',async t=>{
   let picks=0, finishes=0;
@@ -82,6 +108,12 @@ test('an ambiguous mail-allocation failure blocks another reservation across ser
   assert.equal((await h.request('/api/start',await h.ticket())).status,409);assert.equal(picks,1);
   assert.equal((await h.request('/api/resume',await h.ticket())).status,409);
   assert.equal(new LocalVault(h.directory).data.sessions[0].allocationUncertain,true);
+});
+test('a known reserved inbox is retained when its subsequent readability check fails',async t=>{
+  const h=await harness(t,{mail:{status:async()=>({authority:'cloud'}),reserve:async()=>{throw Object.assign(Error('read offline'),{reservedEmail:'held@example.test',mailboxChecks:[]});}}});
+  await h.request('/api/settings',SETTINGS);assert.equal((await h.request('/api/start',await h.ticket())).status,503);
+  assert.equal(h.vault.data.sessions[0].email,'held@example.test');assert.equal(h.vault.data.sessions[0].allocationUncertain,true);
+  assert.equal((await h.request('/api/start',await h.ticket())).status,409);
 });
 test('interrupted history is preserved and restoration cannot overtake another active signup',async t=>{
   let picks=0;

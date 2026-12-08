@@ -1,4 +1,5 @@
 const axios = require('axios');
+const expiredGrant = value => /AADSTS(?:70000|700082|700084|50173)/i.test(String(value || '')) && /expired|revoked|sign in again/i.test(String(value || ''));
 
 function confirmationCode(messages, since, now = Date.now()) {
   const cutoff = Math.max(Date.parse(since), now - 20 * 60 * 1000);
@@ -36,13 +37,31 @@ function createMail(base = 'http://127.0.0.1:3999') {
     },
     async reserve() {
       await authority();
-      const {data} = await http.post('/api/pool/pick', {for: 'instagram'});
-      if (!data.ok || !/^[^@\s]+@[^@\s]+$/.test(data.email || '')) throw Error('No eligible Outlook inbox');
-      return data.email;
+      const rejected = [];
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const {data} = await http.post('/api/pool/pick', {for: 'instagram'});
+        if (!data.ok || !/^[^@\s]+@[^@\s]+$/.test(data.email || '')) throw Error('No eligible Outlook inbox');
+        let read;
+        try {({data: read} = await http.post('/api/accounts/' + encodeURIComponent(data.email) + '/read?top=1', {}));}
+        catch {throw Object.assign(Error('Reserved inbox preflight could not finish'), {reservedEmail: data.email, mailboxChecks: rejected});}
+        if (read.ok) return {email: data.email, rejected};
+        if (!expiredGrant(read.error)) throw Object.assign(Error('Cloud Outlook could not verify the reserved inbox'), {reservedEmail: data.email, mailboxChecks: rejected});
+        let marked;
+        try {({data: marked} = await http.post('/api/pool/release', {email: data.email, for: 'instagram', status: 'fail',
+          detail: 'Mailbox preflight rejected an expired Microsoft mail grant before Instagram signup', extra: {mailUnreadable: true, reason: 'expired-mail-grant'}}));}
+        catch {throw Object.assign(Error('Mailbox verdict could not be finalized'), {reservedEmail: data.email, mailboxChecks: rejected});}
+        if (!marked.ok) throw Object.assign(Error('Could not retain the unavailable mailbox verdict'), {reservedEmail: data.email, mailboxChecks: rejected});
+        rejected.push({email: data.email, reason: 'expired-mail-grant', checkedAt: new Date().toISOString()});
+      }
+      throw Object.assign(Error('Three Outlook inboxes failed mailbox preflight; stop and reconcile their mail grants'), {mailboxChecks: rejected});
     },
     async verify(session) {
       const {data} = await http.post('/api/accounts/' + encodeURIComponent(session.email) + '/read?top=15', {});
-      if (!data.ok) throw Error('Cloud Outlook could not read the reserved inbox');
+      if (!data.ok) {
+        const error = Error('Cloud Outlook could not read the reserved inbox');
+        if (expiredGrant(data.error)) error.code = 'EXPIRED_MAIL_GRANT';
+        throw error;
+      }
       return confirmationCode(data.messages, session.createdAt);
     },
     async complete(session) {
@@ -54,4 +73,4 @@ function createMail(base = 'http://127.0.0.1:3999') {
   };
 }
 
-module.exports = {createMail, confirmationCode};
+module.exports = {createMail, confirmationCode, expiredGrant};
