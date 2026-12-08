@@ -82,6 +82,12 @@ const DECAY_MIN_GAP = Number(process.env.BOT_DECAY_MIN_GAP) || 10; // ignore tin
 const DECAY_MIN_UPTIME_MS =
   Number(process.env.BOT_DECAY_MIN_UPTIME_MS) || 60 * 60 * 1000; // settle before judging
 const DECAY_ACTION = (process.env.BOT_DECAY_ACTION || "alert").toLowerCase(); // "alert" | "restart"
+const HOUR_MS = 60 * 60 * 1000;
+const PAID_SILENT_ENABLED = process.env.BOT_PAID_SILENT_DISABLED !== "1";
+const PAID_SILENT_ACTION = process.env.BOT_PAID_SILENT_ACTION || "alert";
+const PAID_SILENT_MIN_UPTIME_MS = Number(process.env.BOT_PAID_SILENT_MIN_UPTIME_MS) || 6 * HOUR_MS;
+const PAID_SILENT_MIN_COVERAGE_MS = Number(process.env.BOT_PAID_SILENT_MIN_COVERAGE_MS) || 5 * HOUR_MS;
+const PAID_SILENT_COOLDOWN_MS = Number(process.env.BOT_PAID_SILENT_COOLDOWN_MS) || 6 * HOUR_MS;
 // Only the native (botctl) path still pulls a capped tail; docker hosts count
 // distinct accounts ON the host over the whole window (see LOG_SCAN_AWK).
 const DECAY_LOG_CAP = 2000;
@@ -174,6 +180,7 @@ const state = {
 const tracked = new Map();
 // `${hostId}:${container}` -> decay tracking entry (last counts + cooldown)
 const decayTracked = new Map();
+const paidSilentTracked = new Map();
 // `${hostId}:${container}` -> GQL parse-error tracking entry
 const parseTracked = new Map();
 // `${hostId}:${farm}` -> watch-credit tracking entry (farm = "farm" | "noclaim")
@@ -356,7 +363,7 @@ function fileForContainer(container) {
 // Count enabled watch-seats in a config's TwitchUsers. "Enabled !== false"
 // mirrors botFactory.usedSeats: an account occupies a thread unless explicitly
 // switched off (a disabled account has Enabled:false; anything else counts).
-function countEnabled(configText) {
+function enabledSeats(configText) {
   const data = JSON.parse(configText);
   const users =
     data &&
@@ -364,7 +371,11 @@ function countEnabled(configText) {
     Array.isArray(data.TwitchSettings.TwitchUsers)
       ? data.TwitchSettings.TwitchUsers
       : [];
-  return users.filter((u) => u && u.Enabled !== false).length;
+  return users.filter((u) => u && u.Enabled !== false);
+}
+
+function countEnabled(configText) {
+  return enabledSeats(configText).length;
 }
 
 // Distinct account usernames that appear in a log blob. TwitchDropsBot prefixes
@@ -478,6 +489,7 @@ const LOG_SCAN_AWK = [
   '  print "CREDIT|" (ws + 0) "|" (wg + 0) "|" nw',
   '  for (k in jp) print "JPATH|" jp[k] "|" k',
   '  for (k in sc) print "SHAPE|" k',
+  '  for (k in u) print "USER|" k',
   "}",
 ].join("\n");
 
@@ -513,6 +525,7 @@ function parseLogScan(stdout) {
         startedAt: st || "",
         first: "",
         active: 0,
+        users: [],
         jsonErrors: 0,
         jsonPaths: [],
         shapes: [],
@@ -530,6 +543,7 @@ function parseLogScan(stdout) {
     const [kind, a, ...rest] = line.split("|");
     if (kind === "FIRST") cur.first = a || "";
     else if (kind === "USERS") cur.active = Number(a) || 0;
+    else if (kind === "USER" && a) cur.users.push(a.toLowerCase());
     else if (kind === "JSON") cur.jsonErrors = Number(a) || 0;
     else if (kind === "CREDIT") {
       cur.watchedSec = Number(a) || 0;
@@ -748,7 +762,165 @@ async function creditScanNoClaim(host, states, now) {
 
 // --- thread-decay scan ----------------------------------------------------
 
-async function checkDecay(host, container, psState, now, { scan, configText } = {}) {
+// farmHandover stamps the buyer's end date on each individual order account.
+// The operator holder also parks unsold stock, so only a delivered, unexpired
+// order seat qualifies there. For direct renters both windows must be live:
+// accessStart/accessEnd (renters.js) and farmUntil/farmEndedAt (renterExpiry).
+// Null bounds are open. The config is authoritative for the enabled threads.
+async function livePaidLogins(hostId, now) {
+  const FarmServiceOrder = require("../models/FarmServiceOrder");
+  const Renter = require("../models/Renter");
+  const RenterAccount = require("../models/RenterAccount");
+  const { OPERATOR_HOLDER_USERNAME } = require("./renters");
+  const at = new Date(now);
+  const liveOrderSeat = { "accounts.farmUntil": { $gt: at } };
+  // One aggregate per Docker host. Only projected plain objects cross the wire.
+  const rows = await FarmServiceOrder.aggregate([
+    { $match: { state: "delivered", ...liveOrderSeat } },
+    { $unwind: "$accounts" },
+    { $match: liveOrderSeat },
+    { $project: { _id: 0, login: "$accounts.login", market: 1, orderId: 1 } },
+    { $unionWith: {
+      coll: Renter.collection.name,
+      pipeline: [
+        { $match: {
+          usernameLower: { $ne: OPERATOR_HOLDER_USERNAME },
+          status: "active", botStoppedAt: null,
+          $and: [
+            { $or: [{ accessStart: null }, { accessStart: { $lte: at } }] },
+            { $or: [{ accessEnd: null }, { accessEnd: { $gt: at } }] },
+          ],
+        } },
+        { $lookup: {
+          from: RenterAccount.collection.name, localField: "_id", foreignField: "renter",
+          pipeline: [
+            { $match: {
+              host: hostId, farmEndedAt: null,
+              $or: [{ farmUntil: null }, { farmUntil: { $gt: at } }],
+            } },
+            { $project: { _id: 0, login: 1 } },
+          ],
+          as: "seats",
+        } },
+        { $unwind: "$seats" },
+        { $project: { _id: 0, login: "$seats.login", leaseId: "$_id" } },
+      ],
+    } },
+  ]);
+  const paid = new Map();
+  for (const row of rows) {
+    const login = String(row.login || "").trim().toLowerCase();
+    if (!login || (row.leaseId && paid.has(login))) continue;
+    paid.set(login, {
+      source: row.leaseId ? "Direct lease" : (row.market || "eldorado") + " order",
+      id: String(row.leaseId || row.orderId).slice(0, 8),
+    });
+  }
+  return paid;
+}
+
+function lowerLogins(logins) {
+  return new Set(Array.from(logins, (s) => String(s || "").trim().toLowerCase()).filter(Boolean));
+}
+
+function paidSilentVerdict({
+  enabledLogins, activeUsers, paidLogins, uptimeMs, coverageMs, state = {}, now,
+  mode = PAID_SILENT_ACTION,
+}) {
+  const none = (reason) => ({ action: "none", silent: [], reason });
+  if (!Number.isFinite(uptimeMs) || uptimeMs < PAID_SILENT_MIN_UPTIME_MS) return none("uptime");
+  if (!Number.isFinite(coverageMs) || coverageMs < PAID_SILENT_MIN_COVERAGE_MS) return none("coverage");
+  // StartedAt covers restarts by other tools as well as either monitor path.
+  if (uptimeMs < PAID_SILENT_COOLDOWN_MS ||
+      (state.lastRestartAt != null && now - state.lastRestartAt < PAID_SILENT_COOLDOWN_MS)) {
+    return none("cooldown");
+  }
+  const active = lowerLogins(activeUsers);
+  const paid = lowerLogins(paidLogins);
+  const silent = [...lowerLogins(enabledLogins)].filter((s) => paid.has(s) && !active.has(s)).sort();
+  if (!silent.length) return none("healthy");
+
+  const restarted = new Set(state.restartedLogins);
+  if (silent.some((s) => restarted.has(s))) {
+    const reminded = state.lastPersistentAlertAt != null && now - state.lastPersistentAlertAt < 24 * HOUR_MS;
+    return { action: reminded ? "none" : "alert", silent, reason: "still silent after restart" };
+  }
+  if (mode === "restart") return { action: "restart", silent, reason: "paid threads silent" };
+  const action = state.lastAlertAt != null && now - state.lastAlertAt < REMINDER_MS ? "none" : "alert";
+  return { action, silent, reason: "alert-only mode" };
+}
+
+function paidSilentMessage(host, container, silent, paid, outcome) {
+  const count = silent.length;
+  const head = host.label + "/" + container + " — " + count + " paid account" + (count === 1 ? "" : "s") +
+    " silent in " + DECAY_WINDOW + ". " + outcome + ". Drop progress is kept by Twitch.";
+  const sources = new Map();
+  for (const login of silent) {
+    const { source, id } = paid.get(login);
+    if (!sources.has(source)) sources.set(source, []);
+    sources.get(source).push({ login: /^[a-z0-9_]+$/.test(login) ? login : "[invalid login]", id });
+  }
+  function format(includeLogins) {
+    const lines = [head];
+    for (const [source, accounts] of sources) {
+      const refs = accounts.map(({ login, id }) => includeLogins ? login + " (" + id + ")" : id);
+      lines.push(source + " — " + refs.join(", "));
+    }
+    return lines.join("\n");
+  }
+  const detail = format(true);
+  // For a full farm keep every account's order reference in one Telegram.
+  return detail.length <= 4096 ? detail : format(false);
+}
+
+async function checkPaidSilent(host, container, seats, scan, paid, now) {
+  const k = key(host.id, container);
+  const entry = paidSilentTracked.get(k) || {};
+  const verdict = paidSilentVerdict({
+    enabledLogins: seats.filter((u) => u.Enabled === true).map((u) => u.Login),
+    activeUsers: scan.users, paidLogins: paid.keys(),
+    uptimeMs: now - Date.parse(scan.startedAt + "Z"), coverageMs: logCoverageMs(scan, now),
+    state: entry, now,
+  });
+  const { silent, reason } = verdict;
+  if (reason === "healthy") {
+    delete entry.restartedLogins;
+    delete entry.lastAlertAt;
+  }
+  // Retire individual restart latches only on a conclusive judgment. A
+  // recovered login can then warrant a fresh restart if it dies again later.
+  if (silent.length && entry.restartedLogins) {
+    entry.restartedLogins = entry.restartedLogins.filter((s) => silent.includes(s));
+  }
+  if (verdict.action === "none") return;
+  paidSilentTracked.set(k, entry);
+  let action = verdict.action;
+  let outcome = "Alert only";
+  if (action === "restart") {
+    try {
+      await hosts.dockerContainer(host, "restart", container);
+      entry.lastRestartAt = now;
+      entry.restartedLogins = silent;
+      outcome = "Container restarted";
+    } catch {
+      action = "alert";
+      outcome = "Container restart failed";
+    }
+  } else if (reason === "still silent after restart") {
+    entry.lastPersistentAlertAt = now;
+    outcome = "Still silent after a restart, probably a dead token or a config problem";
+  } else {
+    entry.lastAlertAt = now;
+  }
+  const detail = paidSilentMessage(host, container, silent, paid, outcome);
+  logEvent({
+    category: "bots", action: "paid_silent_" + action, actor: "healthMonitor",
+    severity: action === "restart" ? "warn" : "error", host: host.id, container, detail,
+  });
+  await sendTelegram(detail).catch(() => {});
+}
+
+async function checkDecay(host, container, psState, now, { scan, seats } = {}) {
   const k = key(host.id, container);
 
   // Settle guard: skip freshly (re)started containers. Their logs don't yet
@@ -762,7 +934,7 @@ async function checkDecay(host, container, psState, now, { scan, configText } = 
   try {
     const file = fileForContainer(container);
     if (!file) return;
-    enabled = countEnabled(configText != null ? configText : await hosts.readFile(host, file));
+    enabled = seats ? seats.length : countEnabled(await hosts.readFile(host, file));
   } catch {
     return; // missing / unreadable / unparseable config — no decay signal
   }
@@ -850,6 +1022,7 @@ async function checkDecay(host, container, psState, now, { scan, configText } = 
             container +
             "."),
     ).catch(() => {});
+    return restarted;
   } else {
     logEvent({
       category: "bots",
@@ -891,7 +1064,11 @@ async function decayScanHost(host, now) {
       if (k.startsWith(host.id + ":") && !seen.has(k)) m.delete(k);
     }
   }
-  if (CREDIT_ENABLED && host.runtime !== "native") {
+  const prefix = host.id + ":";
+  for (const k of paidSilentTracked.keys()) {
+    if (k.startsWith(prefix) && !Object.hasOwn(states, k.slice(prefix.length))) paidSilentTracked.delete(k);
+  }
+  if (DECAY_ENABLED && CREDIT_ENABLED && host.runtime !== "native") {
     await creditScanNoClaim(host, states, now).catch(() => {});
   }
   if (!running.length) {
@@ -899,6 +1076,7 @@ async function decayScanHost(host, now) {
     return;
   }
   if (host.runtime === "native") {
+    if (!DECAY_ENABLED) return;
     for (const container of running) {
       await checkDecay(host, container, states[container], now).catch(() => {});
     }
@@ -920,20 +1098,40 @@ async function decayScanHost(host, now) {
   } catch {
     return; // log scan failed — not a decay or parse signal
   }
+  let paid;
+  if (PAID_SILENT_ENABLED) {
+    try {
+      paid = await livePaidLogins(host.id, now);
+    } catch {
+      console.error("[botHealthMonitor] paid window lookup failed for " + host.id);
+    }
+  }
   const shapes = [];
   for (const container of running) {
     const scan = scans[container];
     if (!scan) continue;
-    await checkParseErrors(host, container, scan, now).catch(() => {});
-    for (const text of scan.shapes) shapes.push({ container, text });
-    const f = configs[fileForContainer(container)];
-    await checkDecay(host, container, states[container], now, {
-      scan,
-      configText: f && f.ok ? f.text : null,
-    }).catch(() => {});
+    if (DECAY_ENABLED) {
+      await checkParseErrors(host, container, scan, now).catch(() => {});
+      for (const text of scan.shapes) shapes.push({ container, text });
+    }
+    const file = fileForContainer(container);
+    const f = configs[file];
+    let seats;
+    try {
+      seats = enabledSeats(f && f.ok ? f.text : await hosts.readFile(host, file));
+    } catch {
+      continue;
+    }
+    if (DECAY_ENABLED) {
+      const restarted = await checkDecay(host, container, states[container], now, { scan, seats }).catch(() => false);
+      if (restarted) continue;
+    }
+    if (paid && scan.users.length === scan.active) {
+      await checkPaidSilent(host, container, seats, scan, paid, now);
+    }
   }
   if (shapes.length) await alertNewShapes(host, shapes).catch(() => {});
-  if (CREDIT_ENABLED) {
+  if (DECAY_ENABLED && CREDIT_ENABLED) {
     await checkCredit(host, "farm", sumCredit(running.map((c) => scans[c])), now).catch(() => {});
   }
 }
@@ -1252,7 +1450,7 @@ async function tick() {
     // Thread-decay pass runs on its own slower cadence (a 6h-window log pull
     // per container is heavier than the silence tail, and decay is a
     // slow-moving signal), independent of the per-tick silence/crash checks.
-    if (DECAY_ENABLED && now - state.lastDecayAt >= DECAY_INTERVAL_MS) {
+    if ((DECAY_ENABLED || PAID_SILENT_ENABLED) && now - state.lastDecayAt >= DECAY_INTERVAL_MS) {
       state.lastDecayAt = now;
       try {
         for (const h of hosts.listHosts()) {
@@ -1399,6 +1597,7 @@ module.exports = {
   countEnabled,
   countActiveUsernames,
   isDecayed,
+  paidSilentVerdict,
   parseUptimeMs,
   isOldBuildLog,
   isFarmBot,
