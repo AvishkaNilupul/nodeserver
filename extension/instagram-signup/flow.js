@@ -25,11 +25,19 @@
       if (!option) return false;
       fill(control, option.value); return control.value === option.value;
     }
-    const text = label(control).toLowerCase();
-    if (new RegExp('(?:^|\\s)' + String(target).toLowerCase() + '(?:$|\\s)').test(text)) return true;
+    // Floating labels and selected values can be adjacent text nodes with no
+    // whitespace ("MonthApril", "Day21"). Compare the value, not word boundaries.
+    const selected = (control.textContent || '').replace(/\s+/g, ' ').trim()
+      .replace(/^(?:select\s+)?(?:month|day|year)\s*/i, '').trim().toLowerCase();
+    if (selected === String(target).toLowerCase()) {
+      if (control.getAttribute('aria-expanded') === 'true') {control.click(); return false;}
+      return true;
+    }
     const option = [...document.querySelectorAll('[role="option"],[role="listbox"] [data-value]')]
       .find(element => visible(element) && (element.textContent.trim().toLowerCase() === String(target).toLowerCase() || element.getAttribute('data-value') === String(target)));
-    if (option) option.click(); else if (!document.querySelector('[role="listbox"]')) control.click();
+    // Instagram keeps all three lists mounted while closed. A hidden list must
+    // not prevent opening the next birthday control.
+    if (option) option.click(); else if (![...document.querySelectorAll('[role="listbox"]')].some(visible)) control.click();
     return false;
   }
   function create({document, identity, verified = false}) {
