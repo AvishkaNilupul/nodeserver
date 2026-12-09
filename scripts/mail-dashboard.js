@@ -173,6 +173,9 @@ function extractCodes(text) {
 
 // Purposes that take an inbox nothing else uses and keep it to themselves.
 const EXCLUSIVE_PURPOSES = new Set(["epic", "steam", "riot"]);
+// Owner decision 2026-12-09: Instagram may share an existing exclusive inbox.
+// Keep every existing usage/reservation, including buyer-linked inboxes.
+const SHARED_PURPOSES = new Set(["instagram"]);
 
 // ----- the HTML -----
 
@@ -262,6 +265,7 @@ const PAGE = `<!doctype html>
 <script>
 const state = {}; // email -> { status, lastCheck, msgs, err, open }
 const exclusivePurposes = new Set(${JSON.stringify([...EXCLUSIVE_PURPOSES])});
+const sharedPurposes = new Set(${JSON.stringify([...SHARED_PURPOSES])});
 
 async function load() {
   const res = await fetch('api/accounts');
@@ -295,7 +299,7 @@ function buildPoolSummary(accounts, purposes) {
       const row = a.uses || {};
       if (row[p]) return false;
       const owner = Object.keys(row).find(key => row[key] && row[key].exclusive);
-      if (owner && owner !== p) return false;
+      if (owner && owner !== p && !sharedPurposes.has(p)) return false;
       if (exclusivePurposes.has(p) && Object.keys(row).some(key => row[key])) return false;
       return true;
     }).length;
@@ -534,7 +538,7 @@ app.post("/api/epic/proxy", async (req, res) => {
 app.get("/api/pool/capabilities", (_req, res) => {
   let proxyConfigured = false;
   try { proxyConfigured = !!require("../utils/epicLocalProxy").readProxy(); } catch {}
-  res.json({ ok: true, authority: "cloud", proxyConfigured, exclusivePurposes: [...EXCLUSIVE_PURPOSES] });
+  res.json({ ok: true, authority: "cloud", proxyConfigured, exclusivePurposes: [...EXCLUSIVE_PURPOSES], sharedPurposes: [...SHARED_PURPOSES] });
 });
 
 app.post("/api/pool/pick", (req, res) => {
@@ -546,13 +550,14 @@ app.post("/api/pool/pick", (req, res) => {
   // Epic accounts get an inbox NOTHING else uses, and keep it to themselves:
   // the buyer of an Epic account may be handed the whole mailbox, so it must
   // never also be a SOOP (or any other) account's email. Every other purpose
-  // skips inboxes another purpose holds exclusively. (2026-10-29, owner.)
+  // skips inboxes another purpose holds exclusively, except the owner-approved
+  // Instagram sharing policy. Existing stamps are never cleared by sharing.
   const exclusive = EXCLUSIVE_PURPOSES.has(forPurpose);
   const free = accounts.find((a) => {
     const row = usage[a.email.toLowerCase()] || {};
     if (row[forPurpose]) return false;
     const owner = Object.keys(row).find((p) => row[p] && row[p].exclusive);
-    if (owner && owner !== forPurpose) return false;
+    if (owner && owner !== forPurpose && !SHARED_PURPOSES.has(forPurpose)) return false;
     if (exclusive && Object.keys(row).some((p) => row[p])) return false;
     return true;
   });
