@@ -35,13 +35,15 @@ function createApp({dataDir=DEFAULT_DIR,port=PORT,provider=commons,makerFetch=fe
  app.get('/api/autopost',auth,(_q,r)=>r.json({ok:true,autopost:scheduler.status()}));
  app.post('/api/autopost/check',auth,async(q,r,next)=>{try{r.json({ok:true,autopost:await scheduler.reconcile(q.body.accountId)})}catch(e){next(e)}});
  app.post('/api/autopost',auth,async(q,r,next)=>{try{r.json({ok:true,autopost:await scheduler.configure(q.body)})}catch(e){next(e)}});
- let avatarPool=[],avatarPage=0;
+ let avatarPool=[],avatarPage=0;const avatarRejected=new Set();
  const {createPictureWorker}=require('./profile-pictures.cjs');
  const pictures=createPictureWorker({file:path.join(dataDir,'profile-pictures.json'),accounts,
   check:async a=>{const result=await maker('/api/accounts/'+encodeURIComponent(a.id)+'/api-connect',{});if(result.identity?.username!==a.username||result.identity.backend!=='http')throw Error('Account identity mismatch');return result.profile?.profilePhoto?.present;},
-  photo:async()=>{const used=new Set(pictures.status().entries.map(a=>a.photoId));let selected;
-   for(let attempt=0;attempt<4&&!selected;attempt++){selected=avatarPool.find(p=>!used.has(p.id));if(!selected){const themes=['forest','coast','mountain','garden'];const result=await provider.search(themes[avatarPage%themes.length]+' incategory:"CC-Zero"',Math.floor(avatarPage/themes.length)*24);avatarPage++;avatarPool=result.photos.filter(p=>/^(CC0(?: 1\.0)?|Public domain)$/i.test(p.license)&&!/(painting|drawing|illustration|sketch|generated|midjourney|stable diffusion|portrait)/i.test(p.title+' '+(p.description||'')));selected=avatarPool.find(p=>!used.has(p.id));}}
-   if(!selected)throw Error('No suitable unused public-domain picture found');let stored=library.photos.find(p=>p.id===selected.id);if(!stored){const bytes=await provider.download(selected);fs.writeFileSync(path.join(dataDir,selected.id+'.jpg'),bytes,{mode:0o600});stored={...selected,purpose:'profile-picture',savedAt:new Date().toISOString(),size:bytes.length};library.photos.unshift(stored);persist()}return stored;
+  photo:async()=>{const used=new Set(pictures.status().entries.map(a=>a.photoId));
+   for(let attempt=0;attempt<8;attempt++){let selected=avatarPool.find(p=>!used.has(p.id)&&!avatarRejected.has(p.id));if(!selected){const themes=['forest','coast','mountain','garden'];const result=await provider.search(themes[avatarPage%themes.length]+' incategory:"CC-Zero"',Math.floor(avatarPage/themes.length)*24);avatarPage++;avatarPool=result.photos.filter(p=>/^(CC0(?: 1\.0)?|Public domain)$/i.test(p.license)&&!/(painting|drawing|illustration|sketch|generated|midjourney|stable diffusion|portrait|wood samples)/i.test(p.title+' '+(p.description||'')));selected=avatarPool.find(p=>!used.has(p.id)&&!avatarRejected.has(p.id));}if(!selected)continue;
+    let stored=library.photos.find(p=>p.id===selected.id);if(stored)return stored;
+    try{const bytes=await provider.download(selected);fs.writeFileSync(path.join(dataDir,selected.id+'.jpg'),bytes,{mode:0o600});stored={...selected,purpose:'profile-picture',savedAt:new Date().toISOString(),size:bytes.length};library.photos.unshift(stored);persist();return stored;}catch(error){avatarRejected.add(selected.id);if(error.response?.status===429)await new Promise(r=>setTimeout(r,2000));}
+   }throw Error('No suitable downloadable public-domain picture found');
   },
   apply:async(a,p)=>{const result=await maker('/api/accounts/'+encodeURIComponent(a.id)+'/actions',{action:'photo-if-missing',key:a.key,imageBase64:fs.readFileSync(path.join(dataDir,p.id+'.jpg')).toString('base64')});return result.operation;}
  });
