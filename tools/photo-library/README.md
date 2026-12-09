@@ -29,7 +29,8 @@ session token; saved images are fetched as authenticated blobs. Root HTML contai
 the local token so the UI can use these APIs, as in the existing local Studio.
 
 Publication goes through the existing authenticated Studio action route, requiring
-a saved created HTTP account. Nothing posts automatically. The durable local
+a saved created HTTP account. Manual publication requires a deliberate click. Automatic publication runs only when
+the owner enables Auto posting. The durable local
 operation key and content hash prevent duplicate submissions; unresolved writes
 block further publications for that account until checked in Instagram Studio.
 Identical completed content returns its existing result. No automatic retry is made
