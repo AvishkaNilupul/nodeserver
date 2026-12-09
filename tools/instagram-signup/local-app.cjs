@@ -70,7 +70,7 @@ function createApp({dataDir = DEFAULT_DIR, port = PORT, mail = createMail(), pre
   if (typeof vault.data.settings.saveCookies !== 'boolean') vault.data.settings.saveCookies = true;
   const puppeteerRuns = new Map();
   const origins = new Set(['http://127.0.0.1:' + port, 'http://localhost:' + port]);
-  const active = () => vault.data.sessions.find(session => !['created', 'parked', 'dead'].includes(session.status));
+  const active = () => vault.data.sessions.find(session => !['created', 'parked', 'dead', 'suspended'].includes(session.status));
   const find = id => vault.data.sessions.find(s => s.id === id) || vault.data.accounts.find(s => s.id === id);
   async function saveCompletionCookies(session, storageState) {
     if (session.saveCookies === false) session.cookieSave = {status:'disabled'};

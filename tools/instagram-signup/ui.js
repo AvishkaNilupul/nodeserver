@@ -46,14 +46,16 @@ function renderHistory() {
   const history = state?.history || [];
   const createdCount = history.filter(s => s.status === 'created').length;
   $('createdHistoryCount').textContent = createdCount;
-  $('asideHistoryCount').textContent = history.length - createdCount;
-  $('historyDescription').textContent = historyFilter === 'created' ? 'Successfully created accounts, with their saved details.' : 'Set-aside signups, unfinished attempts and accounts marked dead.';
-  const rows = history.filter(s => (historyFilter === 'created' ? s.status === 'created' : s.status !== 'created') && [s.username, s.email, s.creationLocation?.ip, s.status].join(' ').toLowerCase().includes(term));
+  const suspendedCount=history.filter(s=>s.status==='suspended').length;
+  $('suspendedHistoryCount').textContent=suspendedCount;
+  $('asideHistoryCount').textContent = history.length - createdCount - suspendedCount;
+  $('historyDescription').textContent = historyFilter === 'suspended' ? 'Accounts confirmed suspended by Instagram. Excluded from live actions and automatic posting.' : historyFilter === 'created' ? 'Live accounts, with their saved details.' : 'Set-aside signups, unfinished attempts and accounts marked dead.';
+  const rows = history.filter(s => (historyFilter === 'created' ? s.status === 'created' : historyFilter === 'suspended' ? s.status === 'suspended' : !['created','suspended'].includes(s.status)) && [s.username, s.email, s.creationLocation?.ip, s.status].join(' ').toLowerCase().includes(term));
   const signature = JSON.stringify([historyFilter, term, rows]);
   if (signature === historySignature) return;
   historySignature = signature;
   const container = $('historyTable'); container.replaceChildren();
-  if (!rows.length) {const empty = document.createElement('p'); empty.className = 'empty'; empty.textContent = term ? 'No accounts match that search in this group.' : historyFilter === 'created' ? 'Your first completed account will appear here.' : 'No set-aside or dead accounts.'; container.append(empty); return;}
+  if (!rows.length) {const empty = document.createElement('p'); empty.className = 'empty'; empty.textContent = term ? 'No accounts match that search in this group.' : historyFilter === 'suspended' ? 'No accounts marked suspended.' : historyFilter === 'created' ? 'Your first completed account will appear here.' : 'No set-aside or dead accounts.'; container.append(empty); return;}
   const table = document.createElement('table'), head = document.createElement('thead'), header = document.createElement('tr');
   for (const title of ['Account', 'Status', 'Signup connection', 'Created', '']) {const th = document.createElement('th'); th.textContent = title; header.append(th);} head.append(header); table.append(head);
   const body = document.createElement('tbody');
@@ -61,7 +63,7 @@ function renderHistory() {
     const tr = document.createElement('tr');
     const identity = document.createElement('td'), name = document.createElement('span'), email = document.createElement('span');
     name.className = 'account-name'; name.textContent = row.username; email.className = 'sub'; email.textContent = row.email; identity.append(name, email);
-    const status = document.createElement('td'), badge = document.createElement('span'); badge.className = 'badge ' + (row.status === 'created' ? 'created' : 'pending'); badge.textContent = row.status === 'dead' ? 'Dead' : row.mailPending ? 'Created · mail pending' : row.status === 'created' ? 'Created' : row.status === 'parked' ? 'Set aside' : ['failed','needs-action','mail-unavailable'].includes(row.stage) ? 'Creation failed' : row.stage === 'challenge' ? 'Verification required' : stages[row.stage] || row.status; status.append(badge);
+    const status = document.createElement('td'), badge = document.createElement('span'); badge.className = 'badge ' + (row.status === 'created' ? 'created' : row.status === 'suspended' ? 'suspended' : 'pending'); badge.textContent = row.status === 'suspended' ? 'Suspended' : row.status === 'dead' ? 'Dead' : row.mailPending ? 'Created · mail pending' : row.status === 'created' ? 'Created' : row.status === 'parked' ? 'Set aside' : ['failed','needs-action','mail-unavailable'].includes(row.stage) ? 'Creation failed' : row.stage === 'challenge' ? 'Verification required' : stages[row.stage] || row.status; status.append(badge);
     const connection = document.createElement('td'), ip = document.createElement('span'), place = document.createElement('span'); ip.textContent = row.creationLocation?.ip || 'Not recorded'; place.className = 'sub'; place.textContent = [row.creationLocation?.city, row.creationLocation?.country].filter(Boolean).join(', '); connection.append(ip, place);
     const created = document.createElement('td'); created.textContent = date(row.completedAt || row.createdAt);
     const action = document.createElement('td'), details = document.createElement('button'); details.className = 'text-button'; details.textContent = row.status === 'created' && row.apiSession?.backend === 'http' && row.apiSession.saved !== false ? 'Manage account ↗' : 'View details ↗'; details.onclick = () => showDetails(row); action.append(details);
@@ -72,10 +74,10 @@ function renderHistory() {
 function showDetails(account) {
   selected = account; revealed = false;
   $('detailTitle').textContent = account.username;
-  $('detailSummary').textContent = account.email + ' · ' + (account.status === 'dead' ? 'Dead · ' + (account.deadReason || 'Retired locally') : account.status === 'created' ? 'Created ' + date(account.completedAt) : stages[account.stage] || account.status);
+  $('detailSummary').textContent = account.email + ' · ' + (account.status === 'suspended' ? 'Suspended · ' + (account.suspendedReason || 'Instagram suspension confirmed') : account.status === 'dead' ? 'Dead · ' + (account.deadReason || 'Retired locally') : account.status === 'created' ? 'Created ' + date(account.completedAt) : stages[account.stage] || account.status);
   const saved = account.apiSession;
   $('apiSessionSummary').textContent = saved ? (saved.serviceConfigured === false ? 'Login cookies saved · encrypted · ' + date(saved.savedAt) + (saved.backend === 'http' ? ' · Account actions ready over HTTP.' : ' · API service not configured yet.') : 'API session saved' + (saved.backend === 'http' ? ' · HTTP only · no browser' : '') + ' · encrypted cookies · ' + date(saved.savedAt) + ' · ' + saved.apiUrl) : account.cookieSave?.status === 'failed' ? account.cookieSave.error : 'No login cookies saved for this account.';
-  $('apiConnect').hidden = !saved || (saved.serviceConfigured === false && saved.backend !== 'http');
+  $('apiConnect').hidden = account.status !== 'created' || !saved || (saved.serviceConfigured === false && saved.backend !== 'http');
   $('detailJson').textContent = JSON.stringify({...account, password: '•••••••• (encrypted locally)'}, null, 2);
   $('reveal').textContent = 'Reveal password'; $('restore').hidden = account.status !== 'parked'; $('retryMail').hidden = !account.mailPending;
   $('recover').hidden = account.source !== 'instagram-puppeteer' || account.status === 'created' || !account.verificationSubmitted || account.id !== state.active?.id;

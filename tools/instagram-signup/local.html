@@ -18,7 +18,7 @@
   <main>
     <header><div class="eyebrow">YOUR ACCOUNT WORKSPACE</div><div class="header-row"><h1 id="title">Create an account</h1><span class="local-pill">LOCAL · 4114</span></div><p id="subtitle">One place for signup, verification and every account you create.</p></header>
     <div class="stats">
-      <div class="stat"><span>Created accounts</span><strong id="createdCount">—</strong><small>Saved in your local vault</small></div>
+      <div class="stat"><span>Live accounts</span><strong id="createdCount">—</strong><small>Saved in your local vault</small></div>
       <div class="stat"><span>Outlook inboxes</span><strong id="mailCount">—</strong><small id="mailState">Checking cloud connection…</small></div>
       <div class="stat"><span>Browser helper</span><strong class="word" id="helperState">Checking</strong><small id="helperDetail">Use your Steam Testing profile</small></div>
     </div>
@@ -76,7 +76,8 @@
       </div>
       <div class="card history-card"><div class="history-heading"><div><h2>Account History</h2><p id="historyDescription">Successfully created accounts, with their saved details.</p></div><input id="search" type="search" placeholder="Search username, email or IP…" aria-label="Search account history"></div>
         <div class="history-filters" role="group" aria-label="Account groups">
-          <button type="button" class="history-filter active" data-history-filter="created" aria-pressed="true" aria-controls="historyTable">Created <b id="createdHistoryCount">0</b></button>
+          <button type="button" class="history-filter active" data-history-filter="created" aria-pressed="true" aria-controls="historyTable">Live <b id="createdHistoryCount">0</b></button>
+          <button type="button" class="history-filter" data-history-filter="suspended" aria-pressed="false" aria-controls="historyTable">Suspended <b id="suspendedHistoryCount">0</b></button>
           <button type="button" class="history-filter" data-history-filter="aside" aria-pressed="false" aria-controls="historyTable">Set aside / Dead <b id="asideHistoryCount">0</b></button>
         </div>
         <div id="historyTable" class="table-wrap"></div></div>

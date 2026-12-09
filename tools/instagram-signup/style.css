@@ -8,3 +8,5 @@
 #activeState[data-kind=created] .activity-title{color:#9ae1bd}#activeState[data-kind=failed] .activity-title,#activeState[data-kind=stopped] .activity-title{color:#f1a6bd}#activeState[data-kind=running] .activity-title::before{content:'';display:inline-block;width:12px;height:12px;border:2px solid #584766;border-top-color:#cf9aec;border-radius:50%;margin-right:9px;animation:signup-spin 1s linear infinite}@keyframes signup-spin{to{transform:rotate(360deg)}}@media(prefers-reduced-motion:reduce){#activeState[data-kind=running] .activity-title::before{animation:none}}
 
 .follow-records{margin-top:24px;border-top:1px solid var(--border);padding-top:16px}.follow-records summary{cursor:pointer;font-size:13px}.follow-history-row{display:flex;gap:12px;align-items:center;justify-content:space-between;padding:10px 0;border-top:1px solid var(--border);font-size:11px;line-height:1.7}.follow-history-row span{overflow-wrap:anywhere}
+
+.badge.suspended{background:#48212f;color:#ffb7c9}
