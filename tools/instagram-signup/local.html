@@ -44,7 +44,7 @@
         </div>
         <div class="right-column">
           <div class="card launch-card"><div class="orbit">◎</div><span class="eyebrow">READY WHEN YOU ARE</span><h2>From inbox to Instagram.</h2><p>We check the private connection, pick an Outlook inbox, fill your details, verify the email and save the completed account.</p><button id="start" class="primary" disabled>Start signup <span>↗</span></button><button id="resume" class="secondary wide" hidden>Resume existing signup</button><button id="connect" class="text-button">Reconnect browser helper</button><p class="hint">Starting automatic signup submits the required Instagram terms with your saved details. One account runs at a time.</p></div>
-          <div class="card progress-card"><h2>Current activity</h2><div id="activeState" class="empty-small">No signup running. Your next account starts here.</div><div class="actions"><button id="park" class="text-button" hidden>Set aside this signup</button></div></div>
+          <div class="card progress-card"><h2>Current activity</h2><div id="activeState" class="empty-small" role="status" aria-live="polite" aria-atomic="true">No signup running. Your next account starts here.</div><div class="actions"><button id="park" class="text-button" hidden>Set aside this signup</button></div></div>
         </div>
       </div>
     </section>
@@ -102,5 +102,6 @@
   <a id="actionPostLink" class="text-button" target="_blank" rel="noopener noreferrer" hidden>View published post ↗</a>
   <button id="checkActionResult" type="button" class="secondary" hidden>Check operation result</button>
 </section><details class="raw-account"><summary>Saved account details</summary><pre id="detailJson"></pre></details></dialog>
+<script src="/signup-progress.js"></script>
 <script src="/ui.js"></script>
 </body></html>

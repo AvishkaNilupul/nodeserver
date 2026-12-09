@@ -58,7 +58,7 @@ function createApp({dataDir = DEFAULT_DIR, port = PORT, mail = createMail(), pre
   prepareDirect = () => require('../instagram-api/proxy.cjs').prepareDirectConnection(), signer, apiSessionRoot} = {}) {
   const vault = new LocalVault(dataDir), app = express(), tickets = new Map();
   const token = crypto.randomBytes(32).toString('base64url');
-  let starting = false, preparing = false, statusCache = null, statusAt = 0;
+  let starting = false, preparing = false, statusCache = null, statusAt = 0, signupStartError = null;
   const finishing = new Set();
   const batches = new Map();
   const busyAccounts = new Set();
@@ -106,7 +106,7 @@ function createApp({dataDir = DEFAULT_DIR, port = PORT, mail = createMail(), pre
   };
   app.get('/health', (_req, res) => res.json({ok: true, service: 'instagram-signup'}));
   app.get('/', (_req, res) => res.type('html').send(fs.readFileSync(path.join(__dirname, 'local.html'), 'utf8').replace('__TOKEN__', token)));
-  for (const file of ['ui.js', 'style.css']) app.get('/' + file, (_req, res) => res.sendFile(path.join(__dirname, file)));
+  for (const file of ['ui.js', 'style.css', 'signup-progress.js']) app.get('/' + file, (_req, res) => res.sendFile(path.join(__dirname, file)));
   app.get('/api/state', auth, async (_req, res) => {
     if (Date.now() - statusAt > 15000) {
       try {statusCache = await mail.status();} catch {statusCache = {authority: 'unavailable', error: 'Cloud Outlook is unavailable'};}
@@ -117,6 +117,11 @@ function createApp({dataDir = DEFAULT_DIR, port = PORT, mail = createMail(), pre
     for (const session of vault.data.sessions) history.set(session.id, session);
     res.json({ok: true, pool: statusCache, settings, countries,
       active: active() ? publicSession(active()) : null, history: [...history.values()].map(s => ({...publicSession(s), apiSession: require('../instagram-api/session.cjs').accountSession(s, apiSessionRoot)})).reverse()});
+  });
+  app.get('/api/signup-status', auth, (_req,res) => {
+    const brief=s=>s?Object.fromEntries(['id','username','status','stage','source','signupBackend','createdAt','updatedAt','completedAt','cookieSave','lastSignerError'].map(k=>[k,s[k]])):null;
+    const latest=[...vault.data.sessions].sort((a,b)=>Date.parse(b.createdAt)-Date.parse(a.createdAt))[0];
+    res.json({ok:true,starting,startError:signupStartError,active:brief(active()),latest:brief(latest),running:[...puppeteerRuns.keys()]});
   });
   app.post('/api/settings', auth, (req, res, next) => {
     try {vault.data.settings = validSettings(req.body, vault.data.settings); vault.save(); res.json({ok: true});}
@@ -187,7 +192,7 @@ function createApp({dataDir = DEFAULT_DIR, port = PORT, mail = createMail(), pre
   });
   app.post('/api/signer/start', auth, async (req, res, next) => {
     if (starting || active()) return res.status(409).json({ok: false, error: 'Resume or set aside the existing signup first'});
-    starting = true;
+    starting = true; signupStartError = null;
     try {
       const settings = validSettings(vault.data.settings);
       if (!['puppeteer','http'].includes(settings.signerMode)) throw Object.assign(Error('Choose the browser or requests-only signup mode first'), {input: true});
@@ -284,7 +289,7 @@ function createApp({dataDir = DEFAULT_DIR, port = PORT, mail = createMail(), pre
         } finally {puppeteerRuns.delete(session.id);}
       })().catch(() => {});
       res.json({ok: true, session});
-    } catch (error) {next(error);} finally {starting = false;}
+    } catch (error) {signupStartError={at:new Date().toISOString(),message:error.input?error.message:'Signup could not start. Check the mail and proxy connection.'};next(error);} finally {starting = false;}
   });
   app.post('/api/signer/cancel', auth, (req, res) => {
     const session = active();

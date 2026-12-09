@@ -4,7 +4,7 @@ let state, helper = false, busy = false, selected = null, revealed = false, load
 let historyFilter = 'created';
 async function api(path, body) {
   const request = () => fetch(path, {method: body === undefined ? 'GET' : 'POST',
-    headers: {'X-Local-Token': token, 'Content-Type': 'application/json'}, body: body === undefined ? undefined : JSON.stringify(body)});
+    headers: {'X-Local-Token': token, 'Content-Type': 'application/json'}, signal:path==='/api/signup-status'?AbortSignal.timeout(5000):undefined, body: body === undefined ? undefined : JSON.stringify(body)});
   let response = await request();
   if (response.status === 403) {
     const page = await fetch('/');
@@ -61,7 +61,7 @@ function renderHistory() {
     const tr = document.createElement('tr');
     const identity = document.createElement('td'), name = document.createElement('span'), email = document.createElement('span');
     name.className = 'account-name'; name.textContent = row.username; email.className = 'sub'; email.textContent = row.email; identity.append(name, email);
-    const status = document.createElement('td'), badge = document.createElement('span'); badge.className = 'badge ' + (row.status === 'created' ? 'created' : 'pending'); badge.textContent = row.status === 'dead' ? 'Dead' : row.mailPending ? 'Created · mail pending' : row.status === 'created' ? 'Created' : row.status === 'parked' ? 'Set aside' : stages[row.stage] || row.status; status.append(badge);
+    const status = document.createElement('td'), badge = document.createElement('span'); badge.className = 'badge ' + (row.status === 'created' ? 'created' : 'pending'); badge.textContent = row.status === 'dead' ? 'Dead' : row.mailPending ? 'Created · mail pending' : row.status === 'created' ? 'Created' : row.status === 'parked' ? 'Set aside' : ['failed','needs-action','mail-unavailable'].includes(row.stage) ? 'Creation failed' : row.stage === 'challenge' ? 'Verification required' : stages[row.stage] || row.status; status.append(badge);
     const connection = document.createElement('td'), ip = document.createElement('span'), place = document.createElement('span'); ip.textContent = row.creationLocation?.ip || 'Not recorded'; place.className = 'sub'; place.textContent = [row.creationLocation?.city, row.creationLocation?.country].filter(Boolean).join(', '); connection.append(ip, place);
     const created = document.createElement('td'); created.textContent = date(row.completedAt || row.createdAt);
     const action = document.createElement('td'), details = document.createElement('button'); details.className = 'text-button'; details.textContent = row.status === 'created' && row.apiSession?.backend === 'http' && row.apiSession.saved !== false ? 'Manage account ↗' : 'View details ↗'; details.onclick = () => showDetails(row); action.append(details);
@@ -313,6 +313,28 @@ if ($('batchForm')) {
     finally {$('batchStop').disabled = false;}
   };
 }
+let signupSnapshot=null,signupPollBusy=false,startPending=false,startFailure=null;
+function renderSignupProgress(){
+  const snapshot=signupSnapshot||{active:state?.active,latest:state?.history?.[0],running:[]};
+  const display=SignupProgress.present({...snapshot,starting:(startPending&&!snapshot.active)||snapshot.starting,startError:startFailure||snapshot.startError});
+  const box=$('activeState');box.replaceChildren();box.dataset.kind=display.kind;
+  const title=document.createElement('div');title.className='activity-title';title.textContent=display.title;
+  const detail=document.createElement('p');detail.className='hint';detail.textContent=display.detail;box.append(title,detail);
+  if(display.username){const identity=document.createElement('div');identity.className='activity-email';identity.textContent=display.username;box.append(identity);}
+  if(display.kind==='running'){const elapsed=document.createElement('p');elapsed.className='hint';elapsed.textContent='Elapsed: '+display.elapsed+'s · Progress checks automatically';box.append(elapsed);}
+  const active=snapshot.active,mode=document.querySelector('input[name="signerMode"]:checked')?.value||state?.settings?.signerMode||'extension';
+  const running=display.kind==='running';$('start').textContent=running?'Creating account…':display.kind==='created'?'Create another account':'Start signup';
+  $('start').disabled=running||!!active||busy||(mode==='extension'&&!helper);$('start').setAttribute('aria-busy',String(running));
+  $('park').hidden=!active||startPending;$('park').disabled=!!snapshot.starting;$('park').textContent=display.kind==='failed'||display.kind==='stopped'?'Set aside this attempt':'Set aside this signup';
+  $('resume').hidden=!active||active.signupBackend==='http';$('resume').disabled=running||busy||(mode==='extension'&&!helper);$('connect').hidden=mode!=='extension';
+}
+async function refreshSignupStatus(){
+  if(signupPollBusy)return;signupPollBusy=true;
+  try{signupSnapshot=await api('/api/signup-status');renderSignupProgress();}
+  catch{if($('activeState')){$('activeState').textContent='Connection to Studio lost. Signup status is unknown; reconnect before starting again.';$('start').disabled=true;}}
+  finally{signupPollBusy=false;}
+}
+
 async function refresh() {
   if (refreshBusy) return; refreshBusy = true;
   try {
@@ -332,17 +354,7 @@ async function refresh() {
       if ($('signerHttp')) $('signerHttp').checked = mode === 'http';
       loaded = true;
     }
-    const active = state.active;
-    $('activeState').replaceChildren();
-    if (active) {
-      const stage = document.createElement('div'); stage.className = 'activity-title'; stage.textContent = stages[active.stage] || active.stage;
-      const identity = document.createElement('div'); identity.className = 'activity-email'; identity.textContent = active.username + ' · ' + active.email;
-      const connection = document.createElement('p'); connection.className = 'hint'; connection.textContent = 'Connection: ' + active.creationLocation.ip + ' · ' + active.creationLocation.country;
-      $('activeState').append(stage, identity, connection);
-    } else $('activeState').textContent = 'No signup running. Your next account starts here.';
-    const signerMode = (document.querySelector('input[name="signerMode"]:checked') || {}).value || state.settings.signerMode || 'extension';
-    const needsHelper = signerMode === 'extension';
-    $('park').hidden = !active; $('resume').hidden = !active || active.signupBackend === 'http'; $('start').disabled = !!active || busy || (needsHelper && !helper); $('resume').disabled = busy || (needsHelper && !helper);
+    await refreshSignupStatus();
     renderHistory(); updateBatchAvailableLabel();
   } catch (error) {notice(error.message, true);} finally {refreshBusy = false;}
 }
@@ -360,7 +372,7 @@ async function save() {
 $('settingsForm').onsubmit = async event => {event.preventDefault(); try {await save(); await refresh(); notice('Settings saved.');} catch(error) {notice(error.message,true);}};
 $('testProxy').onclick = async () => {const button = $('testProxy'); button.disabled = true; notice('Testing the selected proxy…'); try {const result = await api('/api/proxy/prepare', {country: $('country').value}); notice('Verified ' + result.proxy.location.country + ' · ' + result.proxy.location.ip + ' · ' + result.proxy.location.city + '. No inbox reserved.');} catch(error) {notice(error.message,true);} finally {button.disabled=false;}};
 async function run(type) {
-  if (busy) return; busy = true; $('start').disabled = true; $('resume').disabled = true;
+  if (busy) return; busy = true; startPending=true;startFailure=null;renderSignupProgress();
   try {
     if (type === 'start') await save();
     const mode = (document.querySelector('input[name="signerMode"]:checked') || {}).value || 'extension';
@@ -374,9 +386,12 @@ async function run(type) {
       if (!result?.ok) throw Error(result?.error || 'Could not start signup');
       notice('Signup opened in its private window. Progress and history update here.');
     }
-  } catch(error) {notice(error.message,true);} finally {busy = false; await refresh();}
+  } catch(error) {startFailure={at:new Date().toISOString(),message:error.message};notice(error.message,true);} finally {busy = false;startPending=false;await refreshSignupStatus();await refresh();}
 }
 $('start').onclick = () => run('start'); $('resume').onclick = () => run('resume'); $('connect').onclick = connect;
-$('park').onclick = async () => {try {await api('/api/session/' + state.active.id + '/park', {}); notice('Signup set aside. Its identity and inbox are preserved. Close its private window before starting another.'); await refresh();} catch(error) {notice(error.message,true);}};
+$('park').onclick = async () => {try {await api('/api/session/' + (signupSnapshot?.active||state.active).id + '/park', {}); notice('Signup set aside. Its identity and inbox are preserved. Close its private window before starting another.'); await refresh();} catch(error) {notice(error.message,true);}};
 refresh().then(connect);
 setInterval(async () => {if (helper) {try {const result = await extension('status'); if (result.lastError) notice(result.lastError,true);} catch {helper = false; $('helperState').textContent = 'Disconnected';}} await refresh();}, 4000);
+
+setInterval(refreshSignupStatus,1500);
+for(const input of document.querySelectorAll('input[name="signerMode"]')) input.addEventListener('change',renderSignupProgress);
