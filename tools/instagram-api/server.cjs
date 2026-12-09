@@ -126,6 +126,8 @@ function createApp({dataDir = DEFAULT_DIR, port = 4115, account = firstAccount()
   route('unlike', b => ({url: postUrl(b.url)}), (b, submitted) => driver.like(b.url, false, submitted));
   for (const [name, enabled] of [['follow', true], ['unfollow', false]])
     route(name, b => ({username: username(b.username)}), (b, submitted) => driver.follow(b.username, enabled, submitted));
+  app.get('/v1/follows',(_req,res)=>res.json({ok:true,entries:new (require('./follow-history.cjs').FollowHistory)(dataDir,account).list()}));
+  route('follows/check',b=>({username:username(b.username)}),b=>driver.followStatus?driver.followStatus(b.username):Promise.reject(new ActionError('HTTP_REQUIRED','Live follow-history checks require HTTP mode',400)),false);
   route('comment', b => {
     if (typeof b.text !== 'string' || !b.text.trim() || b.text.length > 2200) throw new ActionError('INVALID_COMMENT', 'Comment must contain 1–2200 characters', 400);
     return {url: postUrl(b.url), text: b.text};

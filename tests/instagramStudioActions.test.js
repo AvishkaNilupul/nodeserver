@@ -111,3 +111,9 @@ test('temporary HTTP endpoint preserves refreshed cookies and clears its dead po
  const endpoint=await openOnDemandApi(f.account,directory,{factory:({port,backend})=>{assert.equal(backend,'http');const v=new LocalVault(path.join(directory,'saved-session'));v.data.accounts[0].port=port;v.data.accounts[0].storageState.cookies[0].value='refreshed-private-cookie';v.save();return {app:(_req,res)=>res.end('fixture'),driver:{close:async()=>{closed++}}}}});
  const response=await fetch('http://127.0.0.1:'+endpoint.port);assert.equal(await response.text(),'fixture');await endpoint.close();await endpoint.close();assert.equal(closed,1);const saved=new LocalVault(path.join(directory,'saved-session')).data.accounts[0];assert.equal(saved.port,null);assert.equal(saved.storageState.cookies[0].value,'refreshed-private-cookie');await assert.rejects(fetch('http://127.0.0.1:'+endpoint.port));
 });
+
+test('follow-history live check reads the selected relationship without a follow mutation',async t=>{
+ const f=await fixture(t,{handle:(route,body)=>route==='follows/check'?{ok:true,json:async()=>({ok:true,result:{username:body.username,state:'following',verified:true}})}:null});
+ const result=await runAccountAction(f.account,{action:'follow-status',key:'read-follow-status',username:'target.name'},f.root,f.fetcher);
+ assert.equal(result.relationship.state,'following');assert.deepEqual(f.calls.map(c=>c.route),['account','close','login','diagnostic','follows/check','close']);assert.ok(!f.calls.some(c=>c.route==='follow'||c.route==='unfollow'));
+});

@@ -227,3 +227,27 @@ not part of this Studio interface.
 ### Sessions captured by the signup maker
 
 New verified signups can automatically write this same encrypted `saved-session` format. An unconfigured account has `port: null`, metadata `serviceConfigured: false` and `apiUrl: null`; this means cookies are retained, not that an API process is running. Configure its account-scoped service before API actions. The marker for a newly captured signup selects the HTTP backend, and the first verified HTTP save records the actual service port. Existing service ports and existing accounts are preserved.
+
+
+## Persistent follow history
+
+HTTP accounts keep private follow-history.json alongside the operation journal.
+Verified following/pending states are tracked per account and normalized target,
+with resolved target ID when available. Duplicate follows under new operation keys
+or after restarts return changed:false/skipped:true and verification:saved-follow-history
+with the original verification time, rather than claiming a fresh relationship read.
+Confirmed unfollows update the record. An uncertain mutation is recorded BEFORE
+submission and blocks blind retries with a different key.
+
+GET /v1/follows reads local history. POST /v1/follows/check {"username":"target"}
+on a verified HTTP session refreshes the actual relationship without following.
+Studio Manage account → Follow history exposes saved states/last verified times
+and Check live. Outside changes remain unknown until this explicit check. A live
+check can clear a matching new UI pending follow lock, but does not invent success
+for the original uncertain operation journal entry.
+
+Existing completed, verified account-bound follow/unfollow journal entries are
+imported automatically. Legacy uncertain operations without a target cannot be
+reconstructed. Preserve the latest history and operation ledger across backups;
+do not replace them with an older snapshot after new actions. Migration performs
+no follow or unfollow.

@@ -10,7 +10,7 @@ function inputError(message) {return Object.assign(Error(message), {input:true})
 function validateAction(body) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) throw inputError('Choose an account action');
   const {action, key, ...input} = body;
-  if (!['check','upload','photo','bio','follow','unfollow','status'].includes(action)) throw inputError('Unknown account action');
+  if (!['check','upload','photo','bio','follow','unfollow','follow-status','status'].includes(action)) throw inputError('Unknown account action');
   if (action !== 'check' && !/^[A-Za-z0-9_-]{8,100}$/.test(key || '')) throw inputError('A valid operation key is required');
   try {
     if (action === 'check' || action === 'status') {
@@ -18,7 +18,7 @@ function validateAction(body) {
       return {action, key, input:{}};
     }
     if (action === 'bio') return {action, key, input:validateProfilePatch(input)};
-    if (action === 'follow' || action === 'unfollow') {
+    if (action === 'follow' || action === 'unfollow' || action === 'follow-status') {
       if (Object.keys(input).some(k => k !== 'username')) throw Error('Unexpected follow fields');
       return {action, key, input:{username:username(input.username)}};
     }
@@ -64,6 +64,7 @@ async function performAccountAction(account, body, root, fetcher, temporaryPort)
     if (proof?.backend !== 'http' || proof.network !== 'direct' || proof.proxyUsed !== false || proof.verifiedIdentity !== account.username || proof.state !== 'ready')
       throw Error('A direct API connection is required');
     if (value.action === 'check') return {identity:login.result, profile:(await request('profile')).result, session:accountSession(account, root)};
+    if (value.action === 'follow-status') return {relationship:(await request('follows/check','POST',value.input)).result};
     mutationAttempted = true;
     const operation = await request(mutationRoute, value.action === 'bio' ? 'PATCH' : 'POST', value.input, value.key);
     if (!matches(operation)) throw Error('Operation does not match the submitted action');

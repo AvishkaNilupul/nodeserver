@@ -92,16 +92,30 @@ class HttpDriver {
     if(!user||String(user.pk||user.id)!==id||user.username?.toLowerCase()!==target.toLowerCase())fail('PROFILE_UNAVAILABLE','Instagram returned a different profile');
     return user;
   }
-  async follow(target,enabled=true,submitted=()=>{}) {
-    username(target);if(target.toLowerCase()===this.account.username.toLowerCase())fail('SELF_FOLLOW','Cannot follow the signed-in account',400);
-    const before=await this.user(target),status=before.friendship_status;
+  followHistory(){return new (require('./follow-history.cjs').FollowHistory)(this.dataDir,this.account);}
+  async followStatus(target){
+    username(target);await this.ready();const user=await this.user(target),status=user.friendship_status;
     if(typeof status?.following!=='boolean'||typeof status?.outgoing_request!=='boolean')fail('FRIENDSHIP_UNAVAILABLE','Cannot determine the current follow state');
+    const record=this.followHistory().record(target,String(user.pk||user.id),status,this.now());
+    return {...record,verified:true,verification:'live-instagram',backend:'http'};
+  }
+  async follow(target,enabled=true,submitted=()=>{}) {
+    username(target);await this.ready();if(target.toLowerCase()===this.account.username.toLowerCase())fail('SELF_FOLLOW','Cannot follow the signed-in account',400);
+    const history=this.followHistory();
+    const skip=record=>{
+      if(record?.state==='uncertain')fail('FOLLOW_UNCERTAIN','A previous follow change is unresolved. Check its live status before sending another request');
+      if(enabled&&['following','pending'].includes(record?.state))return {username:target,following:record.following,requested:record.requested,changed:false,skipped:true,reason:record.state==='pending'?'request-pending':'already-followed',verified:true,verification:'saved-follow-history',verifiedAt:record.verifiedAt,backend:'http'};
+    };
+    const cached=skip(history.find(target));if(cached)return cached;
+    const before=await this.user(target),status=before.friendship_status,id=String(before.pk||before.id);
+    if(typeof status?.following!=='boolean'||typeof status?.outgoing_request!=='boolean')fail('FRIENDSHIP_UNAVAILABLE','Cannot determine the current follow state');
+    const renamed=skip(history.find(target,id));if(renamed)return renamed;
     const active=status.following||status.outgoing_request;
-    if(active!==enabled){submitted();await this.graphql(enabled?'follow':'unfollow',{target_user_id:String(before.pk||before.id)});}
+    if(active!==enabled){history.record(target,id,'uncertain',this.now());submitted();await this.graphql(enabled?'follow':'unfollow',{target_user_id:id});}
     const after=(await this.user(target)).friendship_status;
-    if(!after || (after.following||after.outgoing_request)!==enabled)fail('RESULT_UNCERTAIN','The follow write was sent but a fresh HTTP read does not confirm it');
-    await saveSession(this);
-    return {username:target,following:after.following,requested:after.outgoing_request,changed:active!==enabled,verified:true,backend:'http'};
+    if(typeof after?.following!=='boolean'||typeof after?.outgoing_request!=='boolean'||(after.following||after.outgoing_request)!==enabled)fail('RESULT_UNCERTAIN','The follow write was sent but a fresh HTTP read does not confirm it');
+    history.record(target,id,after,this.now());await saveSession(this);
+    return {username:target,following:after.following,requested:after.outgoing_request,changed:active!==enabled,verified:true,verification:'live-instagram',backend:'http'};
   }
   async profile() {
     await this.ready();await this.document('/');const v=this.viewer;

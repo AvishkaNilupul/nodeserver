@@ -397,6 +397,9 @@ function createApp({dataDir = DEFAULT_DIR, port = PORT, mail = createMail(), pre
     catch (error) {res.status(error.input ? 400 : 409).json({ok:false, code:error.code, uncertain:!!error.uncertain,
       error:error.input ? error.message : 'Direct API action could not finish. Check the operation result before trying again; no proxy or browser fallback was used.'});}
   });
+  app.get('/api/accounts/:id/follows',auth,(req,res,next)=>{
+    try{const account=find(req.params.id);if(!account||account.status!=='created')return res.sendStatus(404);const directory=require('../instagram-api/session.cjs').accountDirectory(account,apiSessionRoot);const entries=new (require('../instagram-api/follow-history.cjs').FollowHistory)(directory,account).list();res.json({ok:true,entries});}catch(error){next(error)}
+  });
   app.post('/api/accounts/:id/reveal', auth, (req, res) => {
     const session = find(req.params.id);
     if (!session) return res.sendStatus(404);

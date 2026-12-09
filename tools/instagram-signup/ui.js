@@ -81,7 +81,7 @@ function showDetails(account) {
   $('recover').hidden = account.source !== 'instagram-puppeteer' || account.status === 'created' || !account.verificationSubmitted || account.id !== state.active?.id;
   $('accountControls').hidden = account.status !== 'created' || saved?.backend !== 'http';
   $('manageTitle').textContent = 'Manage @' + account.username;
-  resetAccountForm();
+  resetAccountForm(); loadFollowHistory(account);
   if (!$('details').open) $('details').showModal();
 }
 $('apiConnect').onclick = async () => {
@@ -163,7 +163,8 @@ function showOperation(account, operation) {
     if (['follow','unfollow'].includes(operation.name) && operation.result?.verified === true) {
       const result = operation.result;
       const outcome = result.requested ? 'Follow request pending' : result.following ? 'Following' : 'Not following';
-      $('actionFeedback').textContent = outcome + ' @' + result.username + ' · Verified for @' + account.username + (result.changed === false ? ' · Already in this state.' : '.');
+      $('actionFeedback').textContent = result.skipped ? (result.requested ? 'Request already pending for @' : 'Already followed @') + result.username + ' · Skipped using saved history; no new follow sent.' : outcome + ' @' + result.username + ' · Verified for @' + account.username + (result.changed === false ? ' · Already in this state.' : '.');
+      loadFollowHistory(account);
     }
     const url = operation.result?.url;
     if (typeof url === 'string' && /^https:\/\/www\.instagram\.com\/p\/[A-Za-z0-9_-]+\/$/.test(url)) {$('actionPostLink').href = url; $('actionPostLink').hidden = false;}
@@ -188,7 +189,7 @@ $('accountActionForm').onsubmit = async event => {
       if (!file || !['image/jpeg','image/png'].includes(file.type) || file.size > 8 * 1024 * 1024) throw Error('Choose a JPEG or PNG up to 8 MB.');
       body.imageBase64 = (await fileData(file)).split(',')[1]; if (action === 'upload') body.caption = caption;
     }
-    sessionStorage.setItem(pendingStorage(account.id), JSON.stringify({key:body.key, action})); recorded = true;
+    sessionStorage.setItem(pendingStorage(account.id), JSON.stringify({key:body.key, action, username:body.username})); recorded = true;
     $('actionFeedback').textContent = 'Verifying direct API session, then submitting for @' + account.username + '…';
     const result = await api('/api/accounts/' + account.id + '/actions', body);
     showOperation(account, result.operation);
@@ -395,3 +396,12 @@ setInterval(async () => {if (helper) {try {const result = await extension('statu
 
 setInterval(refreshSignupStatus,1500);
 for(const input of document.querySelectorAll('input[name="signerMode"]')) input.addEventListener('change',renderSignupProgress);
+
+async function loadFollowHistory(account){
+ if(!account||!$('followHistoryList'))return;
+ const box=$('followHistoryList');box.textContent='Loading follow history…';
+ try{const result=await api('/api/accounts/'+account.id+'/follows');if(selected?.id!==account.id)return;box.replaceChildren();if(!result.entries.length){box.textContent='No verified follow history saved yet.';return;}
+ for(const entry of result.entries){const row=document.createElement('div');row.className='follow-history-row';const label=document.createElement('span');label.textContent='@'+entry.username+' · '+({'following':'Following','pending':'Request pending','not-following':'Not following','uncertain':'Result unknown — check before retrying'}[entry.state]||entry.state)+(entry.verifiedAt?' · Last verified '+date(entry.verifiedAt):'');const check=document.createElement('button');check.type='button';check.className='text-button';check.textContent='Check live';check.onclick=async()=>{check.disabled=true;try{const live=await api('/api/accounts/'+account.id+'/actions',{action:'follow-status',key:crypto.randomUUID(),username:entry.username});const pending=savedOperation(account.id);if(live.relationship?.verified&&['follow','unfollow'].includes(pending?.action)&&pending.username?.toLowerCase()===entry.username.toLowerCase()){sessionStorage.removeItem(pendingStorage(account.id));setActionBusy(false);$('checkActionResult').hidden=true;$('actionFeedback').textContent='Live follow status verified. No new follow or unfollow was sent.';}await loadFollowHistory(account)}catch(error){if(selected?.id===account.id)box.textContent=error.message}finally{check.disabled=false}};row.append(label,check);box.append(row);}}
+ catch(error){if(selected?.id===account.id)box.textContent=error.message;}
+}
+$('loadFollowHistory').onclick=()=>loadFollowHistory(selected);
