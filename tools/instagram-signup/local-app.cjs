@@ -14,18 +14,13 @@ const DEFAULT_DIR = path.join(os.homedir(), 'Library', 'Application Support', 'I
 const STAGES = new Set(['reserved', 'opening', 'filling', 'ready', 'submitted', 'verification', 'confirming', 'debug-capture',
   'challenge', 'phone-required', 'needs-action', 'checking-profile', 'failed', 'created', 'interrupted', 'mail-unavailable']);
 function validSettings(value, previous = {}) {
-  const password = value.password || previous.password;
-  if (typeof password !== 'string' || password.length < 8 || password.length > 128) throw Error('Enter a password of 8–128 characters');
-  const birthDate = value.birthDate;
-  const parsed = new Date(birthDate + 'T00:00:00Z');
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(birthDate || '') || !Number.isFinite(+parsed) || parsed.toISOString().slice(0, 10) !== birthDate ||
-      +parsed > Date.now() || +parsed < Date.UTC(1900, 0, 1)) throw Error('Enter a valid birthday');
-  const fullName = String(value.fullName || '').trim();
-  if (!fullName || fullName.length > 64) throw Error('Enter a name of 1–64 characters');
-  const prefix = String(value.usernamePrefix || 'akari.studio').toLowerCase().replace(/[^a-z0-9_.]/g, '').slice(0, 21).replace(/\.+/g, '.').replace(/^\.|\.$/g, '');
-  if (!prefix) throw Error('Enter a username prefix');
+  // Identity (fullName, birthDate, password, username) is now synthesized per
+  // session in identityPool.cjs. These settings only hold what the user still
+  // controls: signup country, autoSubmit, signerMode, saveCookies.
   const mode = ['puppeteer','http'].includes(value.signerMode) ? value.signerMode : 'extension';
-  return {password, birthDate, fullName, usernamePrefix: prefix, country: cleanCountry(value.country || 'US'), autoSubmit: value.autoSubmit === true, signerMode: mode,
+  return {country: cleanCountry(value.country || previous.country || 'US'),
+    autoSubmit: value.autoSubmit === undefined ? previous.autoSubmit !== false : value.autoSubmit !== false,
+    signerMode: mode,
     saveCookies: value.saveCookies === undefined ? previous.saveCookies !== false : value.saveCookies !== false};
 }
 function publicSession(session) {
@@ -67,7 +62,10 @@ function createApp({dataDir = DEFAULT_DIR, port = PORT, mail = createMail(), pre
   const finishing = new Set();
   const batches = new Map();
   const busyAccounts = new Set();
-  vault.data.settings ||= {fullName: 'Akari Studio', usernamePrefix: 'akari.studio', country: 'US', autoSubmit: true, signerMode: 'extension'};
+  vault.data.settings ||= {country: 'US', autoSubmit: true, signerMode: 'extension', saveCookies: true};
+  // Older vaults carried per-settings identity fields; identityPool.cjs now
+  // owns that per-session, so prune anything stale on load.
+  for (const dead of ['password', 'birthDate', 'fullName', 'usernamePrefix']) delete vault.data.settings[dead];
   if (!vault.data.settings.signerMode) vault.data.settings.signerMode = 'extension';
   if (typeof vault.data.settings.saveCookies !== 'boolean') vault.data.settings.saveCookies = true;
   const puppeteerRuns = new Map();
@@ -114,10 +112,10 @@ function createApp({dataDir = DEFAULT_DIR, port = PORT, mail = createMail(), pre
       try {statusCache = await mail.status();} catch {statusCache = {authority: 'unavailable', error: 'Cloud Outlook is unavailable'};}
       statusAt = Date.now();
     }
-    const {password, ...settings} = vault.data.settings;
+    const settings = vault.data.settings;
     const history = new Map(vault.data.accounts.map(s => [s.id, s]));
     for (const session of vault.data.sessions) history.set(session.id, session);
-    res.json({ok: true, pool: statusCache, settings: {...settings, passwordSaved: !!password}, countries,
+    res.json({ok: true, pool: statusCache, settings, countries,
       active: active() ? publicSession(active()) : null, history: [...history.values()].map(s => ({...publicSession(s), apiSession: require('../instagram-api/session.cjs').accountSession(s, apiSessionRoot)})).reverse()});
   });
   app.post('/api/settings', auth, (req, res, next) => {

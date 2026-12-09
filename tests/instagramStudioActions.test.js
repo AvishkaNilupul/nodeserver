@@ -96,3 +96,18 @@ test('Studio lost follow response recovers its journal without a second follow w
   assert.equal(f.calls.filter(c=>c.route==='follow').length,1);
   assert.equal(f.calls.at(-1).route,'close');
 });
+
+test('cookie-only accounts run actions on demand and release their temporary service',async t=>{
+  const f=await fixture(t),{LocalVault}=require('../tools/epic-signup/local-vault.cjs'),dir=path.join(f.root,f.account.id,'saved-session'),v=new LocalVault(dir);v.data.accounts[0].port=null;v.save();let opened=0,closed=0;
+  const result=await runAccountAction(f.account,{action:'check'},f.root,f.fetcher,{openOnDemand:async(account,directory)=>{opened++;assert.equal(account.id,f.account.id);assert.equal(directory,path.join(f.root,f.account.id));return {port:4116,close:async()=>{closed++}}}});
+  assert.equal(opened,1);assert.equal(closed,1);assert.equal(result.identity.username,f.account.username);assert.equal(result.session.serviceConfigured,false);assert.equal(result.session.apiUrl,null);
+});
+test('on-demand service closes after a verification failure and never submits a write',async t=>{
+ const f=await fixture(t,{proof:{verifiedIdentity:'wrong.account'}}),{LocalVault}=require('../tools/epic-signup/local-vault.cjs'),v=new LocalVault(path.join(f.root,f.account.id,'saved-session'));v.data.accounts[0].port=null;v.save();let closed=0;
+ await assert.rejects(runAccountAction(f.account,{action:'bio',key:'temporary-proof',bio:'x'},f.root,f.fetcher,{openOnDemand:async()=>({port:4116,close:async()=>{closed++}})}));assert.equal(closed,1);assert.ok(!f.calls.some(c=>c.options.method==='PATCH'));
+});
+test('temporary HTTP endpoint preserves refreshed cookies and clears its dead port on close',async t=>{
+ const {openOnDemandApi}=require('../tools/instagram-signup/on-demand-api.cjs'),{LocalVault}=require('../tools/epic-signup/local-vault.cjs');const f=await fixture(t),directory=path.join(f.root,f.account.id);let closed=0;
+ const endpoint=await openOnDemandApi(f.account,directory,{factory:({port,backend})=>{assert.equal(backend,'http');const v=new LocalVault(path.join(directory,'saved-session'));v.data.accounts[0].port=port;v.data.accounts[0].storageState.cookies[0].value='refreshed-private-cookie';v.save();return {app:(_req,res)=>res.end('fixture'),driver:{close:async()=>{closed++}}}}});
+ const response=await fetch('http://127.0.0.1:'+endpoint.port);assert.equal(await response.text(),'fixture');await endpoint.close();await endpoint.close();assert.equal(closed,1);const saved=new LocalVault(path.join(directory,'saved-session')).data.accounts[0];assert.equal(saved.port,null);assert.equal(saved.storageState.cookies[0].value,'refreshed-private-cookie');await assert.rejects(fetch('http://127.0.0.1:'+endpoint.port));
+});

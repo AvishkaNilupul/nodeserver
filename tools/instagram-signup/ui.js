@@ -64,7 +64,7 @@ function renderHistory() {
     const status = document.createElement('td'), badge = document.createElement('span'); badge.className = 'badge ' + (row.status === 'created' ? 'created' : 'pending'); badge.textContent = row.status === 'dead' ? 'Dead' : row.mailPending ? 'Created · mail pending' : row.status === 'created' ? 'Created' : row.status === 'parked' ? 'Set aside' : stages[row.stage] || row.status; status.append(badge);
     const connection = document.createElement('td'), ip = document.createElement('span'), place = document.createElement('span'); ip.textContent = row.creationLocation?.ip || 'Not recorded'; place.className = 'sub'; place.textContent = [row.creationLocation?.city, row.creationLocation?.country].filter(Boolean).join(', '); connection.append(ip, place);
     const created = document.createElement('td'); created.textContent = date(row.completedAt || row.createdAt);
-    const action = document.createElement('td'), details = document.createElement('button'); details.className = 'text-button'; details.textContent = row.status === 'created' && row.apiSession?.backend === 'http' && row.apiSession.serviceConfigured !== false ? 'Manage account ↗' : 'View details ↗'; details.onclick = () => showDetails(row); action.append(details);
+    const action = document.createElement('td'), details = document.createElement('button'); details.className = 'text-button'; details.textContent = row.status === 'created' && row.apiSession?.backend === 'http' && row.apiSession.saved !== false ? 'Manage account ↗' : 'View details ↗'; details.onclick = () => showDetails(row); action.append(details);
     tr.append(identity, status, connection, created, action); body.append(tr);
   }
   table.append(body); container.append(table);
@@ -74,12 +74,12 @@ function showDetails(account) {
   $('detailTitle').textContent = account.username;
   $('detailSummary').textContent = account.email + ' · ' + (account.status === 'dead' ? 'Dead · ' + (account.deadReason || 'Retired locally') : account.status === 'created' ? 'Created ' + date(account.completedAt) : stages[account.stage] || account.status);
   const saved = account.apiSession;
-  $('apiSessionSummary').textContent = saved ? (saved.serviceConfigured === false ? 'Login cookies saved · encrypted · ' + date(saved.savedAt) + ' · API service not configured yet.' : 'API session saved' + (saved.backend === 'http' ? ' · HTTP only · no browser' : '') + ' · encrypted cookies · ' + date(saved.savedAt) + ' · ' + saved.apiUrl) : account.cookieSave?.status === 'failed' ? account.cookieSave.error : 'No login cookies saved for this account.';
-  $('apiConnect').hidden = !saved || saved.serviceConfigured === false;
+  $('apiSessionSummary').textContent = saved ? (saved.serviceConfigured === false ? 'Login cookies saved · encrypted · ' + date(saved.savedAt) + (saved.backend === 'http' ? ' · Account actions ready over HTTP.' : ' · API service not configured yet.') : 'API session saved' + (saved.backend === 'http' ? ' · HTTP only · no browser' : '') + ' · encrypted cookies · ' + date(saved.savedAt) + ' · ' + saved.apiUrl) : account.cookieSave?.status === 'failed' ? account.cookieSave.error : 'No login cookies saved for this account.';
+  $('apiConnect').hidden = !saved || (saved.serviceConfigured === false && saved.backend !== 'http');
   $('detailJson').textContent = JSON.stringify({...account, password: '•••••••• (encrypted locally)'}, null, 2);
   $('reveal').textContent = 'Reveal password'; $('restore').hidden = account.status !== 'parked'; $('retryMail').hidden = !account.mailPending;
   $('recover').hidden = account.source !== 'instagram-puppeteer' || account.status === 'created' || !account.verificationSubmitted || account.id !== state.active?.id;
-  $('accountControls').hidden = account.status !== 'created' || saved?.backend !== 'http' || saved.serviceConfigured === false;
+  $('accountControls').hidden = account.status !== 'created' || saved?.backend !== 'http';
   $('manageTitle').textContent = 'Manage @' + account.username;
   resetAccountForm();
   if (!$('details').open) $('details').showModal();
@@ -323,8 +323,8 @@ async function refresh() {
     $('mailState').textContent = state.pool.authority === 'cloud' ? 'Eligible for Instagram · cloud connected' : 'Check the cloud Outlook connection';
     if (!loaded) {
       for (const country of state.countries) {const option = document.createElement('option'); option.value = country.code; option.textContent = country.name + ' (' + country.code + ')'; $('country').append(option);}
-      $('fullName').value = state.settings.fullName; $('prefix').value = state.settings.usernamePrefix; $('country').value = state.settings.country;
-      $('birthday').value = state.settings.birthDate || ''; $('automatic').checked = state.settings.autoSubmit;
+      $('country').value = state.settings.country;
+      $('automatic').checked = state.settings.autoSubmit !== false;
       $('saveCookies').checked = state.settings.saveCookies !== false;
       const mode = ['puppeteer','http'].includes(state.settings.signerMode) ? state.settings.signerMode : 'extension';
       if ($('signerExt')) $('signerExt').checked = mode === 'extension';
@@ -332,7 +332,6 @@ async function refresh() {
       if ($('signerHttp')) $('signerHttp').checked = mode === 'http';
       loaded = true;
     }
-    $('password').placeholder = state.settings.passwordSaved ? 'Saved securely — leave blank to keep' : 'Enter account password';
     const active = state.active;
     $('activeState').replaceChildren();
     if (active) {
@@ -355,12 +354,10 @@ async function connect() {
 }
 async function save() {
   const signerMode = (document.querySelector('input[name="signerMode"]:checked') || {}).value || 'extension';
-  await api('/api/settings', {password: $('password').value, birthDate: $('birthday').value, fullName: $('fullName').value,
-    usernamePrefix: $('prefix').value, country: $('country').value, autoSubmit: $('automatic').checked, signerMode, saveCookies: $('saveCookies').checked});
-  $('password').value = ''; $('settingsSaved').textContent = 'Settings saved in your encrypted local vault.';
+  await api('/api/settings', {country: $('country').value, autoSubmit: $('automatic').checked, signerMode, saveCookies: $('saveCookies').checked});
+  $('settingsSaved').textContent = 'Settings saved in your encrypted local vault.';
 }
 $('settingsForm').onsubmit = async event => {event.preventDefault(); try {await save(); await refresh(); notice('Settings saved.');} catch(error) {notice(error.message,true);}};
-$('togglePassword').onclick = () => {const show = $('password').type === 'password'; $('password').type = show ? 'text' : 'password'; $('togglePassword').textContent = show ? 'Hide' : 'Show';};
 $('testProxy').onclick = async () => {const button = $('testProxy'); button.disabled = true; notice('Testing the selected proxy…'); try {const result = await api('/api/proxy/prepare', {country: $('country').value}); notice('Verified ' + result.proxy.location.country + ' · ' + result.proxy.location.ip + ' · ' + result.proxy.location.city + '. No inbox reserved.');} catch(error) {notice(error.message,true);} finally {button.disabled=false;}};
 async function run(type) {
   if (busy) return; busy = true; $('start').disabled = true; $('resume').disabled = true;

@@ -32,11 +32,12 @@ test('Instagram code reader rejects stale, forged, login and password-reset mail
     {subject:'Reset password confirmation'},{subject:'Unrelated message'}]) assert.equal(confirmationCode([{...message,...change}],since,now),null);
   assert.equal(confirmationCode([message],'invalid',now),null);
 });
-test('saved settings validate dates and keep an encrypted saved password when left blank',()=>{
-  assert.equal(validSettings({...SETTINGS,password:''},SETTINGS).password,SETTINGS.password);
-  assert.throws(()=>validSettings({...SETTINGS,birthDate:'2001-02-30'}),/birthday/);
-  assert.throws(()=>validSettings({...SETTINGS,birthDate:'2099-01-01'}),/birthday/);
-  assert.throws(()=>validSettings({...SETTINGS,password:'tiny'}),/password/);
+test('settings retain signup preferences and exclude the separately generated account identity',()=>{
+  const saved=validSettings({...SETTINGS,signerMode:'http'});
+  assert.deepEqual(Object.keys(saved).sort(),['autoSubmit','country','saveCookies','signerMode']);
+  assert.equal(saved.country,SETTINGS.country);assert.equal(saved.signerMode,'http');
+  assert.equal(validSettings({signerMode:'http'},{country:'SG',autoSubmit:false,saveCookies:false}).autoSubmit,false);
+  assert.equal(validSettings({signerMode:'http'},{country:'SG',saveCookies:false}).saveCookies,false);
   assert.throws(()=>validSettings({...SETTINGS,country:'ZZ'}));
 });
 test('completion requires confirmed email and the expected signed-in identity, not generic feed words', () => {

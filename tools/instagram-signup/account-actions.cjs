@@ -28,7 +28,7 @@ function validateAction(body) {
     return {action, key, input:action === 'upload' ? {imageBase64:input.imageBase64, caption:input.caption} : {imageBase64:input.imageBase64}};
   } catch (error) {throw inputError(error.message);}
 }
-async function runAccountAction(account, body, root, fetcher = fetch) {
+async function performAccountAction(account, body, root, fetcher, temporaryPort) {
   const value = validateAction(body);
   const mutationRoute = {upload:'upload', photo:'profile-photo', bio:'profile', follow:'follow', unfollow:'unfollow'}[value.action];
   const expectedHash = mutationRoute && crypto.createHash('sha256').update(JSON.stringify({name:mutationRoute,input:value.input,account:account.id})).digest('hex');
@@ -37,6 +37,7 @@ async function runAccountAction(account, body, root, fetcher = fetch) {
   if (['follow','unfollow'].includes(value.action) && value.input.username.toLowerCase() === account.username.toLowerCase()) throw inputError('Choose a different account to follow');
   const directory = accountDirectory(account, root), record = readSession(directory, account);
   if (!record || record.backend !== 'http') throw inputError('This account needs a saved HTTP API session');
+  if (temporaryPort) record.port = temporaryPort;
   if (!Number.isInteger(record.port) || record.port < 1024 || record.port > 65535 || record.port === 4114) throw Error('Invalid saved API port');
   const token = fs.readFileSync(path.join(directory, 'api-token'), 'utf8').trim();
   async function request(route, method = 'GET', data, key) {
@@ -51,8 +52,7 @@ async function runAccountAction(account, body, root, fetcher = fetch) {
   const current = await request('account');
   if (current.id !== account.id || current.username !== account.username || current.backend !== 'http') throw Error('Account API identity or backend mismatch');
   if (value.action === 'status') return {operation:await request('operations/' + value.key)};
-  if (running.has(account.id) || current.busy) throw Object.assign(Error('This account is already busy'), {code:'BUSY'});
-  running.add(account.id);
+  if (current.busy) throw Object.assign(Error('This account is already busy'), {code:'BUSY'});
   let connectionOwned = false, mutationAttempted = false;
   try {
     // Close any old connection first; every Studio action explicitly requests direct HTTP.
@@ -78,7 +78,23 @@ async function runAccountAction(account, body, root, fetcher = fetch) {
     throw error;
   } finally {
     try {if (connectionOwned) await request('close', 'POST', {});} catch { /* Never hide a durable action result behind a close error. */ }
-    running.delete(account.id);
   }
+}
+async function runAccountAction(account,body,root,fetcher=fetch,options={}) {
+  validateAction(body);
+  if(account.status!=='created')throw inputError('Select a created account');
+  if(running.has(account.id))throw Object.assign(Error('This account is already busy'),{code:'BUSY'});
+  const directory=accountDirectory(account,root),record=readSession(directory,account);
+  if(!record||record.backend!=='http')throw inputError('This account needs saved HTTP login cookies');
+  running.add(account.id);let temporary,result;
+  try {
+    if(!Number.isInteger(record.port)||record.port<1024||record.port>65535||record.port===4114)
+      temporary=await (options.openOnDemand||require('./on-demand-api.cjs').openOnDemandApi)(account,directory);
+    result=await performAccountAction(account,body,root,fetcher,temporary?.port);
+  } finally {
+    try{await temporary?.close();}catch(error){if(!result)throw error;result.connectionCleanupFailed=true;}finally{running.delete(account.id);}
+  }
+  if(temporary&&result?.session)result.session=accountSession(account,root);
+  return result;
 }
 module.exports = {runAccountAction, validateAction};

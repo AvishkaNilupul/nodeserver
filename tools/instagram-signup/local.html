@@ -26,12 +26,10 @@
     <section id="create" class="view">
       <div class="create-grid">
         <div class="card">
-          <div class="card-heading"><span class="step">01</span><div><h2>Account details</h2><p>Save these once. Each signup picks up your settings.</p></div></div>
+          <div class="card-heading"><span class="step">01</span><div><h2>Signup defaults</h2><p>Every signup auto-generates its own name, username, birthday and password. Set the country and signer, then start.</p></div></div>
           <form id="settingsForm">
-            <label for="fullName">Display name</label><input id="fullName" autocomplete="off" maxlength="64" required>
-            <label for="prefix">Username prefix</label><input id="prefix" autocomplete="off" maxlength="21" required><p class="hint">New signups generate a fresh name, username, birthday and password.</p>
-            <div class="field-row"><div><label for="password">Password</label><div class="password-wrap"><input id="password" type="password" autocomplete="new-password" minlength="8" maxlength="128"><button type="button" id="togglePassword" aria-label="Show entered password">Show</button></div></div><div><label for="birthday">Birthday</label><input id="birthday" type="date" required></div></div>
             <label for="country">Signup country</label><select id="country"></select>
+            <p class="hint">Names come from a country-biased pool. Birthday, password and a fresh unique username are randomized per account and saved encrypted alongside each record.</p>
             <label class="check"><input id="automatic" type="checkbox" checked><span>Automatically fill and submit signup forms<small>Each signup saves its generated account details securely. Visual or phone checks stop the attempt.</small></span></label>
             <fieldset class="signer-mode">
               <legend>Signer</legend>

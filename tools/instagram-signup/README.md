@@ -84,3 +84,15 @@ Explicit development flag `traceSignup:true` stores request/response evidence in
 an account-bound AES-GCM vault under the private maker data directory's
 `signup-traces/`. Default starts do not record raw HTTP material. Never copy these
 vaults, their keys, cookies or captured payloads into the public repository.
+
+### Account controls for newly saved cookies
+
+Every created account with saved HTTP cookies can use **Manage account**, including
+accounts which have no dedicated API service/port. Studio starts an authenticated
+loopback HTTP endpoint in its existing process for that single action, verifies the
+selected account using its saved cookies over the direct connection, then closes the
+endpoint. Refreshed cookies are retained and the temporary port is cleared. No
+browser, separate account daemon or extra signup is required. Accounts with existing
+configured API services continue using those services. Concurrent actions for the
+same account are rejected, and operation journals retain the existing duplicate-write
+and uncertain-outcome protections. Batch-follow eligibility is unchanged.
