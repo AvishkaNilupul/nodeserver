@@ -48,6 +48,24 @@ async function checkPublicProfile(username, {request = axios.request, now = Date
   return {...outcome, username, checkedAt:new Date(now()).toISOString(), network:'direct', authenticated:false};
 }
 
+function moveUnavailable(vault, account, result, now=Date.now()) {
+  if (account?.status !== 'created' || result?.state !== 'unavailable' ||
+      result.reason !== 'profile-not-available' || result.username !== account.username ||
+      result.authenticated !== false || result.network !== 'direct' ||
+      !Number.isFinite(Date.parse(result.checkedAt)) || now-Date.parse(result.checkedAt)>86400000 ||
+      Date.parse(result.checkedAt)>now+60000) return false;
+  const at=new Date(now).toISOString();
+  for (const record of [...vault.data.accounts,...(vault.data.sessions||[])].filter(a=>a.id===account.id)) {
+    record.status='suspended';record.stage='suspended';record.updatedAt=at;
+    record.suspendedAt=at;record.suspendedSource='public-profile-unavailable';
+    record.suspendedReason='Public profile unavailable; moved automatically by the local visibility rule.';
+    record.publicProfileEvidence={username:result.username,checkedAt:result.checkedAt,reason:result.reason};
+    record.events||=[];
+    if(record.events.at(-1)?.stage!=='suspended')record.events.push({stage:'suspended',at,source:'public-profile-unavailable'});
+  }
+  vault.save();return true;
+}
+
 function registerPublicProfiles({app, auth, vault, dataDir, check = checkPublicProfile, now = Date.now, delay = 1500}) {
   const file = path.join(dataDir,'public-profile-checks.json');
   let data = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file,'utf8')) : {version:1, results:{}, batch:null};
@@ -62,6 +80,7 @@ function registerPublicProfiles({app, auth, vault, dataDir, check = checkPublicP
         if (closed) break;
         const result = await check(account.username);
         data.results[account.id] = result;
+        moveUnavailable(vault, account, result, now());
         data.batch.done++;
         save();
         // Stop the batch on server throttling; never rotate IP or use cookies.
@@ -73,6 +92,14 @@ function registerPublicProfiles({app, auth, vault, dataDir, check = checkPublicP
     } finally {busy=false;}
   }
   app.get('/api/public-profiles',auth,(_q,r)=>r.json({ok:true,...status()}));
+  app.post('/api/public-profiles/move-unavailable',auth,(q,r)=>{
+    if(busy)return r.status(409).json({ok:false,error:'Wait for the running public check to finish.'});
+    const ids=q.body?.ids;
+    if(!Array.isArray(ids)||!ids.length||ids.length>200||new Set(ids).size!==ids.length||ids.some(id=>typeof id!=='string'||!vault.data.accounts.some(a=>a.id===id)))
+      return r.status(400).json({ok:false,error:'Choose valid saved accounts.'});
+    const moved=ids.filter(id=>moveUnavailable(vault,vault.data.accounts.find(a=>a.id===id),data.results[id],now()));
+    r.json({ok:true,moved,...status()});
+  });
   app.post('/api/public-profiles/check',auth,(q,r)=>{
     if (busy) return r.status(409).json({ok:false,error:'A public-profile check is already running.'});
     const ids=q.body?.ids;
@@ -90,4 +117,4 @@ function registerPublicProfiles({app, auth, vault, dataDir, check = checkPublicP
   });
   return {status,close:()=>{closed=true;}};
 }
-module.exports = {classify,checkPublicProfile,registerPublicProfiles};
+module.exports = {classify,checkPublicProfile,registerPublicProfiles,moveUnavailable};

@@ -3,7 +3,7 @@ let token = document.querySelector('meta[name="local-token"]').content;
 let state, helper = false, busy = false, selected = null, revealed = false, loaded = false, refreshBusy = false, historySignature = null;
 let historyFilter = 'created';
 let publicProfiles = {results:{},busy:false};
-const publicProfileLabel = result => ({visible:'Public profile visible',unavailable:'Profile unavailable · suspension unconfirmed',inconclusive:'Public check inconclusive'}[result?.state] || 'Public profile not checked');
+const publicProfileLabel = result => ({visible:'Public profile visible',unavailable:'Public profile unavailable',inconclusive:'Public check inconclusive'}[result?.state] || 'Public profile not checked');
 async function api(path, body) {
   const request = () => fetch(path, {method: body === undefined ? 'GET' : 'POST',
     headers: {'X-Local-Token': token, 'Content-Type': 'application/json'}, signal:path==='/api/signup-status'?AbortSignal.timeout(5000):undefined, body: body === undefined ? undefined : JSON.stringify(body)});
@@ -51,7 +51,7 @@ function renderHistory() {
   const suspendedCount=history.filter(s=>s.status==='suspended').length;
   $('suspendedHistoryCount').textContent=suspendedCount;
   $('asideHistoryCount').textContent = history.length - createdCount - suspendedCount;
-  $('historyDescription').textContent = historyFilter === 'suspended' ? 'Accounts confirmed suspended by Instagram. Excluded from live actions and automatic posting.' : historyFilter === 'created' ? 'Live accounts, with their saved details.' : 'Set-aside signups, unfinished attempts and accounts marked dead.';
+  $('historyDescription').textContent = historyFilter === 'suspended' ? 'Accounts marked suspended or publicly unavailable. Excluded from live actions and automatic posting.' : historyFilter === 'created' ? 'Live accounts, with their saved details.' : 'Set-aside signups, unfinished attempts and accounts marked dead.';
   const rows = history.filter(s => (historyFilter === 'created' ? s.status === 'created' : historyFilter === 'suspended' ? s.status === 'suspended' : !['created','suspended'].includes(s.status)) && [s.username, s.email, s.creationLocation?.ip, s.status].join(' ').toLowerCase().includes(term));
   const signature = JSON.stringify([historyFilter, term, rows, publicProfiles.results, publicProfiles.busy]);
   if (signature === historySignature) return;
