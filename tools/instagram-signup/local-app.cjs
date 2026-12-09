@@ -105,8 +105,9 @@ function createApp({dataDir = DEFAULT_DIR, port = PORT, mail = createMail(), pre
     next();
   };
   app.get('/health', (_req, res) => res.json({ok: true, service: 'instagram-signup'}));
+  app.get('/authenticator',(_q,r)=>r.type('html').send(fs.readFileSync(path.join(__dirname,'authenticator.html'),'utf8').replace('__TOKEN__',token)));
   app.get('/', (_req, res) => res.type('html').send(fs.readFileSync(path.join(__dirname, 'local.html'), 'utf8').replace('__TOKEN__', token)));
-  for (const file of ['ui.js', 'style.css', 'signup-progress.js']) app.get('/' + file, (_req, res) => res.sendFile(path.join(__dirname, file)));
+  for (const file of ['ui.js', 'style.css', 'signup-progress.js', 'authenticator-ui.js']) app.get('/' + file, (_req, res) => res.sendFile(path.join(__dirname, file)));
   app.get('/api/state', auth, async (_req, res) => {
     if (Date.now() - statusAt > 15000) {
       try {statusCache = await mail.status();} catch {statusCache = {authority: 'unavailable', error: 'Cloud Outlook is unavailable'};}
@@ -493,9 +494,10 @@ function createApp({dataDir = DEFAULT_DIR, port = PORT, mail = createMail(), pre
     batch.cancelRequested = true;
     res.json({ok: true, batch: publicBatch(batch)});
   });
+  const authenticator=require('./authenticator-routes.cjs').registerAuthenticator({app,auth,vault,dataDir,apiSessionRoot});
   app.use((error, _req, res, _next) => res.status(error.input ? 400 : 503).json({ok: false,
     error: error.input ? error.message : 'Operation could not finish. Check cloud mail/proxy connectivity; keep the same signup to resume.'}));
-  return {app, vault, token};
+  return {app, vault, token, authenticator};
 }
 if (require.main === module) createApp().app.listen(PORT, '127.0.0.1', () => console.log('Instagram Studio: http://127.0.0.1:' + PORT));
 module.exports = {createApp, DEFAULT_DIR, PORT, validSettings, publicSession, cleanTargetUsername, BATCH_FOLLOW_MAX, BATCH_FOLLOW_CONCURRENCY};

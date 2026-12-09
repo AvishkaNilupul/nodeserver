@@ -68,7 +68,7 @@ test('Studio sends one image publication or avatar update to the selected accoun
 
 test('Studio follow and unfollow validate exact usernames and reject extra fields',()=>{
   for(const action of ['follow','unfollow']) {
-    assert.deepEqual(validateAction({action,key:'follow-operation',username:'target.name'}),{action,key:'follow-operation',input:{username:'target.name'}});
+    assert.deepEqual(validateAction({action,key:'follow-operation',username:'target.name'}),{action,key:'follow-operation',network:'direct',input:{username:'target.name'}});
     for(const input of [{},{username:''},{username:'https://instagram.com/target'},{username:'a'.repeat(31)},{username:['target']},{username:'target',network:'proxy'}])
       assert.throws(()=>validateAction({action,key:'follow-operation',...input}));
   }

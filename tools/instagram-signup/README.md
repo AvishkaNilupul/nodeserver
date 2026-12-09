@@ -96,3 +96,25 @@ browser, separate account daemon or extra signup is required. Accounts with exis
 configured API services continue using those services. Concurrent actions for the
 same account are rejected, and operation journals retain the existing duplicate-write
 and uncertain-outcome protections. Batch-follow eligibility is unchanged.
+
+## Local authenticator
+
+Open `/authenticator` from the Studio sidebar. Each enabled account can show its
+current TOTP login code and its saved recovery codes. Both displays clear after
+expiry; keys never appear in the history API, batch ledger or operation journal.
+
+Enable on all live accounts enrolls only created accounts using saved HTTP
+sessions. Instagram's actual Accounts Center flow may require password or email
+verification first. The existing Outlook reader handles a fresh Instagram code or
+Meta's eight-digit `Authenticate your profile` message, bound to the saved account.
+No phone number or browser fallback is added. Unsupported checks stop that account.
+
+The separate future-account setting checks every minute after created-account
+cookies exist. Pending requests and keys are persisted before submission. An
+interrupted activation is uncertain and is not automatically submitted again.
+Already-enabled remote authenticators without a known local key are preserved.
+
+Each account's `InstagramApiTest/accounts/<id>/authenticator/` directory contains
+its encrypted vault and vault key. Preserve BOTH with the latest saved sessions
+and operation journals when backing up. Older full snapshots predate these keys;
+do not restore one over the latest authenticator directories after enabling 2FA.

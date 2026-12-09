@@ -251,3 +251,18 @@ imported automatically. Legacy uncertain operations without a target cannot be
 reconstructed. Preserve the latest history and operation ledger across backups;
 do not replace them with an older snapshot after new actions. Migration performs
 no follow or unfollow.
+
+## Authenticator enrollment
+
+`POST /v1/authenticator-enable` accepts an empty object and requires an operation
+key. HTTP mode only. It follows the Accounts Center requests observed on
+2026-12-09, verifies the selected account and mutation actor, completes only an
+available password/email/local-TOTP challenge, encrypts the setup key BEFORE
+activation, and verifies fresh authenticator status afterward. Recovery codes are
+fetched without rotating existing codes because a page query failed.
+
+Responses and journals contain status/counts only. The local Studio authenticator
+page separately exposes codes/recovery codes through authenticated local routes.
+Secrets stay in each account's separately encrypted `authenticator/` vault. TOTP
+uses RFC4226/RFC6238 SHA1, six digits and 30-second periods. Existing authenticator
+keys are never silently replaced. Unknown activation results require reconciliation.

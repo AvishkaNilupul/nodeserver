@@ -114,6 +114,7 @@ function createApp({dataDir = DEFAULT_DIR, port = 4115, account = firstAccount()
   route('close', () => ({}), async () => {await driver.close(); return {closed: true};}, false);
   route('diagnostic', () => ({}), () => driver.diagnostic(), false);
   route('profile', () => ({}), () => driver.profile(), false, 'get');
+  route('authenticator-enable',b=>{if(Object.keys(b).length)throw new ActionError('INVALID_INPUT','Authenticator setup takes no client secrets',400);return {};},(_b,submitted)=>{if(driver.backend!=='http')throw new ActionError('HTTP_REQUIRED','Authenticator setup requires HTTP mode',400);return new (require('./two-factor.cjs').TwoFactorManager)(driver).enable(submitted);});
   route('profile', b => {try {return validateProfilePatch(b);} catch (error) {throw new ActionError('INVALID_PROFILE', error.message, 400);}},
     (b, submitted) => driver.updateProfile(b, submitted), true, 'patch');
   route('name', () => ({}), () => driver.name(), false, 'get');
