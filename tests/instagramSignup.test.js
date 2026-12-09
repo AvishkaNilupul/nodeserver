@@ -78,9 +78,10 @@ test('saved completion recovers the actual signer username and saves credentials
   assert.equal(state.active,null);assert.equal(state.history.length,1);assert.equal(state.history[0].username,'leowalker.50');assert.equal(state.history[0].password,undefined);
 });
 test('signer persists its chosen identity before completion and automatically saves a completed account',async t=>{
-  let observedEarly=false, completed=0;
+  let observedEarly=false, completed=0, chosenPassword;
   const h=await harness(t,{mail:{status:async()=>({authority:'cloud'}),reserve:async()=>({email:'test@example.test'}),
-    complete:async s=>{assert.equal(s.username,'actual.person');completed++;}},signer:async({callbacks})=>{
+    complete:async s=>{assert.equal(s.username,'actual.person');completed++;}},signer:async({callbacks,identity})=>{
+      chosenPassword=identity.password;
       await callbacks.onStage('opening',{username:'actual.person',fullName:'Actual Person'});
       observedEarly=h.vault.data.sessions[0].username==='actual.person';
       await callbacks.onStage('confirming');await callbacks.onStage('created',{username:'actual.person',source:'instagram-home-feed'});
@@ -91,7 +92,7 @@ test('signer persists its chosen identity before completion and automatically sa
   for(let i=0;i<30 && !completed;i++)await new Promise(r=>setTimeout(r,10));
   assert.equal(observedEarly,true);assert.equal(completed,1);
   const account=new LocalVault(h.directory).data.accounts[0];
-  assert.equal(account.username,'actual.person');assert.equal(account.fullName,'Actual Person');assert.equal(account.password,SETTINGS.password);
+  assert.equal(account.username,'actual.person');assert.equal(account.fullName,'Actual Person');assert.equal(account.password,chosenPassword);assert.notEqual(account.password,SETTINGS.password);
   assert.equal(account.completionEvidence.source,'instagram-home-feed');assert.equal(account.mailPending,false);
 });
 test('mail preflight skips only a proven expired grant and reads the replacement before returning it',async t=>{
@@ -151,8 +152,8 @@ test('signup validates browser proof before atomic mail allocation and resumes t
   assert.equal((await request(url+'/complete',{evidence})).status,200);assert.equal(vault.data.accounts.length,1);assert.equal(finishes,2);
   assert.equal(vault.data.accounts[0].mailPending,false);assert.equal(vault.data.accounts[0].proxy,undefined);
   const saved=fs.readFileSync(path.join(h.directory,'accounts.vault'),'utf8');assert.ok(!saved.includes(SETTINGS.password));assert.ok(!saved.includes('test@outlook.com'));
-  const reloaded=new LocalVault(h.directory);assert.equal(reloaded.data.accounts[0].password,SETTINGS.password);
-  assert.equal((await request('/api/accounts/'+session.id+'/reveal',{})).data.account.password,SETTINGS.password);
+  const reloaded=new LocalVault(h.directory);assert.equal(reloaded.data.accounts[0].password,session.password);assert.notEqual(session.password,SETTINGS.password);
+  assert.equal((await request('/api/accounts/'+session.id+'/reveal',{})).data.account.password,session.password);
   assert.equal((await request('/api/accounts/'+session.id+'/reveal',{}, {'X-Local-Token':'bad'})).status,403);
 });
 test('an ambiguous mail-allocation failure blocks another reservation across service restarts',async t=>{

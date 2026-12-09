@@ -7,6 +7,7 @@ const {LocalVault} = require('../epic-signup/local-vault.cjs');
 const {prepareProxy, browserLocation, countries, cleanCountry} = require('../steam-signup/regions.cjs');
 const {createMail} = require('./mail.cjs');
 const {savedCompletion} = require('./completion.cjs');
+const {synthesizeIdentity} = require('./identityPool.cjs');
 
 const PORT = 4114;
 const DEFAULT_DIR = path.join(os.homedir(), 'Library', 'Application Support', 'InstagramAccountGenerator');
@@ -23,7 +24,7 @@ function validSettings(value, previous = {}) {
   if (!fullName || fullName.length > 64) throw Error('Enter a name of 1–64 characters');
   const prefix = String(value.usernamePrefix || 'akari.studio').toLowerCase().replace(/[^a-z0-9_.]/g, '').slice(0, 21).replace(/\.+/g, '.').replace(/^\.|\.$/g, '');
   if (!prefix) throw Error('Enter a username prefix');
-  const mode = value.signerMode === 'puppeteer' ? 'puppeteer' : 'extension';
+  const mode = ['puppeteer','http'].includes(value.signerMode) ? value.signerMode : 'extension';
   return {password, birthDate, fullName, usernamePrefix: prefix, country: cleanCountry(value.country || 'US'), autoSubmit: value.autoSubmit === true, signerMode: mode,
     saveCookies: value.saveCookies === undefined ? previous.saveCookies !== false : value.saveCookies !== false};
 }
@@ -149,11 +150,13 @@ function createApp({dataDir = DEFAULT_DIR, port = PORT, mail = createMail(), pre
     try {
       const settings = validSettings(vault.data.settings);
       const {proxy, location} = consume(req.body, settings.country);
-      const session = {id: crypto.randomUUID(), email: null, username: settings.usernamePrefix + '_' + crypto.randomBytes(3).toString('hex'),
-        password: settings.password, birthDate: settings.birthDate, fullName: settings.fullName, autoSubmit: settings.autoSubmit,
+      const identity = synthesizeIdentity({country: settings.country});
+      const session = {id: crypto.randomUUID(), email: null, username: identity.username,
+        password: identity.password, birthDate: identity.birthDate, fullName: identity.fullName, autoSubmit: settings.autoSubmit,
         requestedCountry: settings.country, proxy, creationLocation: location, proxyHistory: [{...location, kind: 'start'}],
         status: 'allocating', stage: 'reserved', createdAt: new Date().toISOString(), events: [], emailVerified: false,
-        completionEvidence: null, mailPending: false, saveCookies:settings.saveCookies, source: 'instagram-extension'};
+        completionEvidence: null, mailPending: false, saveCookies:settings.saveCookies, source: 'instagram-extension',
+        identitySource: 'synthesized-per-session', traceSignup: req.body.traceSignup === true};
       // Save the identity before returning it to a browser. Interrupted work keeps this same inbox.
       vault.data.sessions.push(session); event(session, 'reserved'); vault.save();
       try {
@@ -189,7 +192,10 @@ function createApp({dataDir = DEFAULT_DIR, port = PORT, mail = createMail(), pre
     starting = true;
     try {
       const settings = validSettings(vault.data.settings);
-      if (settings.signerMode !== 'puppeteer') throw Object.assign(Error('Switch signer mode to Puppeteer first'), {input: true});
+      if (!['puppeteer','http'].includes(settings.signerMode)) throw Object.assign(Error('Choose the browser or requests-only signup mode first'), {input: true});
+      if (req.body.signupBackend !== undefined && !['http','browser'].includes(req.body.signupBackend)) throw Object.assign(Error('Choose a valid signup mode'),{input:true});
+      const httpMode = req.body.signupBackend ? req.body.signupBackend === 'http' : settings.signerMode === 'http';
+      if (httpMode && !settings.autoSubmit) throw Object.assign(Error('Enable automatic signup to use requests-only mode'),{input:true});
       if (req.body.network !== undefined && !['direct','proxy'].includes(req.body.network)) throw Object.assign(Error('Choose direct or proxy networking'),{input:true});
       const networkMode = req.body.network === 'direct' ? 'direct' : 'proxy';
       const configuredCountry = cleanCountry(req.body.country || settings.country);
@@ -200,11 +206,13 @@ function createApp({dataDir = DEFAULT_DIR, port = PORT, mail = createMail(), pre
       const location = networkMode === 'direct'
         ? {...connection.location,kind:'direct',source:'direct-local-network',verifiedAt:new Date().toISOString()}
         : {ip: proxy.host, country, city: '', region: '', kind: 'proxy', source: 'cloud-proxy-exit', verifiedAt: new Date().toISOString()};
-      const session = {id: crypto.randomUUID(), email: null, username: settings.usernamePrefix + '_' + crypto.randomBytes(3).toString('hex'),
-        password: settings.password, birthDate: settings.birthDate, fullName: settings.fullName, autoSubmit: settings.autoSubmit,
+      const identity = synthesizeIdentity({country});
+      const session = {id: crypto.randomUUID(), email: null, username: identity.username,
+        password: identity.password, birthDate: identity.birthDate, fullName: identity.fullName, autoSubmit: settings.autoSubmit,
         requestedCountry: networkMode === 'direct' ? country : settings.country, configuredCountry, networkMode, proxy, creationLocation: location, proxyHistory: [{...location, kind: 'start'}],
         status: 'allocating', stage: 'reserved', createdAt: new Date().toISOString(), events: [], emailVerified: false,
-        completionEvidence: null, mailPending: false, saveCookies:settings.saveCookies, resendCodeOnce:req.body.resendCodeOnce === true, source: 'instagram-puppeteer'};
+        completionEvidence: null, mailPending: false, saveCookies:settings.saveCookies, resendCodeOnce:req.body.resendCodeOnce === true, source: httpMode ? 'instagram-http' : 'instagram-puppeteer',
+        identitySource: 'synthesized-per-session', traceSignup: req.body.traceSignup === true};
       vault.data.sessions.push(session); event(session, 'reserved'); vault.save();
       try {
         const picked = await mail.reserve();
@@ -217,7 +225,9 @@ function createApp({dataDir = DEFAULT_DIR, port = PORT, mail = createMail(), pre
         session.allocationUncertain = true; event(session, 'needs-action'); vault.save(); throw error;
       }
       vault.save(); statusAt = 0;
-      const runSigner = signer || require('./puppeteer-signer.cjs').runSigner;
+      const runSigner = signer || (httpMode ? require('./http-signer.cjs') : require('./puppeteer-signer.cjs')).runSigner;
+      session.signupBackend = httpMode ? 'http' : 'browser';
+      vault.save();
       const pollCode = async (identity, {timeout = 120_000} = {}) => {
         const deadline = Date.now() + timeout;
         while (Date.now() < deadline) {
@@ -242,6 +252,7 @@ function createApp({dataDir = DEFAULT_DIR, port = PORT, mail = createMail(), pre
                 if (extra.signerChromeVersion || extra.chromeVersion) session.signerChromeVersion = extra.signerChromeVersion || extra.chromeVersion;
                 if (extra.directConnectionVerified === true) {session.directConnectionVerified = true;session.browserCountry = extra.browserCountry;}
                 if (extra.phase) session.signerPhase = extra.phase;
+                if (extra.httpSignup) session.httpSignup = extra.httpSignup;
                 if (extra.resendEvidence) session.resendEvidence = {attempted:extra.resendEvidence.attempted === true,
                   entryClicked:extra.resendEvidence.entryClicked === true,confirmationClicked:extra.resendEvidence.confirmationClicked === true,
                   reason:['clicked','page-changed','control-unavailable','pending'].includes(extra.resendEvidence.reason) ? extra.resendEvidence.reason : 'pending',
@@ -279,7 +290,7 @@ function createApp({dataDir = DEFAULT_DIR, port = PORT, mail = createMail(), pre
   });
   app.post('/api/signer/cancel', auth, (req, res) => {
     const session = active();
-    if (!session || session.source !== 'instagram-puppeteer') return res.sendStatus(409);
+    if (!session || !['instagram-puppeteer','instagram-http'].includes(session.source)) return res.sendStatus(409);
     puppeteerRuns.delete(session.id);
     session.status = 'parked'; event(session, 'interrupted'); vault.save();
     res.json({ok: true});

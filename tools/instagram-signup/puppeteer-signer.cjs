@@ -231,6 +231,7 @@ async function runSigner({identity, proxy, country, dataDir, mail, callbacks = {
       context = await chromium.launchPersistentContext(dir, launchOpts);
     } else throw error;
   }
+  const signupTrace = identity.traceSignup ? require('./signup-trace.cjs').attachSignupTrace(context,{dataDir,id:identity.id}) : null;
   await context.addInitScript(stealthInit());
   await context.addInitScript(fingerprint.initScript(fp));
   // Proxy auth is handled via the launch option above, but set a request-level
@@ -661,6 +662,7 @@ async function runSigner({identity, proxy, country, dataDir, mail, callbacks = {
     if (!/@\s+https?:\/\//.test(String(error.message || ''))) await stage('failed', {error: error.message || String(error), fingerprintSeed: fp.seed, signerTimezone: fp.timezone, signerChromeVersion: fp.chromeVersion});
     throw error;
   } finally {
+    await signupTrace?.stop().catch(() => {});
     // Close the browser only on 'created'. Leave it open on every non-created
     // outcome so the operator can inspect what IG rendered.
     if (result.finalStage === 'created' && !result.keepBrowserOpen) {

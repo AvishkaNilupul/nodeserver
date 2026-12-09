@@ -49,3 +49,38 @@ A diagnostic signup can opt in with `POST /api/signer/start` body `{"resendCodeO
 `POST /api/signer/start` with `{"network":"direct"}` uses the normal local connection for that one signup. It never prepares a proxy or falls back to one. Chrome receives `--no-proxy-server`, and a real browser navigation to the IP-check endpoint must match the independent direct backend check before Instagram navigation. Failure stops the attempt. Global saved settings and ordinary proxy starts are unchanged.
 
 The session records `networkMode`, verified direct location and browser verification. For a direct run, `requestedCountry` follows the observed connection so subsequent account tools remain consistent; the UI's selected country is retained separately as `configuredCountry`. Display name, birthday, password, mailbox authority and completion/cookie checks are unchanged. `resendCodeOnce:true` may be combined with this diagnostic option. This does not change OS VPN/routing settings or make the cloud mail reader local.
+
+## Requests-only signup (experimental, 2026-12-09)
+
+Select **Requests only (experimental)** under Signer and save settings. New signups
+use HTTP throughout: page bootstrap, read-only username availability, one signup
+submission, Outlook code polling, confirmation and authenticated viewer checking.
+No browser profile/window is created, and errors never invoke a browser fallback.
+The generated account and verified cookies use the existing encrypted storage.
+
+The authenticated local start route also accepts `signupBackend:"http"` while the
+saved signer is Puppeteer. A saved `signerMode:"http"` selects this backend when no
+per-run override is supplied. Automatic signup must be enabled. Network defaults
+to the saved country proxy; explicit per-run direct mode is still available.
+
+This uses observed private web GraphQL operations, not Meta's public Graph API.
+Fresh form tokens, machine cookies and public password-encryption keys come from
+each run's page responses. Document IDs are versioned in `http-signer.cjs` and may
+need updating when Instagram changes its web flow. A code-confirmation response
+alone is not success: authenticated viewer username, created user ID and session
+cookies must match. Checkpoints, phone checks, rate limits and uncertain writes
+stop the run. There is no attempt to solve or bypass a challenge. A username
+rejected by the read-only check gets up to two alternatives before any signup
+submission; a submitted mutation is never automatically replayed.
+
+HTTP mode currently waits up to120 seconds for the initial code and does not
+perform the optional browser-mode resend. Incomplete HTTP attempts are retained
+and can be set aside; automatic resume is not available. Response/upload byte
+counters describe the observed HTTP payloads (compressed Content-Length when
+available, otherwise decoded size), not exact billed proxy/TLS usage. Bootstrap
+HTML still transfers; scripts, stylesheets, images, fonts and video are not fetched.
+
+Explicit development flag `traceSignup:true` stores request/response evidence in
+an account-bound AES-GCM vault under the private maker data directory's
+`signup-traces/`. Default starts do not record raw HTTP material. Never copy these
+vaults, their keys, cookies or captured payloads into the public repository.

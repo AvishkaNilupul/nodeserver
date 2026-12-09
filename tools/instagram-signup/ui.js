@@ -326,9 +326,10 @@ async function refresh() {
       $('fullName').value = state.settings.fullName; $('prefix').value = state.settings.usernamePrefix; $('country').value = state.settings.country;
       $('birthday').value = state.settings.birthDate || ''; $('automatic').checked = state.settings.autoSubmit;
       $('saveCookies').checked = state.settings.saveCookies !== false;
-      const mode = state.settings.signerMode === 'puppeteer' ? 'puppeteer' : 'extension';
+      const mode = ['puppeteer','http'].includes(state.settings.signerMode) ? state.settings.signerMode : 'extension';
       if ($('signerExt')) $('signerExt').checked = mode === 'extension';
       if ($('signerPup')) $('signerPup').checked = mode === 'puppeteer';
+      if ($('signerHttp')) $('signerHttp').checked = mode === 'http';
       loaded = true;
     }
     $('password').placeholder = state.settings.passwordSaved ? 'Saved securely — leave blank to keep' : 'Enter account password';
@@ -337,12 +338,12 @@ async function refresh() {
     if (active) {
       const stage = document.createElement('div'); stage.className = 'activity-title'; stage.textContent = stages[active.stage] || active.stage;
       const identity = document.createElement('div'); identity.className = 'activity-email'; identity.textContent = active.username + ' · ' + active.email;
-      const connection = document.createElement('p'); connection.className = 'hint'; connection.textContent = 'Browser exit: ' + active.creationLocation.ip + ' · ' + active.creationLocation.country;
+      const connection = document.createElement('p'); connection.className = 'hint'; connection.textContent = 'Connection: ' + active.creationLocation.ip + ' · ' + active.creationLocation.country;
       $('activeState').append(stage, identity, connection);
     } else $('activeState').textContent = 'No signup running. Your next account starts here.';
     const signerMode = (document.querySelector('input[name="signerMode"]:checked') || {}).value || state.settings.signerMode || 'extension';
     const needsHelper = signerMode === 'extension';
-    $('park').hidden = !active; $('resume').hidden = !active; $('start').disabled = !!active || busy || (needsHelper && !helper); $('resume').disabled = busy || (needsHelper && !helper);
+    $('park').hidden = !active; $('resume').hidden = !active || active.signupBackend === 'http'; $('start').disabled = !!active || busy || (needsHelper && !helper); $('resume').disabled = busy || (needsHelper && !helper);
     renderHistory(); updateBatchAvailableLabel();
   } catch (error) {notice(error.message, true);} finally {refreshBusy = false;}
 }
@@ -366,10 +367,10 @@ async function run(type) {
   try {
     if (type === 'start') await save();
     const mode = (document.querySelector('input[name="signerMode"]:checked') || {}).value || 'extension';
-    if (mode === 'puppeteer' && type === 'start') {
-      notice('Launching anti-detect Chromium. The signup window opens in its own profile; progress updates here.');
+    if (['puppeteer','http'].includes(mode) && type === 'start') {
+      notice(mode === 'http' ? 'Starting requests-only signup. Progress updates here; no browser will open.' : 'Launching Chromium. Progress updates here.');
       const result = await api('/api/signer/start', {country: $('country').value});
-      if (!result?.ok) throw Error(result?.error || 'Could not start anti-detect signer');
+      if (!result?.ok) throw Error(result?.error || 'Could not start signup');
     } else {
       notice('Checking the private browser and proxy before reserving an inbox…');
       const result = await extension(type);

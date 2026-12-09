@@ -29,14 +29,15 @@
           <div class="card-heading"><span class="step">01</span><div><h2>Account details</h2><p>Save these once. Each signup picks up your settings.</p></div></div>
           <form id="settingsForm">
             <label for="fullName">Display name</label><input id="fullName" autocomplete="off" maxlength="64" required>
-            <label for="prefix">Username prefix</label><input id="prefix" autocomplete="off" maxlength="21" required><p class="hint">A unique suffix is added for each account.</p>
+            <label for="prefix">Username prefix</label><input id="prefix" autocomplete="off" maxlength="21" required><p class="hint">New signups generate a fresh name, username, birthday and password.</p>
             <div class="field-row"><div><label for="password">Password</label><div class="password-wrap"><input id="password" type="password" autocomplete="new-password" minlength="8" maxlength="128"><button type="button" id="togglePassword" aria-label="Show entered password">Show</button></div></div><div><label for="birthday">Birthday</label><input id="birthday" type="date" required></div></div>
             <label for="country">Signup country</label><select id="country"></select>
-            <label class="check"><input id="automatic" type="checkbox" checked><span>Automatically fill and submit signup forms<small>Uses the password and birthday saved above. Visual or phone checks pause for you.</small></span></label>
+            <label class="check"><input id="automatic" type="checkbox" checked><span>Automatically fill and submit signup forms<small>Each signup saves its generated account details securely. Visual or phone checks stop the attempt.</small></span></label>
             <fieldset class="signer-mode">
               <legend>Signer</legend>
               <label class="radio"><input type="radio" name="signerMode" id="signerExt" value="extension"><span>Extension helper<small>Your Chrome Steam Testing profile drives signup.</small></span></label>
               <label class="radio"><input type="radio" name="signerMode" id="signerPup" value="puppeteer"><span>Puppeteer anti-detect<small>Fresh Chromium per account, rotated fingerprint, humanized interaction. No extension needed.</small></span></label>
+              <label class="radio"><input type="radio" name="signerMode" id="signerHttp" value="http"><span>Requests only (experimental)<small>No browser window. Email confirmation and encrypted cookie saving are included. Verification checks stop the attempt.</small></span></label>
             </fieldset>
             <label class="check"><input id="saveCookies" type="checkbox" checked><span>Save login cookies after signup<small>Keep the verified session encrypted with this account for later use.</small></span></label>
             <div class="actions"><button class="secondary" type="submit">Save settings</button><button class="text-button" id="testProxy" type="button">Test selected proxy ↗</button></div>
