@@ -19,12 +19,15 @@ const QUERIES={
 };
 const stop=(code,message)=>{throw new ActionError(code,message,409)};
 function securityCode(messages,since,now=Date.now(),accountUsername){
+ if(!Number.isFinite(since)||!Number.isFinite(now))return null;
  for(const m of [...messages||[]].sort((a,b)=>Date.parse(b.receivedDateTime)-Date.parse(a.receivedDateTime))){
+  const received=Date.parse(m.receivedDateTime);if(!Number.isFinite(received))continue;
   const sender=m.from?.emailAddress?.address||'',meta=/^noreply@account\.meta\.com$/i.test(sender);
   if((!meta&&!/^[^@]+@(?:mail\.)?instagram\.com$/i.test(sender))||(meta&&!/^authenticate your profile$/i.test(m.subject||''))||Date.parse(m.receivedDateTime)<since-2000||Date.parse(m.receivedDateTime)>now+60000||/reset|suspend|disabled/i.test(m.subject||''))continue;
   const body=typeof m.body==='string'?m.body:m.body?.content||'',text=[m.subject,m.bodyPreview,body.replace(/<[^>]*>/g,' ')].join(' ');if(!/code/i.test(text)||(meta&&accountUsername&&!text.toLowerCase().includes(accountUsername.toLowerCase())))continue;const code=text.match(meta?/\b(\d{8})\b/:/\b(\d{6})\b/)?.[1];if(code)return code;
  }return null;
 }
+function maskedEmailMatches(email,masked){if(typeof email!=='string'||typeof masked!=='string'||!masked.includes('@'))return false;const parts=masked.split(/\*+/).map(p=>p.replace(/[.*+?^${}()|[\]\\]/g,'\\$&'));return new RegExp('^'+parts.join('.*')+'$','i').test(email)}
 function findData(value,name){if(!value||typeof value!=='object')return; if(Object.hasOwn(value,name))return value[name];for(const v of Object.values(value)){const found=findData(v,name);if(found!==undefined)return found}}
 class TwoFactorManager{
  constructor(driver,{fetcher=fetch,sleep=ms=>new Promise(r=>setTimeout(r,ms)),now=Date.now,mailWaitMs=90000}={}){Object.assign(this,{driver,fetcher,sleep,now,mailWaitMs});this.store=new AuthenticatorStore(driver.dataDir,driver.account);this.accountType='INSTAGRAM';this.device='device_id_fetch_ig_did';}
@@ -36,7 +39,7 @@ class TwoFactorManager{
   if(r.status===429)stop('RATE_LIMITED','Instagram rate-limited authenticator setup');if(r.status!==200)stop('NEEDS_ACTION','Instagram stopped authenticator setup');let result;try{result=JSON.parse(r.body.replace(/^for \(;;\);/,''))}catch{stop('PROTOCOL_CHANGED','Instagram returned an unexpected authenticator response')}
   if(result.errors?.length){let challenge;for(const e of result.errors){if(e.code===2136001)try{const c=JSON.parse(e.description.replace(/("account_id"\s*:\s*)(\d+)/g,'$1"$2"'));if(c.challenge_type==='reauth'&&String(c.account_id)===this.id&&c.encrypted_context)challenge=c.encrypted_context}catch{}}
    if(allowChallenge&&challenge){await this.reauthenticate(challenge);return this.query(kind,variables);}
-   stop(challenge?'AUTHENTICATOR_VERIFICATION_REQUIRED':'INSTAGRAM_REJECTED',challenge?'Instagram requires additional account verification':'Instagram rejected authenticator setup');
+   const error=new ActionError(challenge?'AUTHENTICATOR_VERIFICATION_REQUIRED':'INSTAGRAM_REJECTED',challenge?'Instagram requires additional account verification':'Instagram rejected authenticator setup',409);error.remoteErrorCodes=result.errors.map(e=>e.code).filter(Number.isInteger);throw error;
   }return result;
  }
  async reauthenticate(context){
@@ -44,7 +47,7 @@ class TwoFactorManager{
   let code,masked=method.method_representation||null;
   if(method.method==='TOTP'){code=totp(local.secret,this.now());masked=null;}
   else if(method.method==='PASSWORD'){const key=root.data?.public_key_and_id_for_encryption;if(!key||!this.driver.account.password)stop('AUTHENTICATOR_VERIFICATION_REQUIRED','Instagram requires the account password');code=await require('../instagram-signup/http-signer.cjs').encryptPassword(this.driver.account.password,{...key,version:5});}
-  else{const email=this.driver.account.email;if(!email||!masked||!masked.includes('@')||email.split('@')[1].toLowerCase()!==masked.split('@')[1].toLowerCase())stop('AUTHENTICATOR_VERIFICATION_REQUIRED','Instagram verification destination did not match the saved inbox');const since=this.now(),sent=await this.query('send',{challenge:'EMAIL',encryptedContext:context,maskedContactPoint:masked});if(sent.data?.xfb_two_step_verification_send_notification?.is_success!==true)stop('EMAIL_SEND_FAILED','Instagram could not send its confirmation email');
+  else{const email=this.driver.account.email;if(!maskedEmailMatches(email,masked))stop('AUTHENTICATOR_VERIFICATION_REQUIRED','Instagram verification destination did not match the saved inbox');const since=this.now(),sent=await this.query('send',{challenge:'EMAIL',encryptedContext:context,maskedContactPoint:masked});if(sent.data?.xfb_two_step_verification_send_notification?.is_success!==true)stop('EMAIL_SEND_FAILED','Instagram could not send its confirmation email');
    while(this.now()-since<this.mailWaitMs){let j;try{const r=await this.fetcher('http://127.0.0.1:3999/api/accounts/'+encodeURIComponent(email)+'/read?top=20',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}',signal:AbortSignal.timeout(30000)});j=await r.json();if(!r.ok||!j.ok)stop('MAIL_UNAVAILABLE','The saved verification inbox could not be read')}catch(error){if(error instanceof ActionError)throw error;stop('MAIL_UNAVAILABLE','The saved verification inbox could not be read')}code=securityCode(j.messages,since,this.now(),this.driver.account.username);if(code)break;await this.sleep(5000)}if(!code)stop('EMAIL_CODE_TIMEOUT','Instagram confirmation email did not arrive in time');
   }
   const valid=await this.query('validate',{code:{sensitive_string_value:code},encryptedContext:context,flow:'SECURED_ACTION',maskedContactPoint:['PASSWORD','TOTP'].includes(method.method)?null:masked,method:method.method,next_uri:null,shared_prefs_data:null,trust_this_device:false});if(valid.data?.xfb_two_factor_login_validate_code?.is_code_valid!==true)stop('AUTHENTICATOR_VERIFICATION_REQUIRED','Instagram did not accept the confirmation');
@@ -54,7 +57,7 @@ class TwoFactorManager{
   const extract=p=>{const codes=p?.recovery_codes?.map(c=>typeof c==='string'?c.replace(/\s/g,''):c);if(p?.success!==true||!Array.isArray(codes)||!codes.length||codes.some(c=>typeof c!=='string'||!/^\d{8}$/.test(c)))stop('RECOVERY_UNAVAILABLE','Instagram did not return valid recovery codes');return codes};
   // The native dialog also fetches codes separately when the page query has no list.
   // Existing codes are fetched, never rotated merely because the page query failed.
-  let data;try{const r=await this.query('recovery',this.vars(),{allowChallenge:true});data=r.data?.fxcal_settings?.node?.two_factor_data_v2;}catch{}
+  let data;try{const r=await this.query('recovery',this.vars(),{allowChallenge:true});data=r.data?.fxcal_settings?.node?.two_factor_data_v2;}catch(error){if(error.code!=='INSTAGRAM_REJECTED'||!error.remoteErrorCodes?.length||!error.remoteErrorCodes.every(c=>c===2993121))throw error}
   if(Array.isArray(data?.recovery_codes_v2)&&data.recovery_codes_v2.length)return extract({success:true,recovery_codes:data.recovery_codes_v2});
   const kind=data?.are_recovery_codes_enabled===false?'createRecovery':'fetchRecovery',out=await this.query(kind,this.input({}),{allowChallenge:kind==='fetchRecovery'});return extract(out.data?.[kind==='fetchRecovery'?'xfb_two_factor_fetch_recovery_codes':'xfb_two_factor_regenerate_recovery_codes']);
  }
@@ -69,4 +72,4 @@ class TwoFactorManager{
   this.store.save({state:'enabled',verifiedAt:new Date(this.now()).toISOString(),errorCode:null});let recoverySaved=true;try{this.store.save({recoveryCodes:await this.recoveryCodes()})}catch{recoverySaved=false}await require('./session.cjs').saveSession(this.driver);return {enabled:true,changed:true,verified:true,recoverySaved,...this.store.metadata(),backend:'http'};
  }
 }
-module.exports={TwoFactorManager,securityCode,QUERIES,findData};
+module.exports={TwoFactorManager,securityCode,maskedEmailMatches,QUERIES,findData};
