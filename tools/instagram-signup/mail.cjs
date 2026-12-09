@@ -31,9 +31,10 @@ function createMail(base = 'http://127.0.0.1:3999') {
     async status() {
       const capabilities = await authority();
       const {data} = await http.get('/api/accounts');
+      const mayShare = Array.isArray(capabilities.sharedPurposes) && capabilities.sharedPurposes.includes('instagram');
       return {authority: 'cloud', proxyConfigured: capabilities.proxyConfigured === true,
         inboxes: data.length, eligible: data.filter(account => !account.uses?.instagram &&
-          !Object.values(account.uses || {}).some(use => use?.exclusive)).length};
+          (mayShare || !Object.values(account.uses || {}).some(use => use?.exclusive))).length};
     },
     async reserve() {
       await authority();
