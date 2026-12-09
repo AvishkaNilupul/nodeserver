@@ -131,3 +131,22 @@ test('Batch route creates a running batch capped at the requested count and expo
   }
   assert.fail('Batch did not reach a terminal state in time');
 });
+
+test('Batch eligibility includes saved cookie-only HTTP accounts while excluding suspended and browser accounts',async t=>{
+  const {directory,apiSessionRoot}=await harness(t);
+  const accounts=[
+    {id:'cookie-only',username:'cookie.only',status:'created',saveSession:true},
+    {id:'permanent',username:'permanent',status:'created',saveSession:true},
+    {id:'suspended',username:'suspended',status:'suspended',saveSession:true},
+    {id:'browser-only',username:'browser.only',status:'created',saveSession:true},
+    {id:'no-session',username:'no.session',status:'created',saveSession:false},
+  ];
+  await seed(directory,accounts,apiSessionRoot);
+  for(const [id,patch] of [['cookie-only',{port:null}],['browser-only',{backend:'browser'}]]){
+    const v=new LocalVault(path.join(apiSessionRoot,id,'saved-session'));Object.assign(v.data.accounts[0],patch);v.save();
+  }
+  const {result,listener,ready}=server(t,directory,apiSessionRoot);await ready;t.after(()=>listener.close());
+  const port=listener.address().port;
+  assert.equal((await request(port,result.token,'/api/batch/follow/eligible?username=someone')).data.count,2);
+  assert.equal((await request(port,result.token,'/api/batch/follow/eligible?username=cookie.only')).data.count,1);
+});

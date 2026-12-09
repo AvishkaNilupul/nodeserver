@@ -414,7 +414,7 @@ function createApp({dataDir = DEFAULT_DIR, port = PORT, mail = createMail(), pre
       if (account.username.toLowerCase() === lower) return false;
       if (busyAccounts.has(account.id)) return false;
       const session = accountSession(account, apiSessionRoot);
-      return session && session.backend === 'http' && session.serviceConfigured !== false;
+      return session && session.backend === 'http';
     });
   }
   app.get('/api/batch/follow/eligible', auth, (req, res) => {

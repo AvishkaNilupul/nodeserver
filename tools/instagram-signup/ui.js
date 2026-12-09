@@ -221,7 +221,7 @@ let batchId = null, batchPollTimer = null, batchBusy = false;
 const batchStateLabel = {queued:'Queued', running:'Following…', complete:'Followed', failed:'Failed', uncertain:'Uncertain', skipped:'Skipped'};
 function countAvailable() {
   const target = ($('batchTarget').value || '').trim().replace(/^@/, '').toLowerCase();
-  return (state?.history || []).filter(row => row.status === 'created' && row.apiSession?.backend === 'http' && row.apiSession.serviceConfigured !== false && row.username.toLowerCase() !== target).length;
+  return (state?.history || []).filter(row => row.status === 'created' && row.apiSession?.backend === 'http' && row.username.toLowerCase() !== target).length;
 }
 function updateBatchAvailableLabel() {
   if (!$('batchPanel') || $('batchPanel').hidden) return;
