@@ -118,3 +118,9 @@ Each account's `InstagramApiTest/accounts/<id>/authenticator/` directory contain
 its encrypted vault and vault key. Preserve BOTH with the latest saved sessions
 and operation journals when backing up. Older full snapshots predate these keys;
 do not restore one over the latest authenticator directories after enabling 2FA.
+# Public profile visibility checks
+
+Account History has **Check public profiles** for all completed and suspended accounts, plus a per-account check. These checks use the Mac's normal connection to fetch public profile HTML: no proxy, browser, account login, saved cookies, or cookie reuse. Nothing is posted or changed on Instagram.
+
+Results are **Public profile visible**, **Profile unavailable · suspension unconfirmed**, or **Public check inconclusive**, with the check time. An unavailable public profile can also mean a renamed, removed or deactivated account; it does not automatically mark an account suspended or change its posting schedule. Login redirects, connection errors and access limits remain inconclusive. Checks are sequential, spaced 1.5 seconds apart, stop on access limits, and have a one-minute start cooldown. Results persist in `public-profile-checks.json` in the local Studio data directory. Interrupted batches are not replayed automatically. Page visits only read saved local results; Instagram requests start when a check button is clicked.
+

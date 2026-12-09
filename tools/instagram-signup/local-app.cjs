@@ -495,9 +495,10 @@ function createApp({dataDir = DEFAULT_DIR, port = PORT, mail = createMail(), pre
     res.json({ok: true, batch: publicBatch(batch)});
   });
   const authenticator=require('./authenticator-routes.cjs').registerAuthenticator({app,auth,vault,dataDir,apiSessionRoot});
+  const publicProfiles=require('./public-profile.cjs').registerPublicProfiles({app,auth,vault,dataDir});
   app.use((error, _req, res, _next) => res.status(error.input ? 400 : 503).json({ok: false,
     error: error.input ? error.message : 'Operation could not finish. Check cloud mail/proxy connectivity; keep the same signup to resume.'}));
-  return {app, vault, token, authenticator};
+  return {app, vault, token, authenticator, publicProfiles};
 }
 if (require.main === module) createApp().app.listen(PORT, '127.0.0.1', () => console.log('Instagram Studio: http://127.0.0.1:' + PORT));
 module.exports = {createApp, DEFAULT_DIR, PORT, validSettings, publicSession, cleanTargetUsername, BATCH_FOLLOW_MAX, BATCH_FOLLOW_CONCURRENCY};

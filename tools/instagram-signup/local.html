@@ -76,6 +76,10 @@
         <div id="batchProgress" class="batch-progress" hidden></div>
       </div>
       <div class="card history-card"><div class="history-heading"><div><h2>Account History</h2><p id="historyDescription">Successfully created accounts, with their saved details.</p></div><input id="search" type="search" placeholder="Search username, email or IP…" aria-label="Search account history"></div>
+        <div class="history-filters">
+          <button type="button" id="checkPublicProfiles" class="secondary">Check public profiles</button>
+          <span id="publicProfilesProgress" class="hint" role="status" aria-live="polite">Normal connection · no cookies or login</span>
+        </div>
         <div class="history-filters" role="group" aria-label="Account groups">
           <button type="button" class="history-filter active" data-history-filter="created" aria-pressed="true" aria-controls="historyTable">Live <b id="createdHistoryCount">0</b></button>
           <button type="button" class="history-filter" data-history-filter="suspended" aria-pressed="false" aria-controls="historyTable">Suspended <b id="suspendedHistoryCount">0</b></button>

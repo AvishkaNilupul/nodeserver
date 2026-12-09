@@ -2,6 +2,8 @@ const $ = id => document.getElementById(id);
 let token = document.querySelector('meta[name="local-token"]').content;
 let state, helper = false, busy = false, selected = null, revealed = false, loaded = false, refreshBusy = false, historySignature = null;
 let historyFilter = 'created';
+let publicProfiles = {results:{},busy:false};
+const publicProfileLabel = result => ({visible:'Public profile visible',unavailable:'Profile unavailable · suspension unconfirmed',inconclusive:'Public check inconclusive'}[result?.state] || 'Public profile not checked');
 async function api(path, body) {
   const request = () => fetch(path, {method: body === undefined ? 'GET' : 'POST',
     headers: {'X-Local-Token': token, 'Content-Type': 'application/json'}, signal:path==='/api/signup-status'?AbortSignal.timeout(5000):undefined, body: body === undefined ? undefined : JSON.stringify(body)});
@@ -51,7 +53,7 @@ function renderHistory() {
   $('asideHistoryCount').textContent = history.length - createdCount - suspendedCount;
   $('historyDescription').textContent = historyFilter === 'suspended' ? 'Accounts confirmed suspended by Instagram. Excluded from live actions and automatic posting.' : historyFilter === 'created' ? 'Live accounts, with their saved details.' : 'Set-aside signups, unfinished attempts and accounts marked dead.';
   const rows = history.filter(s => (historyFilter === 'created' ? s.status === 'created' : historyFilter === 'suspended' ? s.status === 'suspended' : !['created','suspended'].includes(s.status)) && [s.username, s.email, s.creationLocation?.ip, s.status].join(' ').toLowerCase().includes(term));
-  const signature = JSON.stringify([historyFilter, term, rows]);
+  const signature = JSON.stringify([historyFilter, term, rows, publicProfiles.results, publicProfiles.busy]);
   if (signature === historySignature) return;
   historySignature = signature;
   const container = $('historyTable'); container.replaceChildren();
@@ -67,6 +69,12 @@ function renderHistory() {
     const connection = document.createElement('td'), ip = document.createElement('span'), place = document.createElement('span'); ip.textContent = row.creationLocation?.ip || 'Not recorded'; place.className = 'sub'; place.textContent = [row.creationLocation?.city, row.creationLocation?.country].filter(Boolean).join(', '); connection.append(ip, place);
     const created = document.createElement('td'); created.textContent = date(row.completedAt || row.createdAt);
     const action = document.createElement('td'), details = document.createElement('button'); details.className = 'text-button'; details.textContent = row.status === 'created' && row.apiSession?.backend === 'http' && row.apiSession.saved !== false ? 'Manage account ↗' : 'View details ↗'; details.onclick = () => showDetails(row); action.append(details);
+    if (['created','suspended'].includes(row.status)) {
+      const savedCheck=publicProfiles.results[row.id],result=savedCheck?.username===row.username?savedCheck:null, summary=document.createElement('span'), check=document.createElement('button');
+      summary.className='sub';summary.textContent=publicProfileLabel(result)+(result?' · '+date(result.checkedAt):'');
+      check.type='button';check.className='text-button';check.textContent='Check public profile';check.disabled=publicProfiles.busy;
+      check.onclick=()=>startPublicProfiles([row.id]);status.append(summary);action.append(check);
+    }
     tr.append(identity, status, connection, created, action); body.append(tr);
   }
   table.append(body); container.append(table);
@@ -358,6 +366,7 @@ async function refresh() {
       loaded = true;
     }
     await refreshSignupStatus();
+    await refreshPublicProfiles();
     renderHistory(); updateBatchAvailableLabel();
   } catch (error) {notice(error.message, true);} finally {refreshBusy = false;}
 }
@@ -407,3 +416,21 @@ async function loadFollowHistory(account){
  catch(error){if(selected?.id===account.id)box.textContent=error.message;}
 }
 $('loadFollowHistory').onclick=()=>loadFollowHistory(selected);
+
+function renderPublicProfiles() {
+  $('checkPublicProfiles').disabled=publicProfiles.busy;
+  const batch=publicProfiles.batch;
+  $('publicProfilesProgress').textContent=batch
+    ? (publicProfiles.busy?'Checking public profiles':batch.state==='complete'?'Public checks finished':batch.state==='blocked'?'Public checks stopped: Instagram limited access':'Public check interrupted')+' · '+batch.done+'/'+batch.total+' · normal connection, no cookies'
+    : 'Normal connection · no cookies or login';
+}
+async function refreshPublicProfiles() {
+  try {publicProfiles=await api('/api/public-profiles');renderPublicProfiles();}
+  catch {$('publicProfilesProgress').textContent='Public check service unavailable; saved results retained.';}
+}
+async function startPublicProfiles(ids) {
+  $('checkPublicProfiles').disabled=true;
+  try {publicProfiles=await api('/api/public-profiles/check',ids?{ids}:{});historySignature=null;renderPublicProfiles();renderHistory();}
+  catch(error){notice(error.message,true);$('checkPublicProfiles').disabled=publicProfiles.busy;}
+}
+$('checkPublicProfiles').onclick=()=>startPublicProfiles();
