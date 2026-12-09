@@ -10,7 +10,7 @@ function inputError(message) {return Object.assign(Error(message), {input:true})
 function validateAction(body) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) throw inputError('Choose an account action');
   const {action, key, ...input} = body;
-  if (!['check','upload','photo','bio','follow','unfollow','follow-status','status'].includes(action)) throw inputError('Unknown account action');
+  if (!['check','upload','photo','photo-if-missing','bio','follow','unfollow','follow-status','status'].includes(action)) throw inputError('Unknown account action');
   if (action !== 'check' && !/^[A-Za-z0-9_-]{8,100}$/.test(key || '')) throw inputError('A valid operation key is required');
   try {
     if (action === 'check' || action === 'status') {
@@ -30,7 +30,7 @@ function validateAction(body) {
 }
 async function performAccountAction(account, body, root, fetcher, temporaryPort) {
   const value = validateAction(body);
-  const mutationRoute = {upload:'upload', photo:'profile-photo', bio:'profile', follow:'follow', unfollow:'unfollow'}[value.action];
+  const mutationRoute = {upload:'upload', photo:'profile-photo', 'photo-if-missing':'profile-photo-if-missing', bio:'profile', follow:'follow', unfollow:'unfollow'}[value.action];
   const expectedHash = mutationRoute && crypto.createHash('sha256').update(JSON.stringify({name:mutationRoute,input:value.input,account:account.id})).digest('hex');
   const matches = operation => operation?.account === account.id && operation.key === value.key && operation.hash === expectedHash;
   if (account.status !== 'created') throw inputError('Select a created account');

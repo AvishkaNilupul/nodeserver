@@ -138,6 +138,11 @@ function createApp({dataDir = DEFAULT_DIR, port = 4115, account = firstAccount()
     fs.writeFileSync(file,await normalizeImage(b.imageBase64,true),{mode:0o600});
     try {return await driver.updatePhoto(file,submitted);} finally {fs.unlinkSync(file);}
   });
+  route('profile-photo-if-missing',imageInput,async(b,submitted)=>{
+    if(driver.backend!=='http')throw new ActionError('HTTP_REQUIRED','Missing-picture updates require HTTP mode',400);
+    const file=path.join(dataDir,'profile-photo-if-missing.jpg');fs.writeFileSync(file,await normalizeImage(b.imageBase64,true),{mode:0o600});
+    try{return await driver.updatePhoto(file,submitted,{onlyIfMissing:true})}finally{fs.unlinkSync(file)}
+  });
   route('profile-photo', () => ({}), (_b,submitted) => driver.removePhoto(submitted), true, 'delete');
   route('upload', b => {
     imageInput(b);

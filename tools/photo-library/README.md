@@ -78,3 +78,18 @@ results remain paused. Keep the current `autopost.json` AND `library.json` ledge
 together when backing up. Never restore an old schedule over newer publication
 history. Autonomous jobs were tested with a fake clock and mock publisher;
 enablement was verified live without forcing an immediate Instagram publication.
+
+## Profile pictures
+
+The Auto posting tab also shows a separate missing-picture queue. Enabling it
+checks current created HTTP-cookie accounts and keeps any existing avatar. Only
+accounts verified to have no picture receive a different CC0/public-domain place
+or nature image; bios are unchanged. A second fresh check immediately before
+upload preserves a picture added since the first check. Future-account inclusion
+is a separate setting, off by default. This feature has its own pause control.
+
+`profile-pictures.json` stores per-account checks, selected photo, operation key
+and verified outcomes. An interrupted or ambiguous update becomes uncertain,
+with no automatic second upload. Read/preparation failures remain visible as
+needs-attention. Preserve this ledger with the library and Studio journals during
+backup/recovery. The underlying HTTP image verification checks the saved avatar.

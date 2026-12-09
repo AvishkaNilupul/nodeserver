@@ -246,8 +246,10 @@ class HttpDriver {
     if(response.status!==200)fail('PHOTO_UNAVAILABLE','Could not read the persisted profile image',502);
     return Buffer.from(response.body);
   }
-  async updatePhoto(file,submitted=()=>{}) {
-    await this.profile();const expected=fs.readFileSync(file),{imageDifference}=require('./image.cjs');
+  async updatePhoto(file,submitted=()=>{},{onlyIfMissing=false}={}) {
+    await this.profile();if(onlyIfMissing&&this.viewer.has_profile_pic===true)return {changed:false,skipped:true,reason:'profile-picture-already-set',verified:true,backend:'http'};
+    if(onlyIfMissing&&this.viewer.has_profile_pic!==false)fail('PROFILE_UNVERIFIED','Cannot determine whether this account already has a profile picture');
+    const expected=fs.readFileSync(file),{imageDifference}=require('./image.cjs');
     if(this.viewer.has_profile_pic && await imageDifference(expected,await this.photoBytes(this.viewer.profile_pic_url_hd||this.viewer.profile_pic_url))<8)
       return {changed:false,removed:false,verified:true,backend:'http'};
     submitted();const uploadId=await this.stagePhoto(file);await this.graphql('photo',{upload_id:uploadId});

@@ -35,8 +35,20 @@ function createApp({dataDir=DEFAULT_DIR,port=PORT,provider=commons,makerFetch=fe
  app.get('/api/autopost',auth,(_q,r)=>r.json({ok:true,autopost:scheduler.status()}));
  app.post('/api/autopost/check',auth,async(q,r,next)=>{try{r.json({ok:true,autopost:await scheduler.reconcile(q.body.accountId)})}catch(e){next(e)}});
  app.post('/api/autopost',auth,async(q,r,next)=>{try{r.json({ok:true,autopost:await scheduler.configure(q.body)})}catch(e){next(e)}});
+ let avatarPool=[],avatarPage=0;
+ const {createPictureWorker}=require('./profile-pictures.cjs');
+ const pictures=createPictureWorker({file:path.join(dataDir,'profile-pictures.json'),accounts,
+  check:async a=>{const result=await maker('/api/accounts/'+encodeURIComponent(a.id)+'/api-connect',{});if(result.identity?.username!==a.username||result.identity.backend!=='http')throw Error('Account identity mismatch');return result.profile?.profilePhoto?.present;},
+  photo:async()=>{const used=new Set(pictures.status().entries.map(a=>a.photoId));let selected;
+   for(let attempt=0;attempt<4&&!selected;attempt++){selected=avatarPool.find(p=>!used.has(p.id));if(!selected){const themes=['forest','coast','mountain','garden'];const result=await provider.search(themes[avatarPage%themes.length]+' incategory:"CC-Zero"',Math.floor(avatarPage/themes.length)*24);avatarPage++;avatarPool=result.photos.filter(p=>/^(CC0(?: 1\.0)?|Public domain)$/i.test(p.license)&&!/(painting|drawing|illustration|sketch|generated|midjourney|stable diffusion|portrait)/i.test(p.title+' '+(p.description||'')));selected=avatarPool.find(p=>!used.has(p.id));}}
+   if(!selected)throw Error('No suitable unused public-domain picture found');let stored=library.photos.find(p=>p.id===selected.id);if(!stored){const bytes=await provider.download(selected);fs.writeFileSync(path.join(dataDir,selected.id+'.jpg'),bytes,{mode:0o600});stored={...selected,purpose:'profile-picture',savedAt:new Date().toISOString(),size:bytes.length};library.photos.unshift(stored);persist()}return stored;
+  },
+  apply:async(a,p)=>{const result=await maker('/api/accounts/'+encodeURIComponent(a.id)+'/actions',{action:'photo-if-missing',key:a.key,imageBase64:fs.readFileSync(path.join(dataDir,p.id+'.jpg')).toString('base64')});return result.operation;}
+ });
+ app.get('/api/profile-pictures',auth,(_q,r)=>r.json({ok:true,pictures:pictures.status()}));
+ app.post('/api/profile-pictures',auth,async(q,r,next)=>{try{const result=await pictures.configure(q.body);r.json({ok:true,pictures:result});pictures.drain().catch(()=>{});}catch(e){next(e)}});
  for(const op of Object.values(library.operations))if(op.state==='publishing'){op.state='uncertain';op.error='Library restarted during publication. Check Instagram Studio before any retry.';persist()}
- app.use((e,_q,r,_n)=>r.status(400).json({ok:false,error:e.message||'Operation failed'}));return {app,token,dataDir,scheduler};
+ app.use((e,_q,r,_n)=>r.status(400).json({ok:false,error:e.message||'Operation failed'}));return {app,token,dataDir,scheduler,pictures};
 }
-if(require.main===module){const runtime=createApp();runtime.app.listen(PORT,'127.0.0.1',()=>{console.log('Photo Library: http://127.0.0.1:'+PORT);runtime.scheduler.tick();setInterval(()=>runtime.scheduler.tick(),60000).unref()});}
+if(require.main===module){const runtime=createApp();runtime.app.listen(PORT,'127.0.0.1',()=>{console.log('Photo Library: http://127.0.0.1:'+PORT);runtime.scheduler.tick();runtime.pictures.drain();setInterval(()=>{runtime.scheduler.tick();runtime.pictures.drain()},60000).unref()});}
 module.exports={createApp,PORT,DEFAULT_DIR};
