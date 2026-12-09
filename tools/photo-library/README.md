@@ -47,3 +47,33 @@ Before replacing code, stop only `com.avishka.place-photo-library`; restart it w
 the installer after restoring. Do not overwrite the current operation ledger with
 an older snapshot after posts have been sent. Earlier Instagram-only frozen
 snapshots predate this separate app and do not include it.
+
+## Automatic posting
+
+Owner-selected cadence: one post per account every48–72 hours, with independent
+random times. All current and future created HTTP-cookie accounts are included.
+The **Auto posting** tab lists next times, last post links, per-account pause and
+global pause controls. Enabling schedules first posts48–72 hours ahead; it does
+not immediately post to all accounts. The first live enablement covered19 accounts.
+
+The persistent library process checks every minute while this Mac is awake and
+Instagram Studio is available. `autopost.json` stores settings, next times and
+publication jobs before submission. After long offline/sleep periods, overdue
+slots are spread across1–6 hours rather than published as a catch-up batch. Pausing
+while a photo is being prepared prevents submission; an already submitted publish
+may still finish. Future accounts receive a new48–72-hour first slot on discovery.
+
+Each job picks an unused saved photo or searches Commons for a country/topic
+photo, saves it, creates a scene-based English caption from curated variations,
+and passes it to the existing credited manual publish route. This does not use a
+paid caption model. Captions avoid inventing personal visits. Photographs are not
+repeated across recorded library publication operations. Image/source/credit
+filters are identical to the manual library.
+
+Unknown or interrupted publication results pause that account without retrying.
+**Check result** reconciles the original Studio operation key; verified completion
+resumes its next slot, a confirmed failure can be manually resumed, and unresolved
+results remain paused. Keep the current `autopost.json` AND `library.json` ledgers
+together when backing up. Never restore an old schedule over newer publication
+history. Autonomous jobs were tested with a fake clock and mock publisher;
+enablement was verified live without forcing an immediate Instagram publication.
