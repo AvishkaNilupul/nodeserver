@@ -3029,7 +3029,15 @@ async function g2gRefreshAccess({ rejectedAccessToken } = {}) {
       )
         return current.accessToken;
       const active = g2gCheckSession(current);
-      const exchange = current.cookie
+      // Seller Orders still uses the legacy website renewal, even though the
+      // homepage uses SSR. Explicit selection prevents a failed renewal from
+      // probing another login transport or silently shortening that session.
+      const mode = process.env.G2G_AUTH_MODE || "auto";
+      if (!["auto", "seller"].includes(mode))
+        throw new Error("G2G authentication mode is invalid");
+      if (mode === "seller" && (!current.refreshToken || !current.activeDeviceToken))
+        throw new Error("G2G seller renewal requires refresh and device tokens");
+      const exchange = mode !== "seller" && current.cookie
         ? g2gExchangeViaCookie
         : g2gExchangeAccess;
       return exchange(current, active, lease);
@@ -3065,6 +3073,7 @@ async function g2gSaveRotation(keys, values, lease) {
 async function g2gExchangeAccess(keys, state, lease) {
   await lease.assertOwned();
   let body;
+  let response;
   try {
     const r = await axios.post(
       G2G_SLS + "/user/refresh_access",
@@ -3078,6 +3087,8 @@ async function g2gExchangeAccess(keys, state, lease) {
         ...g2gAuthTransport(),
         headers: {
           "Content-Type": "application/json",
+          Accept: "application/json",
+          ...(keys.accessToken ? { authorization: keys.accessToken } : {}),
           Origin: G2G_WEB,
           Referer: G2G_WEB + "/",
           "User-Agent": G2G_UA,
@@ -3085,12 +3096,19 @@ async function g2gExchangeAccess(keys, state, lease) {
         timeout: 20000,
       },
     );
+    response = r;
     body = r.data || {};
   } catch (e) {
-    if (e.response?.status === 440) {
+    if ([401, 440].includes(e.response?.status) ||
+        [4001, 4401].includes(Number(e.response?.data?.code)) ||
+        e.response?.data?.messages?.some(m => [4001, 4401].includes(Number(m.code)))) {
       throw g2gRejectSession(state, "legacy", e.response);
     }
     g2gError("G2G refresh", e);
+  }
+  if ([4001, 4401].includes(Number(body.code)) ||
+      body.messages?.some(m => [4001, 4401].includes(Number(m.code)))) {
+    throw g2gRejectSession(state, "legacy", response);
   }
   const d = body.payload || body.data || body;
   const access = d.access_token || d.accessToken;
@@ -3106,6 +3124,23 @@ async function g2gExchangeAccess(keys, state, lease) {
   if (d.refresh_token) next.refreshToken = d.refresh_token;
   if (d.active_device_token) next.activeDeviceToken = d.active_device_token;
   if (d.long_lived_token) next.longLivedToken = d.long_lived_token;
+  const expiry = (value) => {
+    if (typeof value !== "number" || !Number.isFinite(value)) return "-";
+    const date = new Date(value);
+    return Number.isFinite(date.getTime()) ? date.toISOString() : "-";
+  };
+  console.log("g2g seller renewal: access-exp=" + expiry(d.access_token_exp) +
+    " refresh-exp=" + expiry(d.refresh_token_exp) +
+    " long-lived-exp=" + expiry(d.long_lived_token_exp));
+  // Keep the pasted cookie representation in step with payload rotation.
+  // Otherwise a later save could resurrect the old trio from that cookie.
+  if (keys.cookie) {
+    const jar = g2gCookieJar(keys.cookie);
+    for (const [name, field] of Object.entries(G2G_TRIO_COOKIES)) {
+      if (next[field]) jar.set(name, next[field]);
+    }
+    next.cookie = g2gJarHeader(jar);
+  }
   await g2gSaveRotation(keys, next, lease);
   return access;
 }

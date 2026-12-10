@@ -440,3 +440,93 @@ test("a seller ID and cookie can read orders without separate legacy credentials
   await assert.rejects(missingSeller.mp.g2gOrderCounts(), /not configured/);
   assert.equal(missingSeller.calls.length, 0);
 });
+
+
+test("seller mode uses the website refresh with raw authorization and rotates both representations", async () => {
+  const previous = process.env.G2G_AUTH_MODE;
+  process.env.G2G_AUTH_MODE = "seller";
+  try {
+    const { mp, calls, g2g } = loadG2G({
+      keys: { cookie: COOKIE, longLivedToken: "long-original" },
+      respond: (call) => {
+        assert.ok(call.url.endsWith("/user/refresh_access"));
+        assert.equal(call.headers.authorization, STALE_TOKEN);
+        assert.equal(call.body.refresh_token, "rt-original");
+        assert.equal(call.body.long_lived_token, "long-original");
+        return okBody({ access_token: FRESH_TOKEN, refresh_token: "5700688.rotated",
+          active_device_token: "device-rotated", long_lived_token: "long-rotated" });
+      },
+    });
+    assert.equal(await mp.g2gRefreshAccess(), FRESH_TOKEN);
+    assert.equal(calls.length, 1);
+    assert.equal(g2g().refreshToken, "5700688.rotated");
+    assert.equal(g2g().longLivedToken, "long-rotated");
+    assert.match(g2g().cookie, /refresh_token=5700688.rotated/);
+    assert.match(g2g().cookie, /active_device_token=device-rotated/);
+    assert.match(g2g().cookie, /long_lived_token=long-rotated/);
+    assert.match(g2g().cookie, /S3RM=s3rm/);
+  } finally {
+    if (previous === undefined) delete process.env.G2G_AUTH_MODE;
+    else process.env.G2G_AUTH_MODE = previous;
+  }
+});
+
+test("invalid seller renewal configuration fails before sending any request", async () => {
+  const previous = process.env.G2G_AUTH_MODE;
+  try {
+    for (const [mode, keys, message] of [
+      ["typo", {cookie: COOKIE}, /mode is invalid/],
+      ["seller", {cookie: COOKIE, refreshToken: ""}, /requires refresh and device/],
+    ]) {
+      process.env.G2G_AUTH_MODE = mode;
+      const {mp, calls} = loadG2G({keys});
+      await assert.rejects(mp.g2gRefreshAccess(), message);
+      assert.equal(calls.length, 0);
+    }
+  } finally {
+    if (previous === undefined) delete process.env.G2G_AUTH_MODE;
+    else process.env.G2G_AUTH_MODE = previous;
+  }
+});
+
+test("seller rejection never falls back to SSR or writes rotated credentials", async () => {
+  const previous = process.env.G2G_AUTH_MODE;
+  process.env.G2G_AUTH_MODE = "seller";
+  try {
+    const {mp, calls, g2g} = loadG2G({ keys: {cookie: COOKIE},
+      respond: () => { throw httpError(440, {code: 4401}); } });
+    await assert.rejects(mp.g2gRefreshAccess(), /upstream legacy rejection/);
+    await assert.rejects(mp.g2gRefreshAccess(), /local cooldown/);
+    assert.equal(calls.length, 1);
+    assert.equal(g2g().cookie, COOKIE);
+    assert.equal(g2g().accessToken, STALE_TOKEN);
+  } finally {
+    if (previous === undefined) delete process.env.G2G_AUTH_MODE;
+    else process.env.G2G_AUTH_MODE = previous;
+  }
+});
+
+
+test("seller 401/4001 and in-band refusal codes enter cooldown without another request", async () => {
+  const previous = process.env.G2G_AUTH_MODE;
+  process.env.G2G_AUTH_MODE = "seller";
+  try {
+    for (const reply of [
+      () => { throw httpError(401, {code:4001}); },
+      () => { throw httpError(403, {code:4401}); },
+      () => ({status:200, data:{code:4001}}),
+      () => ({status:200, data:{code:4401}}),
+      () => ({status:200, data:{messages:[{code:4401}]}}),
+    ]) {
+      const {mp,calls,g2g} = loadG2G({keys:{cookie:COOKIE},respond:reply});
+      await assert.rejects(mp.g2gRefreshAccess(), /upstream legacy rejection/);
+      await assert.rejects(mp.g2gRefreshAccess(), /local cooldown/);
+      assert.equal(calls.length, 1);
+      assert.equal(g2g().cookie, COOKIE);
+      assert.equal(g2g().accessToken, STALE_TOKEN);
+    }
+  } finally {
+    if (previous === undefined) delete process.env.G2G_AUTH_MODE;
+    else process.env.G2G_AUTH_MODE = previous;
+  }
+});
