@@ -1781,6 +1781,45 @@ Reliable Daily Rewards</textarea
       </div>
     </div>
 
+    <template id="g2gSellerBrowserTemplate">
+      <section class="g2g-api" aria-label="G2G seller browser">
+        <h4>Seller browser</h4>
+        <div class="mp-hint">Open <strong>G2G Seller Browser.command</strong> from your Mac’s Applications folder and sign in to G2G. You can close the viewer after signing in.</div>
+        <output data-browser-status role="status">Checking the seller browser…</output>
+        <button class="btn" type="button" data-browser-check>Check connection</button>
+        <form data-browser-orders>
+          <label for="g2gBrowserQueue">Seller Orders queue</label>
+          <select id="g2gBrowserQueue" name="queue">
+            <option value="all">All</option>
+            <option value="preparing">Preparing</option>
+            <option value="delivering">Delivering</option>
+            <option value="completed">Completed</option>
+            <option value="cancelled">Cancelled</option>
+            <option value="verifying_payment">Verify payment</option>
+            <option value="issues">Resolution</option>
+            <option value="to_pay">Pending buyer payment</option>
+          </select>
+          <div class="mp-actions"><button class="btn primary" type="submit" disabled>Read queue</button></div>
+        </form>
+        <div class="mp-hint">Open an order to hand it over, chat with the buyer or upload delivery proof on the seller desktop.</div>
+        <output data-browser-summary role="status"></output>
+        <ul data-browser-rows hidden></ul>
+        <form data-browser-lookup>
+          <label for="g2gBrowserOrderId">Order item ID</label>
+          <input id="g2gBrowserOrderId" name="orderItemId" maxlength="128" required autocomplete="off" spellcheck="false" />
+          <div class="mp-actions"><button class="btn" type="submit" disabled>Look up order item</button></div>
+        </form>
+        <div data-browser-lookup-result class="mp-hint" role="status"></div>
+        <form data-browser-offer>
+          <label for="g2gBrowserOfferId">Offer ID</label>
+          <input id="g2gBrowserOfferId" name="offerId" placeholder="G…" pattern="G[A-Za-z0-9]{2,64}" maxlength="65" required autocomplete="off" />
+          <div class="mp-actions"><button class="btn" type="submit" disabled>Read offer</button></div>
+        </form>
+        <output data-browser-offer-result role="status"></output>
+        <div class="mp-hint">The existing stock and pricing jobs can update positive stock and USD prices on supported live, manually delivered Game Items offers.</div>
+      </section>
+    </template>
+
     <template id="g2gSellerApiTemplate">
       <section class="g2g-api" aria-label="G2G seller API">
         <h4>Seller API</h4>
@@ -2399,6 +2438,7 @@ Reliable Daily Rewards</textarea
     <div class="toast" id="toast"></div>
 
     <script src="/theme.js"></script>
+    <script src="/g2g-seller-browser.js"></script>
     <script src="/g2g-seller-api.js"></script>
     <script>
       var $ = function (id) {
@@ -3898,7 +3938,7 @@ Reliable Daily Rewards</textarea
       // under the marketplace heading in the keys modal.
       var MP_KEY_NOTES = {
         g2g: [
-          "Stock updates, chat delivery and proof uploads use the seller web session. " +
+          "Legacy automatic buyer delivery and proof uploads use this saved session. " +
             "G2G sets its expiry. Test checks whether the session works now.",
           "When replacing a session, paste its complete cookie header. " +
             "The seller ID and renewal fields can stay blank when included in that header.",
@@ -3960,8 +4000,8 @@ Reliable Daily Rewards</textarea
                 : ' <span style="color:#e0a34e;font-size:12px">not configured</span>';
             var heading = "<h4>" + esc(MP_LABELS[mp]) + statusBadge + "</h4>";
             if (mp === "g2g") {
-              heading = '<h4>G2G</h4><div data-g2g-seller-api></div>' +
-                '<details class="mp-adv"><summary>Seller web session' + statusBadge + "</summary>";
+              heading = '<h4>G2G</h4><div data-g2g-seller-browser></div><details class="mp-adv"><summary>Official seller API</summary><div data-g2g-seller-api></div></details>' +
+                '<details class="mp-adv"><summary>Saved cookie and token' + statusBadge + "</summary>";
             }
             return (
               '<div class="mp-keysblock">' + heading +
@@ -3978,6 +4018,8 @@ Reliable Daily Rewards</textarea
             );
           })
           .join("");
+        var sellerBrowser = box.querySelector("[data-g2g-seller-browser]");
+        if (sellerBrowser) mountG2gSellerBrowser(sellerBrowser, api);
         var sellerApi = box.querySelector("[data-g2g-seller-api]");
         if (sellerApi) mountG2gSellerApi(sellerApi, api);
       }
@@ -3993,6 +4035,7 @@ Reliable Daily Rewards</textarea
       });
       $("mpKeysClose").addEventListener("click", function () {
         $("mpKeysOverlay").classList.remove("open");
+        document.querySelector("[data-g2g-seller-browser]")?.replaceChildren();
         document.querySelector("[data-g2g-seller-api]")?.replaceChildren();
       });
 

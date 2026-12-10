@@ -1,0 +1,7 @@
+# Chromium uses its native user-namespace sandbox on Ubuntu hosts that
+# restrict unprivileged user namespaces. Only this root-owned binary qualifies.
+abi <abi/4.0>,
+include <tunables/global>
+profile g2g-seller-chromium /opt/g2g-seller-browser/chromium/chrome flags=(unconfined) {
+  userns,
+}

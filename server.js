@@ -49,6 +49,7 @@ const farm2Routes = require("./routes/farm2Routes");
 const farm2 = require("./utils/farm2");
 const marketplaceRoutes = require("./routes/marketplaceRoutes");
 const g2gSellerApiRoutes = require("./routes/g2gSellerApiRoutes");
+const g2gBrowserRoutes = require("./routes/g2gBrowserRoutes");
 const accountListingRoutes = require("./routes/accountListingRoutes");
 const backupRoutes = require("./routes/backupRoutes");
 const shopRoutes = require("./routes/shopRoutes");
@@ -858,6 +859,7 @@ app.use(enforce2fa, chzzkRoutes);
 app.use(enforce2fa, codeShopRoutes.router);
 app.use(enforce2fa, marketplaceRoutes);
 app.use(enforce2fa, g2gSellerApiRoutes);
+app.use("/marketplaces/g2g/browser", g2gBrowserRoutes);
 // Account listings (docs/ACCOUNT-LISTINGS-CONTRACT.md): owner-supplied account
 // stock. Mounted after marketplaceRoutes because it shares that tab's publish
 // modal, and every route inside is superadmin-only.

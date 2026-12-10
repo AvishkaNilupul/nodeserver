@@ -1,5 +1,13 @@
 # G2G.com integration — verified contract + build notes
 
+## Persistent seller browser (2026-12-10)
+
+Open **G2G Seller Browser.command** on the operator Mac and sign in on G2G. Chromium and its profile live on the server. Closing the viewer keeps the browser running. Use **Listings → Marketplace keys → G2G → Seller browser** to check the session, read a queue, look up an order or offer, or open an order on the private desktop. If G2G asks for sign-in or account verification again, complete it in that same window.
+
+Nodeserver sends named operations over a local Unix socket. The browser verifies the seller identity on the website's own Sold Orders request. It opens G2G’s order, chat and offer pages. A queue read shows whether the current page exhausts the results. Opening buyer chat checks the active recipient against the order and returns to the order’s Chat link when the selected recipient is unclear.
+
+When the saved web session expires, existing paid-order monitoring can read counts from the browser. Any paid order needing handover goes to the operator. Existing single-field positive stock and USD price updates can use the website’s **Restock** and **Price setting** dialogs for eligible live manual Game Items offers. Both paths verify the offer before editing and read back a confirmed update. Delivery, uploading proof, account inventory, listing publication and delisting are available to the operator through G2G’s own controls. Their existing unattended jobs still require the legacy session.
+
 ## Seller API and web session (2026-12-10)
 
 A fresh Chrome reload of **Seller Orders** returned HTTP 200 for the order list and the order counts after the browser had been signed in for at least 2h20m. Those reads use G2G's web session. A copied login can reach its fixed deadline while its short-lived access token is still being renewed.

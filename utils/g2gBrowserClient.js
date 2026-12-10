@@ -1,0 +1,132 @@
+"use strict";
+
+const http = require("node:http");
+const SOCKET = "/run/g2g-seller-browser/worker.sock";
+const QUEUES = new Set([
+  "all",
+  "verifying_payment",
+  "preparing",
+  "delivering",
+  "completed",
+  "cancelled",
+  "issues",
+  "to_pay",
+]);
+const CODES = new Set([
+  "SIGN_IN_REQUIRED",
+  "VERIFICATION_REQUIRED",
+  "SELLER_UI_UNAVAILABLE",
+  "UNVERIFIED_SELLER",
+  "OFFER_UPDATE_UNCONFIRMED",
+  "OFFER_UPDATE_UNAVAILABLE",
+  "CHAT_LINK_UNAVAILABLE",
+  "CHAT_RECIPIENT_UNVERIFIED",
+  "WRONG_SELLER",
+  "WORKER_BUSY",
+  "WORKER_OFFLINE",
+  "INVALID_QUEUE",
+  "INVALID_ORDER",
+]);
+const ITEM_ID = /^[0-9]{10,16}[A-Z0-9]{2,16}-[1-9][0-9]{0,5}$/i;
+function error(code) {
+  return Object.assign(new Error(code), { code });
+}
+function buildClient(socketPath = SOCKET) {
+  function read(path, method = "GET", sellerId) {
+    if (sellerId !== undefined && !/^\d{1,20}$/.test(sellerId))
+      return Promise.reject(error("WRONG_SELLER"));
+    return new Promise((resolve, reject) => {
+      const req = http.request(
+        {
+          socketPath,
+          path,
+          method,
+          agent: false,
+          headers: sellerId ? { "X-G2G-Seller-ID": sellerId } : {},
+        },
+        (res) => {
+          const chunks = [];
+          let total = 0;
+          res.on("data", (chunk) => {
+            total += chunk.length;
+            if (total > 256 * 1024) req.destroy(error("SELLER_UI_UNAVAILABLE"));
+            else chunks.push(chunk);
+          });
+          res.on("error", () => reject(error("SELLER_UI_UNAVAILABLE")));
+          res.on("end", () => {
+            let body;
+            try {
+              body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+            } catch {
+              return reject(error("SELLER_UI_UNAVAILABLE"));
+            }
+            if (
+              res.statusCode !== 200 ||
+              !body ||
+              typeof body !== "object" ||
+              Array.isArray(body)
+            )
+              return reject(
+                error(
+                  CODES.has(body?.code) ? body.code : "SELLER_UI_UNAVAILABLE",
+                ),
+              );
+            resolve(body);
+          });
+        },
+      );
+      const timer = setTimeout(
+        () => req.destroy(error("SELLER_UI_UNAVAILABLE")),
+        95000,
+      );
+      req.on("close", () => clearTimeout(timer));
+      req.end();
+      req.on("error", (err) =>
+        reject(error(CODES.has(err.code) ? err.code : "WORKER_OFFLINE")),
+      );
+    });
+  }
+  return {
+    status: () => read("/status"),
+    counts: (sellerId) => read("/counts", "GET", sellerId),
+    orders: (queue) =>
+      QUEUES.has(queue)
+        ? read("/orders/" + queue)
+        : Promise.reject(error("INVALID_QUEUE")),
+    openOrder: (item) =>
+      typeof item === "string" && ITEM_ID.test(item)
+        ? read("/console/order/" + item, "POST")
+        : Promise.reject(error("INVALID_ORDER")),
+    openChat: (item) =>
+      typeof item === "string" && ITEM_ID.test(item)
+        ? read("/console/chat/" + item, "POST")
+        : Promise.reject(error("INVALID_ORDER")),
+    offer: (id) =>
+      /^G[A-Za-z0-9]{2,64}$/.test(id)
+        ? read("/offer/" + id)
+        : Promise.reject(error("OFFER_UPDATE_UNAVAILABLE")),
+    updateOffer: (id, field, value, sellerId) => {
+      if (
+        !/^G[A-Za-z0-9]{2,64}$/.test(id) ||
+        !["stock", "unitPrice"].includes(field) ||
+        typeof value !== "number" ||
+        !/^\d{1,9}(?:\.\d{1,6})?$/.test(String(value)) ||
+        value < 1 ||
+        (field === "stock" && !Number.isSafeInteger(value))
+      )
+        return Promise.reject(error("OFFER_UPDATE_UNAVAILABLE"));
+      return read("/offer/" + id + "/" + field + "/" + value, "PUT", sellerId);
+    },
+    detail: (item) =>
+      typeof item === "string" && ITEM_ID.test(item)
+        ? read("/order/" + item)
+        : Promise.reject(error("INVALID_ORDER")),
+  };
+}
+module.exports = {
+  ...buildClient(),
+  buildClient,
+  QUEUES,
+  ITEM_ID,
+  installed: () => require("node:fs").existsSync(SOCKET),
+};

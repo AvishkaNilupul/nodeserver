@@ -1586,6 +1586,15 @@ async function deliverPendingOrders() {
     return { checked: 0 };
   }
 
+  if (counts.source === "seller_browser") {
+    // The browser can see the paid queues while the automatic handover
+    // transport is offline. Leave stock unclaimed for the operator.
+    const reason = "G2G seller browser shows " + waiting + " preparing and " + delivering +
+      " delivering. Open Seller browser under Listings to handle these orders.";
+    await intakeWatch("failed", "G2G", new Error(reason));
+    return { operatorRequired: true, waiting, delivering, source: counts.source, error: reason };
+  }
+
   let orders;
   try {
     orders = await mp.g2gPendingOrders({});

@@ -815,3 +815,29 @@ test('changed or unfamiliar required category values still refuse publishing',as
  await assert.rejects(mp.g2gResolveOfferShape({brandId:'lgc_game_31627'}),/G2G needs/);
  await assert.rejects(mp.g2gResolveOfferShape({brandId:'unknown-game'}),/G2G needs/);
 });
+
+test("website connector serves paid counts and named offer edits when only the seller ID is saved", async t => {
+  const browser = require("../utils/g2gBrowserClient");
+  t.mock.method(browser,"installed",() => true);
+  let observed;
+  t.mock.method(browser,"counts",async seller => { assert.equal(seller,"93456"); return {preparing:0,delivering:2}; });
+  t.mock.method(browser,"updateOffer",async (id,field,value,seller) => {
+    observed = {id,field,value,seller}; return {externalId:id};
+  });
+  const {mp,calls} = loadG2G({keys:{userId:"93456",cookie:"",activeDeviceToken:"",accessToken:"",refreshToken:""}});
+  assert.deepEqual(await mp.g2gOrderCounts(),{preparing:0,delivering:2,source:"seller_browser"});
+  assert.deepEqual(await mp.g2gSetQuantity("G000ABC",3),{externalId:"G000ABC"});
+  assert.deepEqual(observed,{id:"G000ABC",field:"stock",value:3,seller:"93456"});
+  assert.equal(calls.length,0);
+  await assert.rejects(mp.g2gDelist("G000ABC"));
+  assert.equal(calls.length,0);
+});
+
+test("an offer write with an ambiguous upstream failure never switches to another transport", async t => {
+  const browser = require("../utils/g2gBrowserClient");
+  t.mock.method(browser,"installed",() => true);
+  const edit = t.mock.method(browser,"updateOffer",() => {throw Error("unexpected browser write");});
+  const {mp} = loadG2G({keys:{userId:"93456"}, respond:() => {throw httpError(502,{message:"upstream error"});}});
+  await assert.rejects(mp.g2gReprice("G000ABC",2));
+  assert.equal(edit.mock.callCount(),0);
+});

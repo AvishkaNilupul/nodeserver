@@ -1,0 +1,26 @@
+[Unit]
+Description=Private G2G seller display
+
+[Service]
+User=g2g-seller
+Group=g2g-seller
+RuntimeDirectory=g2g-seller-display
+RuntimeDirectoryMode=0700
+UMask=0077
+ExecStart=/opt/g2g-seller-browser/host/display.sh
+Restart=on-failure
+RestartSec=3
+PrivateTmp=true
+PrivateDevices=true
+ProtectHome=true
+ProtectSystem=strict
+NoNewPrivileges=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_UNIX
+MemoryMax=140M
+TasksMax=40
+
+[Install]
+WantedBy=multi-user.target

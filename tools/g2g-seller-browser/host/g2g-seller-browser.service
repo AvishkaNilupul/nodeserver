@@ -1,0 +1,49 @@
+[Unit]
+Description=G2G seller website browser
+Requires=g2g-seller-display.service
+After=g2g-seller-display.service network-online.target
+JoinsNamespaceOf=g2g-seller-display.service
+PartOf=g2g-seller-display.service
+StartLimitIntervalSec=180
+StartLimitBurst=4
+
+[Service]
+User=g2g-seller
+Group=g2g-seller
+WorkingDirectory=/opt/g2g-seller-browser/app
+RuntimeDirectory=g2g-seller-browser
+RuntimeDirectoryMode=0750
+StateDirectory=g2g-seller-browser
+StateDirectoryMode=0700
+UMask=0077
+Environment=HOME=/var/lib/g2g-seller-browser
+Environment=G2G_BROWSER_PROFILE=/var/lib/g2g-seller-browser/profile
+Environment=G2G_BROWSER_EXECUTABLE=/opt/g2g-seller-browser/chromium/chrome
+Environment=G2G_BROWSER_SOCKET=/run/g2g-seller-browser/worker.sock
+Environment=NODE_PATH=/opt/g2g-seller-browser/node_modules
+Environment=DISPLAY=:91
+Environment=XAUTHORITY=/run/g2g-seller-display/Xauthority
+EnvironmentFile=/etc/g2g-seller-browser.conf
+ExecStartPre=/bin/sh -ec 'i=0; until test -S /run/g2g-seller-display/desktop.sock; do i=$((i+1)); test "$i" -lt 50; sleep .2; done'
+ExecStart=/usr/bin/node /opt/g2g-seller-browser/app/tools/g2g-seller-browser/worker.js
+Restart=always
+RestartSec=8
+TimeoutStopSec=25
+PrivateTmp=true
+PrivateDevices=true
+ProtectHome=true
+ProtectSystem=strict
+InaccessiblePaths=-/var/www -/var/lib/mongodb -/var/lib/redis
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+NoNewPrivileges=true
+IPAddressDeny=localhost link-local multicast
+IPAddressAllow=127.0.0.53/32 127.0.0.54/32
+MemoryHigh=680M
+MemoryMax=880M
+CPUQuota=90%
+TasksMax=256
+
+[Install]
+WantedBy=multi-user.target

@@ -3515,6 +3515,23 @@ async function g2gGetOwnOffer(offerId) {
   });
 }
 
+// A timeout or an upstream 5xx can follow an accepted write. Only switch to
+// the website when the legacy operation was rejected at authentication.
+async function g2gBrowserFallback(webOperation, browserOperation) {
+  const browser = require("./g2gBrowserClient");
+  if (!browser.installed()) return webOperation();
+  const keys = getKeys("g2g");
+  const seller = String(keys.userId || "");
+  if (!/^\d{1,20}$/.test(seller)) return webOperation();
+  if (keys.cookie || keys.refreshToken || keys.accessToken) {
+    try { return await webOperation(); }
+    catch (error) {
+      if (![401, 440].includes(error.status)) throw error;
+    }
+  }
+  return browserOperation(browser,seller);
+}
+
 // Partial update. G2G's PUT /offer/{id} wants the fields it is changing; send
 // only what the caller asked for so an unrelated field is never clobbered.
 async function g2gUpdateOffer(offerId, fields) {
@@ -3563,12 +3580,23 @@ async function g2gUpdateOffer(offerId, fields) {
   if (!Object.keys(body).length) {
     throw new Error("G2G update: nothing to change");
   }
-  body.seller_id = g2gSellerId();
-  const p = await g2gRequest("put", "/offer/" + encodeURIComponent(offerId), {
-    body,
-    what: "G2G update offer",
-  });
-  return { externalId: String((p && (p.offer_id || p.id)) || offerId) };
+  const sendWebUpdate = async () => {
+    body.seller_id = g2gSellerId();
+    const p = await g2gRequest("put", "/offer/" + encodeURIComponent(offerId), {
+      body, what: "G2G update offer",
+    });
+    return { externalId: String((p && (p.offer_id || p.id)) || offerId) };
+  };
+  const fieldsSet = Object.keys(f);
+  const field = fieldsSet[0];
+  if (fieldsSet.length === 1 && (field === "unitPrice" || field === "stock" && body.qty > 0)) {
+    return g2gBrowserFallback(sendWebUpdate, async (browser,seller) => {
+      const result = await browser.updateOffer(String(offerId),field,field === "stock" ? body.qty : body.unit_price,seller);
+      if (result.externalId !== String(offerId)) throw new Error("G2G offer read-back identity mismatch");
+      return { externalId: result.externalId };
+    });
+  }
+  return sendWebUpdate();
 }
 
 function g2gReprice(offerId, priceUsd) {
@@ -3938,10 +3966,17 @@ async function g2gCreateInstantAccountOffer({
 // The cheap poll: one small call that says whether anything needs doing.
 // `preparing` is the count of paid orders awaiting delivery.
 async function g2gOrderCounts() {
-  return g2gRequest("get", "/order/count-my-orders", {
-    params: { seller_id: g2gSellerId() },
-    what: "G2G order counts",
-  });
+  return g2gBrowserFallback(
+    () => g2gRequest("get", "/order/count-my-orders", {
+      params: { seller_id: g2gSellerId() }, what: "G2G order counts",
+    }),
+    async (browser,seller) => {
+      const counts = await browser.counts(seller);
+      if (![counts.preparing,counts.delivering].every(n => Number.isSafeInteger(n) && n >= 0))
+        throw new Error("G2G browser order counts are incomplete");
+      return { preparing: counts.preparing, delivering: counts.delivering, source: "seller_browser" };
+    },
+  );
 }
 
 // Seller-side orders. NOTE the seller_id param is mandatory — omit it and G2G
