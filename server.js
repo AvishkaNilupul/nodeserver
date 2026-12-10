@@ -47,6 +47,7 @@ const autoFarmRoutes = require("./routes/autoFarmRoutes");
 const farm2Routes = require("./routes/farm2Routes");
 const farm2 = require("./utils/farm2");
 const marketplaceRoutes = require("./routes/marketplaceRoutes");
+const g2gSellerApiRoutes = require("./routes/g2gSellerApiRoutes");
 const accountListingRoutes = require("./routes/accountListingRoutes");
 const backupRoutes = require("./routes/backupRoutes");
 const shopRoutes = require("./routes/shopRoutes");
@@ -208,6 +209,9 @@ app.use(
     },
   }),
 );
+// G2G authenticates this callback with its webhook signature. Mount the exact
+// POST before session handling and the admin request-body audit.
+app.post("/webhooks/g2g/orders", globalLimiter, g2gSellerApiRoutes);
 app.use(express.json({ limit: "100kb" }));
 app.use(express.urlencoded({ extended: true, limit: "100kb" }));
 
@@ -806,6 +810,7 @@ app.use(enforce2fa, chzzkRoutes);
 // route inside self-guards with requireSuperadmin; the service loads on first use.
 app.use(enforce2fa, codeShopRoutes.router);
 app.use(enforce2fa, marketplaceRoutes);
+app.use(enforce2fa, g2gSellerApiRoutes);
 // Account listings (docs/ACCOUNT-LISTINGS-CONTRACT.md): owner-supplied account
 // stock. Mounted after marketplaceRoutes because it shares that tab's publish
 // modal, and every route inside is superadmin-only.

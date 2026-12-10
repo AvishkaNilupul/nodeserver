@@ -22,10 +22,8 @@ const { gameflipGone } = require("./gameflipGone");
 const FIELDS = {
   gameflip: ["apiKey", "apiSecret"],
   digiseller: ["sellerId", "apiKey"],
-  // G2G's Open API only accepts pushes for the *account* section, not the Game
-  // Items category where every Twitch Drops offer lives, and the account has no
-  // API key any more. So G2G is driven through its own internal seller API at
-  // sls.g2g.com. The fields below describe the legacy renewal credentials.
+  // Existing listing and delivery workers use the seller web session. Official
+  // seller API credentials are verified and saved by g2gSellerConfig.
   // A saved cookie session needs only the seller ID alongside it.
   //
   // `refresh_token`, `active_device_token` and `long_lived_token` are all set
@@ -2864,20 +2862,11 @@ async function ggselEmptyVault(offerId, { settleMs = 15000, polls = 3 } = {}) {
 //    token answers 200. That one detail is the whole gate — it cost a probe to
 //    find, so it is asserted in tests/g2g.test.js.
 //
-//    The access_token is short-lived, so the durable credential is the refresh
-//    trio, pasted once from a signed-in browser (DevTools -> Application ->
-//    Local Storage -> www.g2g.com: `refresh_token`, `active_device_token`,
-//    optionally `long_lived_token`), plus the numeric seller id. The server
-//    mints fresh access tokens forever via POST /user/refresh_access — the same
-//    never-re-paste shape as zeusxRefreshAccessToken.
+//    The web session can refresh its access token until G2G's login deadline.
+//    The signed API has a separate credential pair and verifies orders by ID.
 //
-// 2. The **Open API** at open-api.g2g.com — HMAC-signed, key-based. Kept below
-//    only for the catalog pickers and the xlsx bulk-file generator that already
-//    use it (g2gServices/g2gBrands/g2gProducts/g2gAttributes + utils/g2gBulk).
-//    NOTE the account currently has NO API key at all (the table at
-//    g2g.com/offers/api is empty), so every one of those calls answers
-//    401 40100001 until the operator generates one. That is pre-existing and
-//    deliberate — nothing in the automation path depends on it.
+// 2. The Open API serves the catalog and supported order reads. See
+//    g2gOpenApi.js for signing and g2gSellerApiRoutes.js for the integration.
 // ------------------------------------------------------------------
 const G2G_SLS = "https://sls.g2g.com";
 const G2G_WEB = "https://www.g2g.com";
@@ -4456,13 +4445,7 @@ async function g2gOpenDmChannel(otherId) {
 
 // ---- legacy Open API (catalog pickers + the xlsx bulk-file generator) ------
 //
-// HMAC-signed, key-based, and scoped by G2G to Gift Card & Top Up products. It
-// cannot create or manage a Game Items offer, so nothing in the automation path
-// uses it — these four calls only feed the manual catalog dropdowns in
-// public/listings.html and utils/g2gBulk.js. They read their key bag directly
-// rather than through requireKeys("g2g"), because FIELDS.g2g now holds the
-// seller-session credential instead. With no API key on the account they answer
-// 401 40100001; that is expected and harmless.
+// These catalog helpers use the same signed credentials as official order reads.
 const G2G_API = "https://open-api.g2g.com";
 
 function g2gOpenApiKeys() {
@@ -4475,31 +4458,10 @@ function g2gOpenApiKeys() {
   };
   if (!keys.apiKey || !keys.apiSecret) {
     throw new Error(
-      "G2G's Open API has no key on this account — generate one at " +
-        "g2g.com/offers/api if you need the catalog pickers. The listing and " +
-        "delivery automation does not use it.",
+      "Configure the seller API key and secret in Listings → Marketplace keys → G2G.",
     );
   }
   return keys;
-}
-
-function g2gHeaders(keys, urlPath) {
-  const timestamp = String(Date.now());
-  // The signature is computed over the URL *path* only — never the query
-  // string (per G2G's official Postman collection).
-  const pathOnly = urlPath.split("?")[0];
-  const canonical = pathOnly + keys.apiKey + keys.userId + timestamp;
-  const signature = crypto
-    .createHmac("sha256", keys.apiSecret)
-    .update(canonical)
-    .digest("hex");
-  return {
-    "g2g-api-key": keys.apiKey,
-    "g2g-userid": keys.userId,
-    "g2g-signature": signature,
-    "g2g-timestamp": timestamp,
-    "Content-Type": "application/json",
-  };
 }
 
 async function g2gOpenRequest(method, urlPath, body) {
@@ -4509,7 +4471,8 @@ async function g2gOpenRequest(method, urlPath, body) {
       method,
       url: G2G_API + urlPath,
       data: body,
-      headers: g2gHeaders(keys, urlPath),
+      headers: require("./g2gOpenApi").signedHeaders(keys, urlPath),
+      maxRedirects: 0,
       timeout: 30000,
     });
     return r.data;

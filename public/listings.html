@@ -1733,6 +1733,33 @@ Reliable Daily Rewards</textarea
         margin: 0;
         font-size: 14px;
       }
+      .g2g-api fieldset {
+        min-width: 0;
+        padding: 0;
+        margin: 0;
+        border: 0;
+      }
+      .g2g-api details {
+        border-top: 1px solid var(--line);
+        margin-top: 10px;
+        padding-top: 8px;
+      }
+      .g2g-api summary {
+        cursor: pointer;
+        font-size: 13px;
+        font-weight: 600;
+      }
+      .g2g-api output {
+        display: block;
+        font-size: 13px;
+        margin-top: 8px;
+        overflow-wrap: anywhere;
+      }
+      .g2g-api ul {
+        margin: 6px 0;
+        padding-left: 20px;
+        font-size: 12px;
+      }
       @media (max-width: 768px) {
         .mp-modal {
           max-width: 100%;
@@ -1745,8 +1772,7 @@ Reliable Daily Rewards</textarea
       <div class="mp-modal">
         <h3>Marketplace API keys</h3>
         <div class="mp-hint">
-          Keys are stored encrypted on the server. Leave a field blank to keep
-          its current value; type a new value to replace it.
+          Keys are stored encrypted on the server.
         </div>
         <div id="mpKeysBody"><div class="empty">Loading…</div></div>
         <div class="mp-actions">
@@ -1754,6 +1780,57 @@ Reliable Daily Rewards</textarea
         </div>
       </div>
     </div>
+
+    <template id="g2gSellerApiTemplate">
+      <section class="g2g-api" aria-label="G2G seller API">
+        <h4>Seller API</h4>
+        <div class="mp-hint" data-api-status role="status">Loading connection settings…</div>
+        <fieldset disabled>
+          <details>
+            <summary>API credentials</summary>
+            <form data-api-form="keys" autocomplete="off">
+              <label for="g2gApiSeller">Seller ID</label>
+              <input id="g2gApiSeller" name="userId" inputmode="numeric" pattern="[0-9]+" maxlength="24" required />
+              <label for="g2gApiKey">API key</label>
+              <input id="g2gApiKey" name="apiKey" type="password" maxlength="512" autocomplete="new-password" required />
+              <label for="g2gApiSecret">API secret</label>
+              <input id="g2gApiSecret" name="apiSecret" type="password" maxlength="512" autocomplete="new-password" required />
+              <div class="mp-actions">
+                <button class="btn" type="button" data-api-test>Test saved key</button>
+                <button class="btn primary" type="submit">Verify and save key pair</button>
+              </div>
+            </form>
+          </details>
+          <details>
+            <summary>Order lookup</summary>
+            <form data-api-form="order">
+              <label for="g2gApiOrder">Order item ID, including the item suffix</label>
+              <input id="g2gApiOrder" name="itemId" maxlength="128" autocomplete="off" spellcheck="false" required />
+              <div class="mp-actions">
+                <button class="btn" type="button" data-api-recent>Show recent verified orders</button>
+                <button class="btn primary" type="submit" data-api-lookup>Look up on G2G</button>
+              </div>
+            </form>
+            <div data-api-orders></div>
+          </details>
+          <details>
+            <summary>Order webhooks</summary>
+            <div class="mp-hint" data-api-webhook-status></div>
+            <form data-api-form="webhook" autocomplete="off">
+              <label for="g2gApiCallback">Callback URL for G2G API Integration</label>
+              <input id="g2gApiCallback" name="callback" readonly />
+              <label for="g2gApiWebhookSecret">Dedicated webhook secret</label>
+              <input id="g2gApiWebhookSecret" name="webhookSecret" type="password" maxlength="512" autocomplete="new-password" required />
+              <div class="mp-hint">Enter the same secret here and in G2G’s webhook settings. Select the order events in G2G.</div>
+              <div class="mp-actions">
+                <button class="btn primary" type="submit" data-api-webhook-save>Save webhook secret</button>
+              </div>
+            </form>
+          </details>
+          <output data-api-message role="status"></output>
+        </fieldset>
+      </section>
+    </template>
 
     <div class="mp-overlay" id="cEditOverlay">
       <div class="mp-modal">
@@ -2322,6 +2399,7 @@ Reliable Daily Rewards</textarea
     <div class="toast" id="toast"></div>
 
     <script src="/theme.js"></script>
+    <script src="/g2g-seller-api.js"></script>
     <script>
       var $ = function (id) {
         return document.getElementById(id);
@@ -3786,15 +3864,10 @@ Reliable Daily Rewards</textarea
       var MP_KEY_LABELS = {
         gameflip: { apiKey: "API key", apiSecret: "API secret (TOTP secret)" },
         digiseller: { sellerId: "Seller ID", apiKey: "API key" },
-        // G2G's Open API only accepts pushes for the account section, never the
-        // Game Items category the drops live in, so the automation drives the
-        // seller session instead — the same values the g2g.com app keeps in
-        // local storage. The server refreshes them in place from then on.
-        // Since G2G's new website (~2026-12-01) the trio alone is refused; the
-        // whole Cookie line is what keeps the server signed in. The seller id
-        // and the trio are read out of the cookie line when left blank.
+        // Existing fulfillment and listing workers use the seller web session.
+        // The signed seller API has its own credentials and verification.
         g2g: {
-          cookie: "Cookie line — the WHOLE cookie header (this is what the server uses now)",
+          cookie: "Seller web session cookie",
           userId: "Seller / account ID (numeric) — read from the cookie line if blank",
           refreshToken: "refresh_token — read from the cookie line if blank",
           activeDeviceToken: "active_device_token — read from the cookie line if blank",
@@ -3825,19 +3898,10 @@ Reliable Daily Rewards</textarea
       // under the marketplace heading in the keys modal.
       var MP_KEY_NOTES = {
         g2g: [
-          "Sign in on g2g.com (tick “remember me” if offered), open your Orders " +
-            "page, then DevTools → Network → click any www.g2g.com request → " +
-            "Request Headers → copy the WHOLE value of “cookie” into Cookie line. " +
-            "The Network tab gives every login cookie in one line (including " +
-            "G2GSSRSESID and G2GSESID_V4); picking them one by one is easy to get wrong.",
-          "The seller id, refresh_token and active_device_token are read out of " +
-            "the cookie line, so the other boxes can stay blank. Press Test after " +
-            "saving. Do not sign out of G2G in that browser afterwards.",
-          "Do not send these through chat or email — paste them straight into " +
-            "this form. The server renews the session in place from then on.",
-          "Separate from these: “Export G2G bulk file” and the G2G catalog " +
-            "dropdowns still call the legacy G2G Open API, which needs its own " +
-            "API key/secret — this account no longer has one.",
+          "Stock updates, chat delivery and proof uploads use the seller web session. " +
+            "G2G sets its expiry. Test checks whether the session works now.",
+          "When replacing a session, paste its complete cookie header. " +
+            "The seller ID and renewal fields can stay blank when included in that header.",
         ],
       };
       var mpStatus = null;
@@ -3891,14 +3955,16 @@ Reliable Daily Rewards</textarea
                 return '<div class="mp-hint">' + esc(n) + "</div>";
               })
               .join("");
-            return (
-              '<div class="mp-keysblock">' +
-              "<h4>" +
-              esc(MP_LABELS[mp]) +
-              (st.configured
+            var statusBadge = st.configured
                 ? ' <span style="color:#4caf7d;font-size:12px">configured</span>'
-                : ' <span style="color:#e0a34e;font-size:12px">not configured</span>') +
-              "</h4>" +
+                : ' <span style="color:#e0a34e;font-size:12px">not configured</span>';
+            var heading = "<h4>" + esc(MP_LABELS[mp]) + statusBadge + "</h4>";
+            if (mp === "g2g") {
+              heading = '<h4>G2G</h4><div data-g2g-seller-api></div>' +
+                '<details class="mp-adv"><summary>Seller web session' + statusBadge + "</summary>";
+            }
+            return (
+              '<div class="mp-keysblock">' + heading +
               notes +
               fields +
               '<div class="mp-actions" style="margin-top:8px">' +
@@ -3908,10 +3974,12 @@ Reliable Daily Rewards</textarea
               '<button class="btn primary" data-mpsave="' +
               attr(mp) +
               '">Save</button>' +
-              "</div></div>"
+              "</div>" + (mp === "g2g" ? "</details>" : "") + "</div>"
             );
           })
           .join("");
+        var sellerApi = box.querySelector("[data-g2g-seller-api]");
+        if (sellerApi) mountG2gSellerApi(sellerApi, api);
       }
 
       $("mpKeysBtn").addEventListener("click", function () {
@@ -3925,6 +3993,7 @@ Reliable Daily Rewards</textarea
       });
       $("mpKeysClose").addEventListener("click", function () {
         $("mpKeysOverlay").classList.remove("open");
+        document.querySelector("[data-g2g-seller-api]")?.replaceChildren();
       });
 
       $("mpKeysBody").addEventListener("click", function (e) {

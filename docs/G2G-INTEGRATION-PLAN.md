@@ -1,5 +1,17 @@
 # G2G.com integration — verified contract + build notes
 
+## Seller API and web session (2026-12-10)
+
+A fresh Chrome reload of **Seller Orders** returned HTTP 200 for the order list and the order counts after the browser had been signed in for at least 2h20m. Those reads use G2G's web session. A copied login can reach its fixed deadline while its short-lived access token is still being renewed.
+
+The server also supports G2G's signed seller API under **Listings → Marketplace keys → G2G**. Enter the seller ID, key ID and matching secret from G2G API Integration. The server checks `GET /v2/store` and verifies the seller identity before it stores a replacement. The API accepts a fresh signed timestamp per request. [G2G authentication](https://docs.g2g.com/authentication-intro-1237152m0) · [Store settings](https://docs.g2g.com/view-store-settings-18583497e0)
+
+To check category coverage, look up a real order item ID, including its numeric suffix. The server reads `GET /v2/orders/{order_id}`, checks the returned seller and item, and stores its quantities, status and upstream update time. The recent list shows only orders verified by this server. A successful store check alone does not establish access to orders in a given category. [Get Order](https://docs.g2g.com/get-order-18583489e0) · [Published category coverage](https://support.g2g.com/support/solutions/articles/5000880215-integrating-with-g2g-s-api-requirements-and-process)
+
+For new events, configure the displayed HTTPS callback URL and the same dedicated webhook secret in nodeserver and G2G, then select the order events in G2G. The server verifies the callback signature and reads the current order independently before acknowledging the event. Retries and out-of-order responses preserve the newest verified version. G2G's signature covers the callback URL, seller ID and timestamp. [Webhook setup](https://docs.g2g.com/setup-webhooks-1237166m0) · [Signature example](https://docs.g2g.com/message-signature-1237168m0)
+
+Stock changes, buyer chat, proof uploads and automatic delivery still use the seller web session. A signed order summary alone cannot authorize inventory allocation or confirm a handover. The sections below describe the earlier seller integration and its original account observations.
+
 **Status:** BUILT 2026-09-08 on `feat/eldorado-marketplace`. **All flags OFF, delivery dry-run ON.**
 Every API fact below was executed live against the real seller account (Avishka_ReX, id 5700688)
 from a signed-in session, read-only unless stated. Nothing was created, repriced or delisted.
