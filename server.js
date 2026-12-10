@@ -1,4 +1,5 @@
 const express = require("express");
+const discordFarmRoutes = require("./routes/discordFarmRoutes");
 const http = require("http");
 const path = require("path");
 const crypto = require("crypto");
@@ -69,7 +70,11 @@ const primeRoutes = require("./routes/primeRoutes");
 const radarRoutes = require("./routes/radarRoutes");
 const bannedRoutes = require("./routes/bannedRoutes");
 const epicAccountRoutes = require("./routes/epicAccountRoutes");
+const skinAccountRoutes = require("./routes/skinAccountRoutes");
 const steamAccountRoutes = require("./routes/steamAccountRoutes");
+const valorantAccountRoutes = require("./routes/valorantAccountRoutes");
+const leagueAccountRoutes = require("./routes/leagueAccountRoutes");
+const rivalsAccountRoutes = require("./routes/rivalsAccountRoutes");
 const steamSalesRoutes = require("./routes/steamSalesRoutes");
 const twitchFollowRoutes = require("./routes/twitchFollowRoutes");
 const twitchFollowRunner = require("./utils/twitchFollowRunner");
@@ -209,6 +214,14 @@ app.use(
     },
   }),
 );
+const twitchControllerRoutes = require("./routes/twitchControllerRoutes");
+const arcadeStudioRoutes = require("./routes/arcadeStudioRoutes");
+const arcadeGuestRoutes = require("./routes/arcadeGuestRoutes");
+// A guest visit never restores, creates, or signs out an admin session.
+app.get(/^\/admin\/arcade-studio\/wiznims\/?$/, (_req, res) => res.set("Cache-Control", "no-store").redirect(302, arcadeGuestRoutes.MOUNT + "/"));
+app.use(arcadeGuestRoutes.MOUNT, globalLimiter, arcadeStudioRoutes.bodyParser, auditRequest, arcadeGuestRoutes);
+app.use("/admin/stream-companion", twitchControllerRoutes.bodyParser);
+app.use("/admin/arcade-studio", arcadeStudioRoutes.bodyParser);
 // G2G authenticates this callback with its webhook signature. Mount the exact
 // POST before session handling and the admin request-body audit.
 app.post("/webhooks/g2g/orders", globalLimiter, g2gSellerApiRoutes);
@@ -558,12 +571,17 @@ app.get("/radar.html", requireSuperadmin, enforce2fa, (req, res) => {
   res.sendFile(path.join(__dirname, "public", "radar.html"));
 });
 
+app.use(require("./routes/twitchRewardRoutes"));
+
 // Banned accounts (superadmin only) — ban waves, cohorts and what they cost.
 app.get("/banned-accounts.html", requireSuperadmin, enforce2fa, (req, res) => {
   res.sendFile(path.join(__dirname, "public", "banned-accounts.html"));
 });
 
 // Epic accounts manager (superadmin only) — stock accounts + auto-claim.
+app.get("/skin-accounts.html", requireSuperadmin, enforce2fa, (req, res) => {
+  res.sendFile(path.join(__dirname, "public", "skin-accounts.html"));
+});
 app.get("/epic-accounts.html", requireSuperadmin, enforce2fa, (req, res) => {
   res.sendFile(path.join(__dirname, "public", "epic-accounts.html"));
 });
@@ -572,6 +590,17 @@ app.get("/epic-accounts.html", requireSuperadmin, enforce2fa, (req, res) => {
 // games loaded onto them, region checks, stage. docs/STEAM-ACCOUNTS.md.
 app.get("/steam-accounts.html", requireSuperadmin, enforce2fa, (req, res) => {
   res.sendFile(path.join(__dirname, "public", "steam-accounts.html"));
+});
+
+app.get("/valorant-accounts.html", requireSuperadmin, enforce2fa, (req, res) => {
+  res.sendFile(path.join(__dirname, "public", "valorant-accounts.html"));
+});
+
+app.get("/league-accounts.html", requireSuperadmin, enforce2fa, (req, res) => {
+  res.sendFile(path.join(__dirname, "public", "league-accounts.html"));
+});
+app.get("/rivals-accounts.html", requireSuperadmin, enforce2fa, (req, res) => {
+  res.sendFile(path.join(__dirname, "public", "rivals-accounts.html"));
 });
 
 // Shop listings manager (superadmin only) — build/publish manual listings.
@@ -627,6 +656,10 @@ app.get("/marketplace.html", requireAdmin, enforce2fa, (req, res) => {
   res.sendFile(path.join(__dirname, "public", "marketplace.html"));
 });
 app.use("/marketplace", requireAdmin, enforce2fa, marketplaceProxy);
+app.use("/outlook", require("./routes/outlookDashboardRoutes"));
+// Personal Mac companions remain behind the owner's existing session and 2FA.
+app.use("/admin/stream-companion", twitchControllerRoutes);
+app.use("/admin/arcade-studio", arcadeStudioRoutes);
 
 // =========================
 // Shop (in-app bundle store, all admins)
@@ -720,6 +753,12 @@ app.get("/chzzk.html", requireSuperadmin, enforce2fa, (req, res) => {
   res.sendFile(path.join(__dirname, "public", "chzzk.html"));
 });
 
+// Discord code vault: canonical page and raw HTML share the same guards.
+app.get("/discord-farm.html", requireSuperadmin, enforce2fa, (req, res) => {
+  res.redirect("/admin/discord-farm");
+});
+
+app.use(require("./routes/tiktokFarmRoutes"));
 app.use(express.static(path.join(__dirname, "public")));
 
 // =========================
@@ -761,6 +800,14 @@ app.use(enforce2fa, resellerAdminRoutes);
 // a static token, not a session, so the session guard would otherwise 401 it.
 // Every route inside self-guards with requireApiToken.
 app.use(accountApiRoutes);
+// Paired-phone controls authenticate with their dedicated claim-only token.
+// Mount before blanket admin-session guards; the existing router owns one queue.
+app.use((req, res, next) => {
+  if (/^\/api\/epic\/phone(?:\/|$)/.test(req.path)) return epicAccountRoutes(req, res, next);
+  next();
+});
+// Operator-only Discord intake, quest claims and encrypted code collection.
+app.use(enforce2fa, discordFarmRoutes);
 app.use(requireAdmin, enforce2fa, itemRoutes);
 app.use(requireAdmin, enforce2fa, inventoryRoutes);
 app.use(requireAdmin, enforce2fa, orderRoutes);
@@ -825,7 +872,11 @@ app.use(enforce2fa, primeRoutes);
 app.use(enforce2fa, radarRoutes);
 app.use(enforce2fa, bannedRoutes);
 app.use(enforce2fa, epicAccountRoutes);
+app.use("/api/skin-accounts", enforce2fa, skinAccountRoutes);
 app.use(enforce2fa, steamAccountRoutes);
+app.use(enforce2fa, valorantAccountRoutes);
+app.use(enforce2fa, leagueAccountRoutes);
+app.use(enforce2fa, rivalsAccountRoutes);
 app.use(enforce2fa, steamSalesRoutes);
 app.use(enforce2fa, twitchFollowRoutes);
 // Drop-claim race UI (public/twitch-claim.html): port of the CLI spammer that
@@ -866,6 +917,11 @@ mongoose
       .catch(() => {});
     server.listen(config.PORT, "0.0.0.0", () => {
       console.log(`Server started on http://0.0.0.0:${config.PORT}`);
+      // Initial Rivals category check stays in the process owning seller cookies.
+      // Only an imported ready hold without a saved check triggers this read.
+      rivalsAccountRoutes.refreshSellerAccess({ onlyMissing: true }).catch(() => {
+        console.error("[rivals] initial seller access check failed");
+      });
       // Catalog v2 boot sequence: restore the persisted public snapshot so
       // the storefront serves instantly, then rebuild it as before, then
       // start the pre-order sync loop. Every step logs its own failure and
@@ -1060,13 +1116,19 @@ mongoose
     // buyers depend on it. Reads Eldorado only while a listing is live; off
     // from the Listings & sales tab. See utils/epicSales.js.
     require("./utils/epicSales").start();
+    require("./utils/skinAccounts").start();
     // Steam account sales (docs/STEAM-SALES.md): same sale sync for the Steam
     // region offers. Reads Eldorado only while a Steam listing is live.
     require("./utils/steamSales").start();
+    // League only reconciles already-authorized vault publications and sales.
+    // Account creation remains on the Mac browser provider.
+    require('./utils/leagueSales').start();
     // Steam on G2G (Instant offers per country) + the distributor that decides
     // Eldorado or G2G for each new Steam account. docs/STEAM-SALES.md (v2).
     require("./utils/steamG2g").start();
     require("./utils/steamDistributor").start();
+    require("./routes/steamBoostWorkerApi").start();
+    require("./utils/steamBoost").start();
     // Epic accounts on G2G: the G2G fulfiller delivers their orders through
     // utils/epicG2g; this sweep catches cancelled orders (accounts back on the
     // shelf) and keeps the linked offers' stock numbers right.
