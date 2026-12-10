@@ -3091,7 +3091,12 @@ async function g2gExchangeAccess(keys, state, lease) {
           ...(keys.accessToken ? { authorization: keys.accessToken } : {}),
           Origin: G2G_WEB,
           Referer: G2G_WEB + "/",
-          "User-Agent": G2G_UA,
+          "User-Agent": process.env.G2G_AUTH_USER_AGENT || G2G_UA,
+          ...Object.fromEntries([
+            ["sec-ch-ua", process.env.G2G_AUTH_SEC_CH_UA],
+            ["sec-ch-ua-mobile", process.env.G2G_AUTH_SEC_CH_UA_MOBILE],
+            ["sec-ch-ua-platform", process.env.G2G_AUTH_SEC_CH_UA_PLATFORM],
+          ].filter(([, value]) => value)),
         },
         timeout: 20000,
       },
@@ -4504,7 +4509,7 @@ async function g2gDeliveries(orderItemId) {
 // require_delivery_proof_to_credit_income. `png` is the image bytes (Buffer).
 // Returns { key, results }; throws when any step fails or G2G does not list the
 // file as accepted.
-async function g2gUploadDeliveryProof(orderItemId, png, { fileName } = {}) {
+async function g2gUploadDeliveryProof(orderItemId, png, { fileName, contentType = "image/png" } = {}) {
   if (!orderItemId) throw new Error("G2G order_item_id is required");
   if (!png || !png.length) throw new Error("G2G delivery proof: no image");
   const name = fileName || "delivery-proof-" + String(orderItemId).replace(/[^A-Za-z0-9_-]/g, "") + ".png";
@@ -4519,7 +4524,7 @@ async function g2gUploadDeliveryProof(orderItemId, png, { fileName } = {}) {
   // `form-data` package this module imports as FormData for axios uploads.
   const body = new globalThis.FormData();
   for (const [k, v] of Object.entries(fields)) body.append(k, String(v));
-  body.append("file", new globalThis.Blob([png], { type: "image/png" }), name);
+  body.append("file", new globalThis.Blob([png], { type: contentType }), name);
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 60000);
   let res;

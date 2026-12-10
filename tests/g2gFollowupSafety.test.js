@@ -985,3 +985,24 @@ test("installed browser pins proof reads and defers a shared signed-out session 
     assert.deepEqual(requests,["delivering","delivering","completed","queue","staged"]);assert.equal(healthy.already,2);
   });
 });
+
+
+test("signed-out browser proof discovery uses the cookie session and starts with no browser cursor", async () => {
+  const sources=[];
+  await harness({
+    "./g2gBrowserClient":{installed:()=>true,status:async()=>({state:"sign_in_required"})},
+    "./g2gProofSessionClient":{createClient:()=>({uploadEvidence:async()=>{throw Error("no uploads expected")}})},
+    "./g2gProofEvidence":{pendingOrderIds:async()=>[]},
+    "./marketplaces":{g2gOrders:async opts=>{sources.push(opts.source);assert.equal(opts.nextKey,undefined);return [];}},
+  }, async g=>{const r=await g.sweepDeliveryProofs();assert.equal(r.failed,0);assert.deepEqual(r.discoveryErrors,[]);assert.deepEqual(sources,[undefined,undefined]);});
+});
+
+test("browser verification state does not switch proof work to the cookie session", async () => {
+  let requested;
+  await harness({
+    "./g2gBrowserClient":{installed:()=>true,status:async()=>({state:"verification_required"})},
+    "./intakeWatch":{failed:async()=>{}},
+    "./g2gProofSessionClient":{createClient:()=>{throw Error("must not switch transport")}},
+    "./marketplaces":{g2gOrders:async opts=>{requested=opts.source;throw Object.assign(new Error("verification"),{code:"VERIFICATION_REQUIRED"})}},
+  }, async g=>{const r=await g.sweepDeliveryProofs();assert.equal(requested,"seller_browser");assert.equal(r.discoveryErrors.length,1);});
+});

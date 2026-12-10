@@ -2367,12 +2367,26 @@ async function sweepDeliveryProofs({ now = Date.now() } = {}) {
   };
   out.discoveryErrors = [];
   const browser = require("./g2gBrowserClient");
-  const browserSource = browser.installed?.() ? "seller_browser" : undefined;
+  let browserSource = browser.installed?.() ? "seller_browser" : undefined;
+  let proofClient = browser;
+  if (browserSource && typeof browser.status === "function") {
+    const state = await browser.status();
+    if (state.state === "sign_in_required") {
+      browserSource = undefined;
+      proofClient = require("./g2gProofSessionClient").createClient(mp);
+      // Discovery data is disposable; the original-evidence journal is not.
+      for (const candidate of proofCandidates.values()) {
+        if (candidate.source === "seller_browser") candidate.source = undefined;
+      }
+    }
+  }
   const sessionFailure = error => browserSource && ["SIGN_IN_REQUIRED","VERIFICATION_REQUIRED","WRONG_SELLER","UNVERIFIED_SELLER","WORKER_OFFLINE"].includes(error.code);
   for (const status of PROOF_STATUSES) {
-    let state = proofDiscovery.get(status) || {
+    const previousDiscovery = proofDiscovery.get(status);
+    let state = previousDiscovery && previousDiscovery.source === browserSource ? previousDiscovery : {
       nextKey: undefined,
       cursors: new Set(),
+      source: browserSource,
     };
     let discoveryError;
     let discoveryComplete = false;
@@ -2392,7 +2406,7 @@ async function sweepDeliveryProofs({ now = Date.now() } = {}) {
         const nextKey = got.nextKey;
         if (!nextKey) {
           discoveryComplete = true;
-          state = { nextKey: undefined, cursors: new Set() };
+          state = { nextKey: undefined, cursors: new Set(), source: browserSource };
           break;
         }
         const cursor = JSON.stringify(nextKey);
@@ -2411,7 +2425,7 @@ async function sweepDeliveryProofs({ now = Date.now() } = {}) {
         }
         discoveryError = e;
         console.error("g2g proof discovery " + status + " failed:", e.message);
-        state = { nextKey: undefined, cursors: new Set() };
+        state = { nextKey: undefined, cursors: new Set(), source: browserSource };
         break;
       }
     }
@@ -2567,7 +2581,7 @@ async function sweepDeliveryProofs({ now = Date.now() } = {}) {
         out.wouldUpload++;
         continue;
       }
-      const receipt = await evidenceStore.submitOriginals(item, browser, {maxUploads: PROOF_MAX_UPLOADS - out.uploaded - out.failed});
+      const receipt = await evidenceStore.submitOriginals(item, proofClient, {maxUploads: PROOF_MAX_UPLOADS - out.uploaded - out.failed});
       if (receipt.missing) {
         out.evidenceNeeded.push(id);
         const media = receipt.requiresVideo ? "the original delivery video for this order over USD 500" : "its original delivery screenshot or video";
