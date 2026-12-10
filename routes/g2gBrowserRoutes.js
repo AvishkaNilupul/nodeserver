@@ -1,4 +1,8 @@
 const express = require("express");
+const fs = require("node:fs/promises");
+const multer = require("multer");
+const { CHUNK_SIZE } = require("../utils/g2gEvidenceChunks");
+const evidence = require("../utils/g2gProofEvidence");
 const { requireSuperadmin } = require("../middleware/auth");
 const browser = require("../utils/g2gBrowserClient");
 
@@ -9,6 +13,16 @@ const errors = new Map([
   ["CHAT_LINK_UNAVAILABLE", [409, "Open the order on the private seller desktop and use its Chat button."]],
   ["CHAT_RECIPIENT_UNVERIFIED", [409, "Open the order on the private seller desktop to check the buyer conversation."]],
   ["ORDER_NOT_FOUND", [404, "G2G could not find this seller order."]],
+  ["PROOF_REVIEW_BUSY", [409, "This upload may still be in progress. Check the gallery again in six minutes."]],
+  ["PROOF_REVIEW_CONFLICT", [409, "The gallery count changed or another review is in progress. Open the order in G2G to check it."]],
+  ["PROOF_UPLOAD_SESSION", [404, "This upload expired or belongs to another order. Choose the file again."]],
+  ["PROOF_CHUNK_INVALID", [409, "The file bytes changed during upload. Choose the original file again."]],
+  ["PROOF_CHUNK_MISSING", [409, "Part of the file is missing. Choose the file again to resume."]],
+  ["PROOF_UPLOAD_CAPACITY", [429, "Other evidence uploads are in progress. Try again shortly."]],
+  ["PROOF_FILE_TYPE", [415, "Choose an original delivery screenshot or video in a supported format."]],
+  ["PROOF_FILE_SIZE", [413, "Images support up to 25 MB and videos up to 100 MB."]],
+  ["LIMIT_FILE_SIZE", [413, "Videos support up to 100 MB."]],
+  ["PROOF_REQUIRED_FIELDS", [409, "G2G has not confirmed this order is eligible for delivery proof."]],
   ["INVALID_ORDER", [400, "Enter a valid G2G order item ID."]],
   ["SIGN_IN_REQUIRED", [409, "Sign in to G2G on the private seller desktop."]],
   ["VERIFICATION_REQUIRED", [409, "Complete G2G verification on the private seller desktop."]],
@@ -54,21 +68,24 @@ function publicSnapshot(data, queue) {
     orders: data.orders.map(row => ({ ...summary(row), amount: field(row.amount, "amount") })) };
 }
 
-function desktopRequest(req, res, next) {
-  if (!req.is("application/json")) return res.status(415).json({ success: false, message: "Use a JSON request." });
+function sameOrigin(req, res, next) {
   const origin = req.get("origin");
   const site = req.get("sec-fetch-site");
   const baseUrl = process.env.PUBLIC_BASE_URL || req.protocol + "://" + req.get("host");
   if (!URL.canParse(baseUrl) || !origin || origin !== new URL(baseUrl).origin || (site && site !== "same-origin")) {
     return res.status(403).json({ success: false, message: "Open the seller desktop from this dashboard." });
   }
+  next();
+}
+function desktopRequest(req, res, next) {
+  if (!req.is("application/json")) return res.status(415).json({ success: false, message: "Use a JSON request." });
   if (typeof req.body?.orderItemId !== "string" || !ITEM_ID.test(req.body.orderItemId)) {
     return res.status(400).json({ success: false, message: errors.get("INVALID_ORDER")[1] });
   }
-  next();
+  return sameOrigin(req,res,next);
 }
 
-function createRouter(client = browser) {
+function createRouter(client = browser, store = evidence, readOrder = id => require("../utils/marketplaces").g2gOrder(id, {source:browser.installed() ? "seller_browser" : undefined})) {
   const router = express.Router();
   router.use(requireSuperadmin, (req, res, next) => {
     res.set("Cache-Control", "no-store");
@@ -123,7 +140,79 @@ function createRouter(client = browser) {
     expectResponse(result?.orderItemId === id && ["operator_chat", "order_chat_link"].includes(result.state));
     res.json({ success: true, data: { orderItemId: id, state: result.state } });
   });
+  const intake = multer({storage:multer.diskStorage({destination:(_req,_file,cb) => store.temp().then(dir => cb(null,dir),cb)}),
+    limits:{files:1,fields:0,parts:2,fileSize:evidence.VIDEO_LIMIT}}).single("media");
+
+  async function orderForEvidence(id) {
+    if (!ITEM_ID.test(id)) throw Object.assign(new Error("Invalid order"),{code:"INVALID_ORDER"});
+    const item = await readOrder(id);
+    if (String(item?.order_item_id) !== id) throw Object.assign(new Error("Order mismatch"),{code:"PROOF_REQUIRED_FIELDS"});
+    return item;
+  }
+  async function eligibleForIntake(id) {
+    const item = await orderForEvidence(id);
+    if (!["delivering","completed"].includes(item.order_item_status) ||
+        !(item.require_delivery_proof === true || item.require_delivery_proof_to_credit_income === true || Number(item.total_uploaded_proofs)>0))
+      throw Object.assign(new Error("Proof is unavailable"),{code:"PROOF_REQUIRED_FIELDS"});
+    evidence.bind(item);
+    return item;
+  }
+  router.post("/evidence/:id/uploads",sameOrigin,async (req,res) => {
+    if (!req.is("application/json")) return res.sendStatus(415);
+    const item = await eligibleForIntake(req.params.id);
+    const data = await store.chunks.start(item,req.session.admin.id,req.body);
+    res.json({success:true,data});
+  });
+  router.put("/evidence/:id/uploads/:uploadId/:index",sameOrigin,async (req,res,next) => {
+    if (!req.is("application/octet-stream")) return res.sendStatus(415);
+    if (!ITEM_ID.test(req.params.id) || !/^[a-f0-9]{64}$/.test(req.params.uploadId) || !/^\d{1,2}$/.test(req.params.index))
+      return res.status(400).json({success:false,message:"Invalid upload."});
+    next();
+  },express.raw({type:"application/octet-stream",limit:CHUNK_SIZE,inflate:false}),async (req,res) => {
+    const {id,uploadId,index} = req.params;
+    await store.chunks.put(id,req.session.admin.id,uploadId,Number(index),req.body);
+    res.json({success:true});
+  });
+  router.post("/evidence/:id/uploads/:uploadId/finish",sameOrigin,async (req,res) => {
+    if (!req.is("application/json")) return res.sendStatus(415);
+    const item = await eligibleForIntake(req.params.id);
+    const result = await store.chunks.finish(item,req.session.admin.id,req.params.uploadId);
+    res.json({success:true,data:{state:result.state}});
+  });
+  router.get("/evidence/:id",async (req,res) => {
+    const item = await orderForEvidence(req.params.id);
+    const records = await store.list(evidence.bind(item));
+    res.json({success:true,data:records.map(({sha256,state,createdAt,contentType,size}) => ({sha256,state,createdAt,contentType,size}))});
+  });
+  router.get("/evidence/:id/:sha256/original",async (req,res,next) => {
+    if (!/^[a-f0-9]{64}$/.test(req.params.sha256)) return res.sendStatus(400);
+    const item = await orderForEvidence(req.params.id);
+    const original = await store.originalForReview(item,req.params.sha256);
+    res.type(original.contentType).download(original.path,original.name,{cacheControl:false,dotfiles:"allow"},error => {if (error) next(error);});
+  });
+  router.post("/evidence/:id/review",sameOrigin,async (req,res) => {
+    const {id} = req.params;
+    const {sha256,disposition} = req.body || {};
+    if (!req.is("application/json") || !ITEM_ID.test(id) || typeof sha256 !== "string" || !/^[a-f0-9]{64}$/.test(sha256) ||
+        !["in_gallery","absent"].includes(disposition)) return res.status(400).json({success:false,message:"Invalid evidence review."});
+    const item = await orderForEvidence(id);
+    const result = await store.resolveReview(item,sha256,disposition);
+    res.json({success:true,data:result});
+  });
+  router.post("/evidence/:id",sameOrigin,async (req,res,next) => {
+    if (!req.is("multipart/form-data")) return res.status(415).json({success:false,message:"Choose a screenshot or video file."});
+    req.g2gEvidenceOrder = await eligibleForIntake(req.params.id);
+    next();
+  },intake,async (req,res) => {
+    if (!req.file) return res.status(400).json({success:false,message:"Choose a screenshot or video file."});
+    try {
+      const result = await store.stage(req.g2gEvidenceOrder,req.file);
+      res.status(200).json({success:true,data:{state:result.state}});
+    } finally {await fs.rm(req.file.path,{force:true});}
+  });
   router.use((err, req, res, next) => {
+    if (err?.type === "entity.too.large") return res.status(413).json({success:false,message:"File part too large."});
+    if (err instanceof multer.MulterError && err.code !== "LIMIT_FILE_SIZE") return res.status(400).json({success:false,message:"Choose one original screenshot or video file."});
     const [status, message] = errors.get(err?.code) || [503, "The seller browser request failed. Try again."];
     if (status === 429) res.set("Retry-After", "3");
     res.status(status).json({ success: false, message });

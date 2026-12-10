@@ -18,6 +18,18 @@ const {
 } = require("../../utils/g2gBrowserOffers");
 const { openOrderChat } = require("../../utils/g2gBrowserChat");
 
+const {
+  JOB_ERRORS,
+  readJob,
+  receiveProof,
+} = require("../../utils/g2gBrowserJobWire");
+const {
+  readFulfillmentPage,
+  readFulfillmentOrder,
+  advanceDelivery,
+} = require("../../utils/g2gBrowserFulfillment");
+const { deliverMessage } = require("../../utils/g2gBrowserDeliveryMessage");
+const { uploadEvidence } = require("../../utils/g2gBrowserProof");
 const DEFAULT_SOCKET = "/run/g2g-seller-browser/worker.sock";
 const STATES = {
   SIGN_IN_REQUIRED: "sign_in_required",
@@ -39,6 +51,18 @@ function operation(method, path) {
   if (method === "GET" && ["/status", "/counts"].includes(path))
     return { name: path.slice(1) };
   const parts = path.split("/");
+  if (method === "POST" && parts[1] === "jobs") {
+    if (parts.length === 3 && parts[2] === "queue")
+      return { name: "queue", job: true };
+    if (
+      parts.length === 4 &&
+      ["item", "advance", "message", "proof", "account-unit"].includes(
+        parts[2],
+      ) &&
+      ITEM_ID.test(parts[3])
+    )
+      return { name: parts[2], item: parts[3], job: true };
+  }
   if (method === "GET" && parts.length === 3) {
     if (parts[1] === "orders" && Object.hasOwn(QUEUES, parts[2]))
       return { name: "orders", queue: parts[2] };
@@ -72,6 +96,7 @@ function operation(method, path) {
 
 const knownErrors = new Set([
   ...Object.keys(STATES),
+  ...JOB_ERRORS,
   "OFFER_UPDATE_UNCONFIRMED",
   "OFFER_UPDATE_UNAVAILABLE",
   "CHAT_RECIPIENT_UNVERIFIED",
@@ -79,7 +104,7 @@ const knownErrors = new Set([
   "ORDER_NOT_FOUND",
 ]);
 
-function createWorker(context, sellerId) {
+function createWorker(context, sellerId, options = {}) {
   let busy = false,
     consolePage;
   const server = http.createServer(async (req, res) => {
@@ -87,11 +112,11 @@ function createWorker(context, sellerId) {
     if (
       !op ||
       req.headers["transfer-encoding"] ||
-      Number(req.headers["content-length"] || 0) !== 0
+      (!op.job && Number(req.headers["content-length"] || 0) !== 0)
     )
       return reply(res, 400, { code: "INVALID_REQUEST" });
     if (
-      req.headers["x-g2g-seller-id"] !== undefined &&
+      (op.job || req.headers["x-g2g-seller-id"] !== undefined) &&
       req.headers["x-g2g-seller-id"] !== sellerId
     )
       return reply(res, 409, { code: "WRONG_SELLER" });
@@ -99,8 +124,10 @@ function createWorker(context, sellerId) {
     busy = true;
     let page,
       deadline,
-      retain = false;
+      retain = false,
+      proofStarted = false;
     try {
+      const input = op.job && op.name !== "proof" ? await readJob(req) : {};
       // Do not open or focus another tab over the operator's login/MFA form.
       const windows = context.pages();
       if (
@@ -126,10 +153,47 @@ function createWorker(context, sellerId) {
         if (focused.length === 1)
           await focused[0].bringToFront().catch(() => {});
       }
-      deadline = setTimeout(() => page.close().catch(() => {}), 90000);
+      deadline = setTimeout(
+        () => page.close().catch(() => {}),
+        op.name === "proof" ? 300000 : op.job ? 180000 : 90000,
+      );
       const counts = await checkSellerPage(page, sellerId);
       let data;
       switch (op.name) {
+        case "queue":
+          data = await readFulfillmentPage(page, { ...input, sellerId });
+          break;
+        case "item":
+          data = await readFulfillmentOrder(page, op.item, sellerId);
+          break;
+        case "advance":
+          data = await advanceDelivery(
+            page,
+            { ...input, orderItemId: op.item, sellerId },
+            options,
+          );
+          break;
+        case "account-unit":
+          data =
+            await require("../../utils/g2gBrowserAccountForm").submitClaimedAccountUnit(
+              page,
+              { ...input, orderItemId: op.item, sellerId },
+              options,
+            );
+          break;
+        case "message":
+          data = await deliverMessage(page, op.item, input, sellerId, options);
+          break;
+        case "proof":
+          data = await receiveProof(req, (evidence) => {
+            proofStarted = true;
+            return uploadEvidence(
+              page,
+              { ...evidence, orderItemId: op.item, sellerId },
+              options,
+            );
+          });
+          break;
         case "status":
           data = { state: "ready", checkedAt: new Date().toISOString() };
           break;
@@ -171,9 +235,15 @@ function createWorker(context, sellerId) {
       }
       reply(res, 200, data);
     } catch (error) {
-      const code = knownErrors.has(error.code)
+      let code = knownErrors.has(error.code)
         ? error.code
         : "SELLER_UI_UNAVAILABLE";
+      if (
+        op.name === "proof" &&
+        !proofStarted &&
+        code === "SELLER_UI_UNAVAILABLE"
+      )
+        code = "PROOF_BEFORE_SUBMIT";
       if (op.name === "status")
         reply(res, 200, {
           state: STATES[code] || "unavailable",
@@ -186,7 +256,7 @@ function createWorker(context, sellerId) {
       busy = false;
     }
   });
-  server.requestTimeout = 5000;
+  server.requestTimeout = 300000;
   server.headersTimeout = 5000;
   server.keepAliveTimeout = 1000;
   server.maxConnections = 8;
@@ -217,7 +287,12 @@ async function main() {
   await ownerPage
     .goto(SELLER_ORDERS, { waitUntil: "domcontentloaded", timeout: 25000 })
     .catch(() => {});
-  const server = createWorker(context, sellerId);
+  const server = createWorker(context, sellerId, {
+    journalDir: require("node:path").join(
+      require("node:path").dirname(profile),
+      "fulfillment-journal",
+    ),
+  });
   // This process is the only socket owner under the service manager.
   const prior = await fs.lstat(socket).catch((e) => {
     if (e.code !== "ENOENT") throw e;

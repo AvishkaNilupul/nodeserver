@@ -96,7 +96,7 @@ test("deliverFarmOrder reports 'sent, confirm it', never an error, on a refused 
     fn.indexOf("// 3. Only now"),
     fn.indexOf("} catch (e) {", fn.indexOf("// 3. Only now")),
   );
-  assert.match(step3, /await confirmFarmOnG2g\(row, orderId, qty\)/);
+  assert.match(step3, /await confirmFarmOnG2g\(row, orderId, qty, order\)/);
   assert.match(step3, /awaitingConfirm: true/);
   assert.doesNotMatch(step3, /alertFarmFailure|state = "failed"/);
   // Only the helper talks to delivered_qty.

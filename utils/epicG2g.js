@@ -41,6 +41,8 @@ const BuyerMailSession = require("../models/BuyerMailSession");
 const { encrypt, decrypt } = require("./secretBox");
 const sales = require("./epicSales");
 const mp = require("./marketplaces");
+const { referenceHash } = require("./g2gBrowserJobWire");
+const ACCOUNT_BROWSER_PENDING = "browser_form_pending";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const GAME_ACCOUNTS_SERVICE = "f6a1aba5-473a-4044-836a-8968bbab16d7";
@@ -615,14 +617,18 @@ async function rowsFor(sale, link) {
   return rows;
 }
 
-async function openForDelivery(id) {
-  let item = await mp.g2gOrder(id);
+async function openForDelivery(id, options) {
+  let item = await mp.g2gOrder(id, options);
   const status = () => String((item && item.order_item_status) || "").toLowerCase();
   const sub = () => String((item && item.seller_sub_status) || "").toLowerCase();
   if (status() === "preparing") {
-    if (sub() === "to_deliver") await mp.g2gStartDeliver(id).catch(() => {});
-    await mp.g2gMarkDelivering(id).catch(() => {});
-    item = await mp.g2gOrder(id);
+    if (options?.source === "seller_browser") {
+      await mp.g2gMarkDelivering(id, { ...options, order: item });
+    } else {
+      if (sub() === "to_deliver") await mp.g2gStartDeliver(id).catch(() => {});
+      await mp.g2gMarkDelivering(id).catch(() => {});
+    }
+    item = await mp.g2gOrder(id,options);
   }
   return item;
 }
@@ -644,6 +650,7 @@ async function waitDelivered(id, qty) {
 }
 
 async function finishSale(sale, item) {
+  if (sale.orderState === ACCOUNT_BROWSER_PENDING && !browserSaleConfirmed(sale,item)) return null;
   const now = new Date();
   const done = await EpicSale.findOneAndUpdate(
     { _id: sale._id, deliveredAt: null },
@@ -663,6 +670,11 @@ async function finishSale(sale, item) {
   if (ids.length) await BuyerMailSession.updateMany({ _id: { $in: ids } }, { $set: { passwordEnc: "" } });
   const names = (done.accounts || []).map((a) => a.label).join(", ");
   const order = done.orderId.replace(/^g2g:/, "");
+  if (!done.submittedAt && sale.orderState === ACCOUNT_BROWSER_PENDING) {
+    await notify("G2G confirms that the reserved Epic account references on order " + order +
+      " match this sale and that every unit was delivered. The earlier form acknowledgment was lost.");
+    return done;
+  }
   if (!done.submittedAt) {
     // G2G shows it delivered, but not by us: someone filled the form by hand.
     await notify(
@@ -692,6 +704,149 @@ async function finishSale(sale, item) {
     /* diagnostics only */
   }
   return done;
+}
+
+function browserSaleConfirmed(sale, item) {
+  const qty = sale.quantity;
+  const claims = (sale.accounts || []).map((a) =>
+    String(a.login || "")
+      .trim()
+      .toLowerCase(),
+  );
+  if (
+    !Number.isSafeInteger(qty) ||
+    claims.length !== qty ||
+    claims.some((v) => !v) ||
+    new Set(claims).size !== qty ||
+    item?.order_item_id !== sale.orderId.slice(4) ||
+    item.offer_id !== sale.offerId ||
+    item.buyer_id !== sale.buyerUsername ||
+    item.service_id !== GAME_ACCOUNTS_SERVICE ||
+    item.purchased_qty !== qty ||
+    item.refunded_qty !== 0 ||
+    item.delivered_qty !== qty ||
+    !Array.isArray(item.order_inventories) ||
+    item.order_inventories.length !== qty
+  )
+    return false;
+  const refs = new Set(
+    item.order_inventories.map((i) =>
+      String(i.upload_reference || i.account_id || i.reference || "")
+        .trim()
+        .toLowerCase(),
+    ),
+  );
+  return refs.size === qty && claims.every((r) => refs.has(r));
+}
+
+function matchesBrowserOrder(order, link, item) {
+  return (
+    item?.order_item_id === order.orderItemId &&
+    item.offer_id === link.offerId &&
+    item.buyer_id === order.buyerId &&
+    item.service_id === GAME_ACCOUNTS_SERVICE &&
+    item.brand_id === link.brandId &&
+    item.purchased_qty === order.purchasedQty &&
+    item.refunded_qty === 0 &&
+    item.payment_status === "paid" &&
+    item.delivery_speed === "manual" &&
+    item.payment_dispute !== "open" &&
+    !item.is_seller_refund &&
+    (!item.report_case || item.report_case_status === "close") &&
+    ["preparing", "delivering", "completed"].includes(item.order_item_status)
+  );
+}
+
+async function submitBrowserSale(sale, order, link, days) {
+  const id = order.orderItemId;
+  const out = (state) => ({ orderId: id, skipped: "Epic account order: " + state });
+  const options = { source: "seller_browser" };
+  let item = await mp.g2gOrder(id, options);
+  const qty = sale.quantity;
+  const claims = sale.accounts.map((a) => a.login && referenceHash(a.login));
+  if (
+    sale.market !== "g2g" ||
+    sale.orderId !== saleIdFor(id) ||
+    sale.offerId !== link.offerId ||
+    sale.buyerUsername !== order.buyerId ||
+    qty !== order.purchasedQty ||
+    claims.length !== qty ||
+    !claims.every(Boolean) ||
+    new Set(claims).size !== qty ||
+    !matchesBrowserOrder(order, link, item)
+  )
+    throw userError("Claim no longer matches the paid G2G order");
+  if (browserSaleConfirmed(sale, item)) {
+    await finishSale(sale, item);
+    return { orderId: id, delivered: qty, source: "epic-g2g" };
+  }
+  // A row accepted by an older transport can still be waiting in G2G's queue.
+  // Only the website journal can prove that a new website attempt is safe.
+  if (sale.submittedAt && sale.orderState !== ACCOUNT_BROWSER_PENDING)
+    return out("waiting for G2G to confirm the earlier submission");
+  if (item.order_item_status === "preparing") item = await openForDelivery(id, options);
+  if (item.order_item_status !== "delivering") return out("waiting for the G2G account form");
+  // Persist ownership BEFORE the worker can submit the first unit. The sweep
+  // must keep these accounts reserved even after a process restart or refund.
+  const pending = await EpicSale.findOneAndUpdate(
+    { _id: sale._id, deliveredAt: null, releasedAt: null, held: { $ne: true } },
+    { $set: { orderState: ACCOUNT_BROWSER_PENDING } },
+    { returnDocument: "after" },
+  );
+  if (!pending) return out("claim closed before submission");
+  for (const [unitIndex, a] of pending.accounts.entries()) {
+    const acc = await EpicAccount.findOne({ _id: a.epicAccountId, sold: true }).lean();
+    const session = await BuyerMailSession.findOne({
+      _id: a.sessionId,
+      epicAccountId: a.epicAccountId,
+      marketplace: "g2g",
+      orderRef: id,
+      revokedAt: null,
+      expiresAt: { $gt: new Date() },
+    }).lean();
+    const mailPassword = dec(session?.passwordEnc);
+    if (
+      !acc ||
+      !session ||
+      !mailPassword ||
+      !a.login ||
+      session.inboxAddress !== a.login ||
+      dec(acc.email).trim().toLowerCase() !== a.login
+    )
+      throw userError("Reserved G2G account or mail session changed");
+    const input = {
+      offerId: pending.offerId,
+      buyerId: pending.buyerUsername,
+      purchasedQty: qty,
+      refundedQty: 0,
+      brandId: link.brandId,
+      unitIndex,
+      claimedRefs: claims,
+      values: rowData(acc, mailPassword, days, "%Y-%m-%d"),
+    };
+    try {
+      await require("./g2gBrowserClient").submitClaimedAccountUnit(id, input, item.seller_id);
+    } catch (e) {
+      const reason =
+        e.code === "ACCOUNT_SUBMIT_UNKNOWN"
+          ? "waiting for G2G to acknowledge the reserved account"
+          : "the G2G account form is unavailable or has changed";
+      if (Date.now() - new Date(sale.createdAt).getTime() > PAGE_AFTER_MS)
+        await pageSale(sale, reason, "Check the account references on this G2G order before any hand delivery.");
+      return out(reason);
+    }
+    if (!pending.submittedAt) {
+      pending.submittedAt = new Date();
+      await EpicSale.updateOne(
+        { _id: pending._id, submittedAt: null },
+        { $set: { submittedAt: pending.submittedAt }, $inc: { submitCount: 1 } },
+      );
+    }
+  }
+  item = await mp.g2gOrder(id, options);
+  if (!browserSaleConfirmed(pending, item)) return out("waiting for G2G to confirm the reserved accounts");
+  await finishSale(pending, item);
+  return { orderId: id, delivered: qty, source: "epic-g2g" };
 }
 
 async function handleOrder(order, link, { dryRun }) {
@@ -746,8 +901,11 @@ async function handleOrder(order, link, { dryRun }) {
   }
   if (sale && sale.releasedAt) return out("cancelled earlier, its account went back on the shelf");
 
+  const browserSale = order.source === "seller_browser" || order.raw?.g2g_transport === "seller_browser" ||
+    sale?.orderState === ACCOUNT_BROWSER_PENDING;
+
   // Submitted before: did it land?
-  if (sale && sale.submittedAt) {
+  if (!browserSale && sale && sale.submittedAt) {
     let item = null;
     try {
       item = await mp.g2gOrder(id);
@@ -788,6 +946,15 @@ async function handleOrder(order, link, { dryRun }) {
 
   if (dryRun) return out("dry run (would deliver an account now)");
 
+  if (browserSale) {
+    let canonical;
+    try {canonical = await mp.g2gOrder(id,{source:"seller_browser"});}
+    catch {return out("could not verify this paid order before reserving an account");}
+    if (!matchesBrowserOrder(order,link,canonical)) return out("order changed before reserving an account");
+    // A previously unclaimed order containing stock was handled elsewhere.
+    if (!sale && (canonical.delivered_qty || landedCount(canonical) || canonical.order_item_status === "completed"))
+      return out("G2G already records a delivery for this order");
+  }
   sale = await openSale(order, link);
   sale = await reserveAccounts(sale, link, qty);
   if ((sale.accounts || []).length < qty) {
@@ -808,6 +975,14 @@ async function handleOrder(order, link, { dryRun }) {
 
   const days = Math.min(14, Math.max(1, Number(link.sessionDays) || DEFAULT_DAYS));
   sale = await ensureSessions(sale, days, new Date());
+  if (browserSale) {
+    try {return await submitBrowserSale(sale,order,link,days);}
+    catch(e) {
+      // Transient browser outages must recover without releasing this claim.
+      if (!e.user) return out("could not verify the order in the seller browser");
+      throw e;
+    }
+  }
 
   let rows;
   try {
@@ -910,9 +1085,14 @@ async function deliverOrder(order, { dryRun = false } = {}) {
 // ---------------------------------------------------------------------------
 
 async function releaseSale(sale, why) {
+  if (sale.orderState === ACCOUNT_BROWSER_PENDING) {
+    await pageSale(sale, "G2G changed this order after its account form was opened",
+      "Check the delivered account references on this order. Its reserved accounts have been kept out of stock.");
+    return null;
+  }
   const now = new Date();
   const r = await EpicSale.findOneAndUpdate(
-    { _id: sale._id, deliveredAt: null, releasedAt: null },
+    { _id: sale._id, deliveredAt: null, releasedAt: null, orderState:{$ne:ACCOUNT_BROWSER_PENDING} },
     { $set: { releasedAt: now, orderState: "cancelled", needsAttention: false, note: String(why).slice(0, 300) } },
     { returnDocument: "after" },
   );
@@ -1443,8 +1623,7 @@ async function sweep({ now = Date.now() } = {}) {
       if (cancelledOrRefunded(item)) {
         if (await releaseSale(sale, "order " + String(item.order_item_status || "cancelled"))) notes.push(id + ": released");
       } else if (deliveredCount(item) >= (sale.quantity || 1)) {
-        await finishSale(sale, item);
-        notes.push(id + ": delivered");
+        if (await finishSale(sale, item)) notes.push(id + ": delivered");
       }
     }
     const all = await links();

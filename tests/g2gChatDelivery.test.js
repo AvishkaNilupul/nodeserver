@@ -104,7 +104,7 @@ test("REGRESSION: a reserved-but-unsent order retries the send", () => {
   );
   assert.match(
     branch,
-    /confirmOnG2g\(\s*listing,\s*orderId,\s*accountsForOrder\(listing, qty\),\s*"retry-send",?\s*\)/,
+    /confirmOnG2g\(\s*listing,\s*orderId,\s*accountsForOrder\(listing, qty\),\s*"retry-send",\s*order,?\s*\)/,
   );
 });
 

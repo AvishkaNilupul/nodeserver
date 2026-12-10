@@ -111,6 +111,27 @@ function mountG2gSellerBrowser(panel, api) {
       controls(false);
     }
   });
+  async function queueEvidence(orderItemId,file,output) {
+    const url = prefix + "/evidence/" + encodeURIComponent(orderItemId);
+    if (file.size <= 8 * 1024 * 1024) {
+      const body = new FormData();
+      body.set("media",file);
+      return api(url,{method:"POST",body});
+    }
+    if (file.size > 100_000_000) throw new Error("Videos support up to 100 MB per file.");
+    if (file.type.startsWith("image/") && file.size > 25 * 1024 * 1024) throw new Error("Images support up to 25 MB per file.");
+    output.textContent = "Checking the original file…";
+    const digest = await crypto.subtle.digest("SHA-256",await file.arrayBuffer());
+    const sha256 = Array.from(new Uint8Array(digest),byte=>byte.toString(16).padStart(2,"0")).join("");
+    const {data:{uploadId,chunkSize}} = await api(url+"/uploads",{method:"POST",body:{sha256,size:file.size}});
+    const session = url+"/uploads/"+encodeURIComponent(uploadId);
+    for(let offset=0,index=0;offset<file.size;offset+=chunkSize,index++) {
+      output.textContent = "Uploading " + Math.floor(offset*100/file.size) + "%…";
+      await api(session+"/"+index,{method:"PUT",headers:{"Content-Type":"application/octet-stream"},body:file.slice(offset,offset+chunkSize)});
+    }
+    output.textContent = "Verifying the uploaded file…";
+    return api(session+"/finish",{method:"POST",body:{}});
+  }
   async function readDetail(orderItemId, detail) {
     detail.textContent = "Reading the order on G2G…";
     try {
@@ -135,6 +156,71 @@ function mountG2gSellerBrowser(panel, api) {
       const message = document.createElement("output");
       message.setAttribute("role", "status");
       actions.append(message);
+      if (["delivering","completed"].includes(data.status)) {
+        const attach = document.createElement("form");
+        const label = document.createElement("label");
+        label.textContent = "Original delivery screenshot or video";
+        const file = document.createElement("input");
+        file.type = "file";
+        file.required = true;
+        file.accept = ".jpg,.jpeg,.png,.gif,.mp4,.mov,.3gp,.wmv,.avi,.flv";
+        label.append(file);
+        const send = document.createElement("button");
+        send.type = "submit"; send.className = "btn"; send.textContent = "Queue delivery proof";
+        const feedback = document.createElement("output");
+        feedback.setAttribute("role","status");
+        attach.append(label,send,feedback);
+        attach.addEventListener("submit",async event => {
+          event.preventDefault();
+          const original = file.files[0];
+          if (!original || send.disabled) return;
+          send.disabled = true;
+          try {
+            const result = await queueEvidence(data.orderItemId,original,feedback);
+            feedback.textContent = ({queued:"Original evidence queued for this order.",uploaded:"This evidence was already uploaded.",
+              review:"A prior upload needs review in this order’s Proof gallery."})[result.data.state] || "Check the order’s Proof gallery.";
+            file.value = "";
+          } catch(error) {feedback.textContent = error.message;}
+          finally {send.disabled = false;}
+        });
+        const review = document.createElement("button");
+        review.type = "button"; review.className = "btn"; review.textContent = "View queued evidence";
+        review.addEventListener("click",async () => {
+          review.disabled = true;
+          try {
+            const {data:records} = await api(prefix + "/evidence/" + encodeURIComponent(data.orderItemId));
+            feedback.replaceChildren();
+            if (!records.length) feedback.textContent = "No original files queued.";
+            for (const record of records) {
+              const line = document.createElement("div");
+              line.textContent = record.contentType + " · " + Math.ceil(record.size / 1024) + " KB · " + record.sha256.slice(0,12) + " · " + new Date(record.createdAt).toLocaleString() + " · " + record.state;
+              if (record.state === "review") {
+                const original = document.createElement("a");
+                original.textContent = "Download original for comparison";
+                original.href = prefix + "/evidence/" + encodeURIComponent(data.orderItemId) + "/" + encodeURIComponent(record.sha256) + "/original";
+                line.append(" ",original);
+                for (const [value,text] of [["in_gallery","I verified this file in the gallery"],["absent","I verified it is missing. Retry upload"]]) {
+                  const button = document.createElement("button");
+                  button.type = "button"; button.className = "btn"; button.textContent = text;
+                  button.addEventListener("click",async () => {
+                    button.disabled = true;
+                    try {
+                      const reply = await api(prefix + "/evidence/" + encodeURIComponent(data.orderItemId) + "/review",
+                        {method:"POST",body:{sha256:record.sha256,disposition:value}});
+                      line.textContent = "Evidence " + reply.data.state;
+                    } catch(error) {line.textContent = error.message;}
+                  });
+                  line.append(" ",button);
+                }
+              }
+              feedback.append(line);
+            }
+          } catch(error) {feedback.textContent = error.message;}
+          finally {review.disabled = false;}
+        });
+        attach.append(review);
+        actions.append(attach);
+      }
       detail.append(actions);
     } catch (error) {
       showReadFailure(detail, error);

@@ -811,7 +811,7 @@ test("G2G: an offer-backed hand-over ships the OFFER's template", async () => {
   assert.strictEqual(rendered.email, "mail@one.test");
   assert.strictEqual(rendered.extra, "recovery-code");
   // Delivery is only confirmed after the send, and the ledger row is stamped.
-  assert.deepStrictEqual(env.mp.g2gSetDeliveredQty.calls[0], ["g-order-1", 1]);
+  assert.deepStrictEqual(env.mp.g2gSetDeliveredQty.calls[0], ["g-order-1", 1, { order: g2gOrder({}) }]);
   assert.deepStrictEqual(stock.calls.markDelivered[0].ids, ["LED1"]);
 });
 

@@ -1801,7 +1801,7 @@ Reliable Daily Rewards</textarea
           </select>
           <div class="mp-actions"><button class="btn primary" type="submit" disabled>Read queue</button></div>
         </form>
-        <div class="mp-hint">Open an order to hand it over, chat with the buyer or upload delivery proof on the seller desktop.</div>
+        <div class="mp-hint">Open an order to queue original delivery evidence or view the order and buyer chat on the seller desktop.</div>
         <output data-browser-summary role="status"></output>
         <ul data-browser-rows hidden></ul>
         <form data-browser-lookup>
@@ -2486,7 +2486,7 @@ Reliable Daily Rewards</textarea
       function api(url, opts) {
         opts = opts || {};
         opts.credentials = "same-origin";
-        if (opts.body && typeof opts.body !== "string") {
+        if (opts.body && typeof opts.body !== "string" && !(opts.body instanceof FormData) && !(opts.body instanceof Blob)) {
           opts.headers = Object.assign(
             { "Content-Type": "application/json" },
             opts.headers || {},

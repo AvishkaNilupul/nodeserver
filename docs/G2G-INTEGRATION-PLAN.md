@@ -6,7 +6,13 @@ Open **G2G Seller Browser.command** on the operator Mac and sign in on G2G. Chro
 
 Nodeserver sends named operations over a local Unix socket. The browser verifies the seller identity on the website's own Sold Orders request. It opens G2G’s order, chat and offer pages. A queue read shows whether the current page exhausts the results. Opening buyer chat checks the active recipient against the order and returns to the order’s Chat link when the selected recipient is unclear.
 
-When the saved web session expires, existing paid-order monitoring can read counts from the browser. Any paid order needing handover goes to the operator. Existing single-field positive stock and USD price updates can use the website’s **Restock** and **Price setting** dialogs for eligible live manual Game Items offers. Both paths verify the offer before editing and read back a confirmed update. Delivery, uploading proof, account inventory, listing publication and delisting are available to the operator through G2G’s own controls. Their existing unattended jobs still require the legacy session.
+The paid-order worker reads Preparing and Delivering from the signed-in browser. It reloads the order before allocating stock, checks the seller, buyer, offer and unrefunded quantity, and follows the existing delivery and dry-run settings. For chat delivery it opens the buyer conversation from that order and verifies the posted seller message before marking the reserved unit as sent. A lost acknowledgement leaves the message pending reconciliation.
+
+G2G’s **View details**, **Start deliver** and **Confirm delivered** are separate controls. The last control adds the entered quantity. The worker enters the outstanding difference, journals its attempt and reads the order back. When G2G requests proof, attach the original screenshot or video to the order under **Listings → Marketplace keys → G2G → Seller browser**. The proof worker binds the file to that purchase and checks the gallery after uploading. Keep any game-specific evidence needed for the transaction. [G2G Game Items proof requirements](https://support.g2g.com/support/solutions/articles/5000868825-items-skins-coaching-delivery-proof-requirement) · [G2G Account proof requirements](https://support.g2g.com/support/solutions/articles/5000868822)
+
+For managed manual Game Accounts orders, the worker uses **Submit account** on the order itself. Each unit must match its local claim, its G2G inventory reference and its delivered quantity. Instant orders continue to deliver from inventory already loaded into G2G.
+
+Eligible manual Game Items offers retain their existing website **Restock** and **Price setting** support. Publishing, delisting and replenishing instant-delivery inventory follow their existing connectors and marketplace settings.
 
 ## Seller API and web session (2026-12-10)
 
@@ -20,7 +26,9 @@ For new events, configure the displayed HTTPS callback URL and the same dedicate
 
 Stock changes, buyer chat, proof uploads and automatic delivery still use the seller web session. A signed order summary alone cannot authorize inventory allocation or confirm a handover. The sections below describe the earlier seller integration and its original account observations.
 
-**Status:** BUILT 2026-09-08 on `feat/eldorado-marketplace`. **All flags OFF, delivery dry-run ON.**
+## Historical integration notes from September 2026
+
+**Status at initial release:** BUILT 2026-09-08 on `feat/eldorado-marketplace`. **All flags OFF, delivery dry-run ON.**
 Every API fact below was executed live against the real seller account (Avishka_ReX, id 5700688)
 from a signed-in session, read-only unless stated. Nothing was created, repriced or delisted.
 

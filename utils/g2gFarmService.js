@@ -98,19 +98,34 @@ async function credentialsFor(added) {
 
 // `until` is the window's end, counted from this hand-over (utils/farmHandover).
 function farmMessage(creds, { game, days }, { until = null } = {}) {
-  // Lazy require: g2gFulfiller requires this module, so pulling it in at load
-  // time would be a cycle and the export would be undefined here.
-  const { g2gDeliveryCode } = require("./g2gFulfiller");
-  const lines = creds.map((c) => g2gDeliveryCode(c.login, c.password));
+  // The login only — NOT the bundle card (g2gDeliveryCode). That card's guide
+  // sends the buyer to "Received → Connect", which is the bundle product's
+  // step and, for a farm window, the wrong order: since 2026-10-05 Twitch
+  // refuses a claim from an account that is not linked to the game, so the
+  // buyer has to connect FIRST or nothing is ever claimed for them
+  // (utils/farmHandover.connectFirstText). "TWITCH DROP ACCOUNT" and
+  // "automatic farming is now running" stay: utils/g2gInbox recognises our own
+  // hand-over in a thread by them.
+  const list = Array.isArray(creds) ? creds : [];
+  const blocks = list.map(
+    (c, i) =>
+      (list.length > 1 ? "=== ACCOUNT " + (i + 1) + " of " + list.length + " ===\n" : "") +
+      "Username: " + c.login + "\nPassword: " + c.password,
+  );
   return (
     "Your " + game + " Twitch Drops automatic farming is now running for " +
     farmHandover.termWords(days) +
     (until ? ", until " + farmHandover.dayText(until) + " (UTC)" : "") + ".\n\n" +
-    lines.join("\n") +
-    "\n\nThe account above is already connected and farming for you. Sign in " +
-    "to Twitch with it any time to see the drops as they arrive, and keep it " +
-    "linked to your game account so the rewards land where you want them.\n\n" +
-    "Please do not change the password — it would disconnect the farm."
+    "TWITCH DROP ACCOUNT\n\n" +
+    blocks.join("\n\n") +
+    "\n\n" + farmHandover.connectFirstText(game) +
+    "\n\nThen keep it linked to your game account: our farm claims every drop " +
+    "automatically the moment it unlocks, and the rewards land on the game " +
+    "account you connected. Sign in to Twitch with it any time to see them " +
+    "arrive.\n\n" +
+    "Please do not change the password or email — it would disconnect the " +
+    "farm, and that is not covered by a refund.\n\n" +
+    "Any problem at all, message me here first and I will sort it out."
   );
 }
 
@@ -121,9 +136,9 @@ function farmMessage(creds, { game, days }, { until = null } = {}) {
 // G2G orders by hand on the order page. So a refused count leaves the row
 // "sent", not "failed": thrown into the catch below, it paged "rent-farm order
 // FAILED" about a buyer who already had the account.
-async function confirmFarmOnG2g(row, orderId, qty) {
+async function confirmFarmOnG2g(row, orderId, qty, order) {
   try {
-    await mp.g2gSetDeliveredQty(orderId, qty);
+    await mp.g2gSetDeliveredQty(orderId, qty, { order });
   } catch (e) {
     row.state = "sent";
     row.lastError = (
@@ -190,7 +205,15 @@ async function deliverFarmOrder(order, { dryRun } = {}) {
 
   const orderId = String((order && (order.orderItemId || order.orderId)) || "");
   const key = farmOrderKey(orderId);
-  const qty = Math.max(1, parseInt(order && order.purchasedQty, 10) || 1);
+  const { readFreshOrder, assertPaidOutstanding } = require("./g2gOrderGuard");
+  let quantities;
+  try {
+    order = await readFreshOrder(order);
+    quantities = assertPaidOutstanding(order);
+  } catch (error) {
+    return { orderId, farm: true, error: error.message };
+  }
+  const qty = quantities.target;
 
   // Bulk packs v2 (docs/bulk-packs/PACKS-2.md §2): on a bulk pack farming
   // offer each unit bought is a pack of N accounts. `qty` stays in G2G's units
@@ -264,6 +287,10 @@ async function deliverFarmOrder(order, { dryRun } = {}) {
   if (row && (row.state === "delivered" || row.state === "cancelled")) {
     return { orderId, farm: true, skipped: "already " + row.state };
   }
+  if (quantities.delivered && !row?.messageSentAt)
+    return { orderId, farm: true, error: "G2G partial delivery cannot be mapped to the farming accounts" };
+  if (row?.provisionedAt && row.quantity !== accounts)
+    return { orderId, farm: true, error: "G2G quantity changed after farming accounts were provisioned" };
   if (!row) {
     try {
       row = await FarmServiceOrder.create({
@@ -292,6 +319,7 @@ async function deliverFarmOrder(order, { dryRun } = {}) {
       );
     }
   }
+  const previousPlan = Boolean(row.provisionedAt);
   row.attempts += 1;
 
   // Once anything is provisioned, the account count / game / term it was
@@ -408,14 +436,46 @@ async function deliverFarmOrder(order, { dryRun } = {}) {
       }
       // G2G wants the seller to open the delivery details first; both
       // transitions are idempotent enough to re-run.
-      await mp.g2gStartDeliver(orderId).catch(() => {});
-      await mp.g2gMarkDelivering(orderId).catch(() => {});
+      await require("./g2gOrderGuard").prepareDelivery(mp,order);
       // The window counts from this hand-over; the date in the text is pinned
       // at the first attempt so a retry sends the same body (utils/farmHandover).
       const until = await farmHandover.pinUntil(row, parsed.days);
       const message = farmMessage(creds, parsed, { until });
       try {
-        await chat.sendToBuyer(order.buyerId, message);
+        await chat.sendToBuyer(order.buyerId, message, {
+          handover: {
+            order,
+            part: "farm",
+            previousPlan,
+            operatorPending: row.lastError === "waiting for the operator to paste the credential",
+          },
+          since: row.provisionedAt || row.createdAt,
+          beforeSend: async () => {
+            const fresh = await readFreshOrder(order);
+            assertPaidOutstanding(fresh);
+            const current = await FarmServiceOrder.findById(row._id).lean();
+            const accountKeys = (accounts) => accounts.map(a => [String(a.poolId || ""), a.login]);
+            const planned = accountKeys(row.accounts);
+            require("./g2gDistinctLogins").assertDistinctLogins(row.accounts);
+            const pools = await AvailableAccount.find({
+              _id: { $in: planned.map(([id]) => id) },
+              status: "claimed",
+              claimedNote: "rented to " + operatorFarm.OPERATOR_USERNAME,
+            }, { _id: 1, usernameLower: 1 }).lean();
+            const claimed = new Map(pools.map(p => [String(p._id), p.usernameLower]));
+            if (
+              planned.length !== accounts ||
+              planned.some(([id, login]) => claimed.get(id) !== String(login).toLowerCase()) ||
+              !current || current.messageSentAt || current.state === "cancelled" ||
+              current.orderId !== key || current.buyerUsername !== String(order.buyerId) ||
+              current.offerId !== String(order.offerId) ||
+              JSON.stringify(accountKeys(current.accounts)) !== JSON.stringify(planned) ||
+              Number(fresh.purchasedQty) !== Number(order.purchasedQty) ||
+              Number(fresh.deliveredQty) !== Number(order.deliveredQty) ||
+              Number(fresh.refundedQty) !== Number(order.refundedQty)
+            ) throw new Error("G2G farming reservation changed during handover");
+          },
+        });
       } catch (e) {
         // TWO failures need the same remedy, and only one used to be caught.
         //
@@ -479,7 +539,7 @@ async function deliverFarmOrder(order, { dryRun } = {}) {
 
     // 3. Only now is the order delivered — if G2G will take the count. The
     // count is `qty`, in G2G's units: a pack delivered is ONE (PACKS-2 §2).
-    const confirm = await confirmFarmOnG2g(row, orderId, qty);
+    const confirm = await confirmFarmOnG2g(row, orderId, qty, order);
     if (!confirm.confirmed) {
       return {
         orderId,

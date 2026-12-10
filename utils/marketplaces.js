@@ -3411,6 +3411,12 @@ async function g2gRequest(method, path, opts = {}) {
 
 // The seller id is part of nearly every path/param, so read it once.
 function g2gSellerId() {
+  const saved = getKeys("g2g");
+  if (
+    /^\d{1,20}$/.test(String(saved.userId || "")) &&
+    require("./g2gBrowserClient").installed()
+  )
+    return String(saved.userId);
   const keys = requireKeys("g2g");
   return String(keys.userId);
 }
@@ -3517,19 +3523,37 @@ async function g2gGetOwnOffer(offerId) {
 
 // A timeout or an upstream 5xx can follow an accepted write. Only switch to
 // the website when the legacy operation was rejected at authentication.
-async function g2gBrowserFallback(webOperation, browserOperation) {
+async function g2gBrowserFallback(
+  webOperation,
+  browserOperation,
+  preferBrowser = false,
+) {
   const browser = require("./g2gBrowserClient");
-  if (!browser.installed()) return webOperation();
+  if (!browser.installed()) {
+    if (preferBrowser)
+      throw Object.assign(new Error("Seller browser is offline"), {
+        code: "WORKER_OFFLINE",
+      });
+    return webOperation();
+  }
   const keys = getKeys("g2g");
   const seller = String(keys.userId || "");
-  if (!/^\d{1,20}$/.test(seller)) return webOperation();
+  if (!/^\d{1,20}$/.test(seller)) {
+    if (preferBrowser)
+      throw Object.assign(new Error("Seller browser identity is missing"), {
+        code: "WRONG_SELLER",
+      });
+    return webOperation();
+  }
+  if (preferBrowser) return browserOperation(browser, seller);
   if (keys.cookie || keys.refreshToken || keys.accessToken) {
-    try { return await webOperation(); }
-    catch (error) {
+    try {
+      return await webOperation();
+    } catch (error) {
       if (![401, 440].includes(error.status)) throw error;
     }
   }
-  return browserOperation(browser,seller);
+  return browserOperation(browser, seller);
 }
 
 // Partial update. G2G's PUT /offer/{id} wants the fields it is changing; send
@@ -3966,54 +3990,140 @@ async function g2gCreateInstantAccountOffer({
 // The cheap poll: one small call that says whether anything needs doing.
 // `preparing` is the count of paid orders awaiting delivery.
 async function g2gOrderCounts() {
-  return g2gBrowserFallback(
-    () => g2gRequest("get", "/order/count-my-orders", {
-      params: { seller_id: g2gSellerId() }, what: "G2G order counts",
-    }),
-    async (browser,seller) => {
+  const browser = require("./g2gBrowserClient");
+  const seller = String(getKeys("g2g").userId || "");
+  if (browser.installed() && /^\d{1,20}$/.test(seller)) {
+    try {
       const counts = await browser.counts(seller);
-      if (![counts.preparing,counts.delivering].every(n => Number.isSafeInteger(n) && n >= 0))
+      if (
+        ![counts.preparing, counts.delivering].every(
+          (n) => Number.isSafeInteger(n) && n >= 0,
+        )
+      )
         throw new Error("G2G browser order counts are incomplete");
-      return { preparing: counts.preparing, delivering: counts.delivering, source: "seller_browser" };
-    },
-  );
+      return {
+        preparing: counts.preparing,
+        delivering: counts.delivering,
+        source: "seller_browser",
+      };
+    } catch (error) {
+      // A verified seller's legacy session may still serve reads during a website login.
+      const keys = getKeys("g2g");
+      if (
+        !["SIGN_IN_REQUIRED", "VERIFICATION_REQUIRED"].includes(error.code) ||
+        !(keys.cookie || keys.refreshToken || keys.accessToken)
+      )
+        throw error;
+    }
+  }
+  return g2gRequest("get", "/order/count-my-orders", {
+    params: { seller_id: g2gSellerId() },
+    what: "G2G order counts",
+  });
 }
 
 // Seller-side orders. NOTE the seller_id param is mandatory — omit it and G2G
 // answers 4001 "Missing mandatory parameter: buyer_id", which reads like a bug
 // report but just means "you didn't say which side you are".
-async function g2gOrders({ page = 1, pageSize = 30, status, nextKey, pendingProofOnly = false } = {}) {
+async function g2gOrders({
+  page = 1,
+  pageSize = 30,
+  status,
+  nextKey,
+  pendingProofOnly = false,
+  source,
+} = {}) {
   // Keep numeric-page callers working, but never send G2G a numeric page:
   // that parameter is ignored and returns the first page again.
   if (page > 1 && nextKey === undefined) {
     let cursor;
     const seen = new Set();
     for (let n = 1; n <= page; n++) {
-      const rows = await g2gOrders({ pageSize, status, nextKey: cursor, pendingProofOnly });
+      const rows = await g2gOrders({
+        pageSize,
+        status,
+        nextKey: cursor,
+        pendingProofOnly,
+        source,
+      });
       if (n === page) return rows;
       cursor = rows.nextKey;
       if (!cursor) return [];
       const key = JSON.stringify(cursor);
-      if (seen.has(key)) throw new Error("G2G orders: repeated pagination cursor");
+      if (seen.has(key))
+        throw new Error("G2G orders: repeated pagination cursor");
       seen.add(key);
     }
   }
-  const params = { seller_id: g2gSellerId(), page_size: pageSize };
-  if (status) params.status = status;
-  if (nextKey) params.next_key = nextKey;
-  if (pendingProofOnly) params.include_pending_proof_only = 1;
-  let p;
-  try {
-    p = await g2gRequest("get", "/order/list_my_order", { params, what: "G2G orders" });
-  } catch (e) {
-    // The seller dashboard uses this specific application code for no results.
-    if (e.g2gCode === 4041 && (!e.status || e.status === 404)) return [];
-    throw e;
-  }
-  const rows = (p && (p.results || p.orders)) || [];
-  const result = rows.map(g2gNormalizeOrder);
-  Object.defineProperty(result, "nextKey", { value: (p && p.next) || null });
-  return result;
+  const browserCursor =
+    nextKey &&
+    typeof nextKey === "object" &&
+    Object.hasOwn(nextKey, "sellerBrowserPage");
+  const legacy = async () => {
+    const params = { seller_id: g2gSellerId(), page_size: pageSize };
+    if (status) params.status = status;
+    if (nextKey) params.next_key = nextKey;
+    if (pendingProofOnly) params.include_pending_proof_only = 1;
+    let payload;
+    try {
+      payload = await g2gRequest("get", "/order/list_my_order", {
+        params,
+        what: "G2G orders",
+      });
+    } catch (error) {
+      if (error.g2gCode === 4041 && (!error.status || error.status === 404))
+        return [];
+      throw error;
+    }
+    const result = ((payload && (payload.results || payload.orders)) || []).map(
+      g2gNormalizeOrder,
+    );
+    Object.defineProperty(result, "nextKey", { value: payload?.next || null });
+    return result;
+  };
+  return g2gBrowserFallback(
+    legacy,
+    async (browser, seller) => {
+      // An API cursor cannot identify a browser page. Let the existing scanner
+      // discard that continuation and restart at the head of this queue.
+      if (nextKey && !browserCursor)
+        throw Object.assign(new Error("G2G order cursor changed transport"), {
+          status: 410,
+        });
+      let batch;
+      try {
+        batch = await browser.fulfillmentPage(
+          {
+            status: status || "all",
+            pageSize,
+            pendingProofOnly,
+            nextKey: browserCursor ? nextKey.sellerBrowserPage : undefined,
+          },
+          seller,
+        );
+      } catch (error) {
+        if (["BROWSER_CURSOR_EXPIRED", "INVALID_CURSOR"].includes(error.code))
+          error.status = 410;
+        throw error;
+      }
+      if (!Array.isArray(batch.rows))
+        throw new Error("Invalid G2G browser order page");
+      const result = batch.rows.map((row) => {
+        const order = g2gNormalizeOrder({
+          ...row,
+          g2g_transport: "seller_browser",
+        });
+        order.source = "seller_browser";
+        return order;
+      });
+      Object.defineProperty(result, "nextKey", {
+        value:
+          batch.nextKey == null ? null : { sellerBrowserPage: batch.nextKey },
+      });
+      return result;
+    },
+    browserCursor || source === "seller_browser",
+  );
 }
 
 function g2gNormalizeOrder(o) {
@@ -4049,7 +4159,7 @@ function g2gRejectedOrderCursor(error) {
     /cursor|next[_\s-]*key|pagination/i.test(String(error.message || ""));
 }
 
-async function g2gPendingOrders({ maxPages = 5, pageSize = 30 } = {}) {
+async function g2gPendingOrders({ maxPages = 5, pageSize = 30, source } = {}) {
   const out = new Map();
   const discoveryErrors = [], recoveredCursorQueues = [];
   // Commit usable progress only when both queues' known work is returned.
@@ -4093,7 +4203,7 @@ async function g2gPendingOrders({ maxPages = 5, pageSize = 30 } = {}) {
     if (nextKey && pageLimit > 1) {
       // New orders arrive at the head while an older backlog is being read.
       // Reserve the rest of this pass for the saved continuation.
-      const head = await g2gOrders({ pageSize, status });
+      const head = await g2gOrders({ pageSize, status, source });
       collect(head);
       pages++;
       headRead = true;
@@ -4107,7 +4217,7 @@ async function g2gPendingOrders({ maxPages = 5, pageSize = 30 } = {}) {
       let rows;
       pages++;
       try {
-        rows = await g2gOrders({ pageSize, status, nextKey: requestedKey });
+        rows = await g2gOrders({ pageSize, status, nextKey: requestedKey, source });
         if (!requestedKey) headRead = true;
       } catch (error) {
         if (!requestedKey || !g2gRejectedOrderCursor(error)) throw error;
@@ -4120,7 +4230,7 @@ async function g2gPendingOrders({ maxPages = 5, pageSize = 30 } = {}) {
         // One extra head read is the entire recovery budget. Its paid work
         // must remain dispatchable even if the server repeats a bad cursor.
         try {
-          rows = await g2gOrders({ pageSize, status });
+          rows = await g2gOrders({ pageSize, status, source });
           headRead = true;
         } catch (recoveryError) {
           if (!headRead) throw recoveryError;
@@ -4170,14 +4280,49 @@ async function g2gPendingOrders({ maxPages = 5, pageSize = 30 } = {}) {
   return orders;
 }
 
-async function g2gOrder(orderItemId) {
+async function g2gOrder(orderItemId, { source } = {}) {
   if (!orderItemId) throw new Error("G2G order_item_id is required");
-  const p = await g2gRequest(
-    "get",
-    "/order/item/" + encodeURIComponent(orderItemId),
-    { params: { seller_id: g2gSellerId() }, what: "G2G order" },
+  return g2gBrowserFallback(
+    () =>
+      g2gRequest("get", "/order/item/" + encodeURIComponent(orderItemId), {
+        params: { seller_id: g2gSellerId() },
+        what: "G2G order",
+      }),
+    async (browser, seller) => {
+      const item = await browser.fulfillmentOrder(String(orderItemId), seller);
+      if (
+        String(item.order_item_id) !== String(orderItemId) ||
+        String(item.seller_id) !== seller
+      )
+        throw new Error("G2G browser order identity mismatch");
+      return { ...item, g2g_transport: "seller_browser" };
+    },
+    source === "seller_browser",
   );
-  return p;
+}
+
+async function g2gAdvanceBrowser(browser, seller, id, stage, item, targetQty) {
+  const order = item || (await browser.fulfillmentOrder(String(id), seller));
+  if (
+    String(order.order_item_id) !== String(id) ||
+    String(order.seller_id) !== seller ||
+    !order.offer_id ||
+    !order.buyer_id
+  )
+    throw new Error("G2G browser delivery identity mismatch");
+  return browser.advanceDelivery(
+    String(id),
+    {
+      buyerId: String(order.buyer_id),
+      offerId: String(order.offer_id),
+      purchasedQty: order.purchased_qty,
+      refundedQty: order.refunded_qty,
+      deliveredQty: order.delivered_qty,
+      stage,
+      targetQty,
+    },
+    seller,
+  );
 }
 
 // ---- delivery -----------------------------------------------------
@@ -4201,26 +4346,39 @@ async function g2gOrder(orderItemId) {
 // 500 from delivered_qty, which is a valid response to "confirm an order that
 // was never marked as delivering".
 async function g2gStartDeliver(orderItemId) {
-  return g2gRequest(
-    "put",
-    "/order/item/" + encodeURIComponent(orderItemId) + "/start_deliver",
-    {
-      params: { seller_id: g2gSellerId() },
-      body: { seller_id: g2gSellerId() },
-      what: "G2G start deliver",
-    },
+  return g2gBrowserFallback(
+    () =>
+      g2gRequest(
+        "put",
+        "/order/item/" + encodeURIComponent(orderItemId) + "/start_deliver",
+        {
+          params: { seller_id: g2gSellerId() },
+          body: { seller_id: g2gSellerId() },
+          what: "G2G start deliver",
+        },
+      ),
+    (browser, seller) =>
+      g2gAdvanceBrowser(browser, seller, orderItemId, "view"),
   );
 }
 
-async function g2gMarkDelivering(orderItemId) {
-  return g2gRequest(
-    "put",
-    "/order/item/" + encodeURIComponent(orderItemId) + "/mark_as_delivering",
-    {
-      params: { seller_id: g2gSellerId() },
-      body: { seller_id: g2gSellerId() },
-      what: "G2G mark delivering",
-    },
+async function g2gMarkDelivering(orderItemId, { source, order } = {}) {
+  return g2gBrowserFallback(
+    () =>
+      g2gRequest(
+        "put",
+        "/order/item/" +
+          encodeURIComponent(orderItemId) +
+          "/mark_as_delivering",
+        {
+          params: { seller_id: g2gSellerId() },
+          body: { seller_id: g2gSellerId() },
+          what: "G2G mark delivering",
+        },
+      ),
+    (browser, seller) =>
+      g2gAdvanceBrowser(browser, seller, orderItemId, "start", order),
+    source === "seller_browser",
   );
 }
 
@@ -4238,23 +4396,54 @@ async function g2gMarkDelivering(orderItemId) {
 // what is still undelivered is sent — a retry after a success, or an order
 // partly delivered by hand, can never be over-counted. Nothing left to deliver
 // is a success with nothing sent.
-async function g2gSetDeliveredQty(orderItemId, qty) {
+async function g2gSetDeliveredQty(orderItemId, qty, { source, order } = {}) {
+  const routing = require("./g2gHandoverTransport");
+  if (order && routing.serviceConfigured(order)) {
+    if (String(order.orderItemId) !== String(orderItemId))
+      throw new Error("G2G quantity confirmation order mismatch");
+    return routing.confirmOrderQuantity(
+      order,
+      qty,
+      String(g2gSellerId()),
+      require("./g2gBrowserClient"),
+    );
+  }
   const want = Math.max(1, Math.floor(Number(qty) || 1));
-  const item = await g2gOrder(orderItemId);
+  const item = await g2gOrder(orderItemId, { source });
   const purchased = Number(item && item.purchased_qty) || 0;
   const delivered = Number(item && item.delivered_qty) || 0;
-  const add = (purchased ? Math.min(want, purchased) : want) - delivered;
+  const target = purchased
+    ? Math.min(want, purchased - (Number(item?.refunded_qty) || 0))
+    : want;
+  const add = target - delivered;
   if (add <= 0) {
-    return { alreadyDelivered: true, delivered_qty: delivered, purchased_qty: purchased };
+    return {
+      alreadyDelivered: true,
+      delivered_qty: delivered,
+      purchased_qty: purchased,
+    };
   }
-  return g2gRequest(
-    "put",
-    "/order/item/" + encodeURIComponent(orderItemId) + "/delivered_qty",
-    {
-      params: { seller_id: g2gSellerId() },
-      body: { qty: add },
-      what: "G2G delivered qty",
-    },
+  return g2gBrowserFallback(
+    () =>
+      g2gRequest(
+        "put",
+        "/order/item/" + encodeURIComponent(orderItemId) + "/delivered_qty",
+        {
+          params: { seller_id: g2gSellerId() },
+          body: { qty: add },
+          what: "G2G delivered qty",
+        },
+      ),
+    (browser, seller) =>
+      g2gAdvanceBrowser(
+        browser,
+        seller,
+        orderItemId,
+        "confirm",
+        item?.g2g_transport === "seller_browser" ? item : null,
+        target,
+      ),
+    source === "seller_browser" || item?.g2g_transport === "seller_browser",
   );
 }
 

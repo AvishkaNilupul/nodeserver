@@ -301,10 +301,10 @@ test("proof sweep continues from empty Delivering to cursor-paged Completed and 
           require_delivery_proof_to_credit_income: true,
           total_uploaded_proofs: 0,
         }),
-        g2gUploadDeliveryProof: async (id) => uploads.push(id),
       },
-      "./playerauctionsProof": {
-        renderProofPng: async () => Buffer.from("png"),
+      "./g2gProofEvidence": {
+        pendingOrderIds: async () => [],
+        submitOriginals: async item => { uploads.push(item.order_item_id); return {uploaded:1}; },
       },
     },
     async (g) => {
@@ -346,10 +346,10 @@ test("one failed item read does not stop a later established proof", async () =>
             require_delivery_proof: true,
           };
         },
-        g2gUploadDeliveryProof: async (id) => uploads.push(id),
       },
-      "./playerauctionsProof": {
-        renderProofPng: async () => Buffer.from("png"),
+      "./g2gProofEvidence": {
+        pendingOrderIds: async () => [],
+        submitOriginals: async item => { uploads.push(item.order_item_id); return {uploaded:1}; },
       },
     },
     async (g) => {
@@ -843,10 +843,10 @@ test("91 pending proofs drain bounded batches and resume the fourth discovery pa
           delivered_qty: 1,
           require_delivery_proof: true,
         }),
-        g2gUploadDeliveryProof: async (id) => uploaded.push(id),
       },
-      "./playerauctionsProof": {
-        renderProofPng: async () => Buffer.from("real-evidence-fixture"),
+      "./g2gProofEvidence": {
+        pendingOrderIds: async () => [],
+        submitOriginals: async item => { uploaded.push(item.order_item_id); return {uploaded:1}; },
       },
     },
     async (g) => {
@@ -881,9 +881,10 @@ test("proof validates exact item identity and whole marketplace quantities befor
             throw Error("must not upload");
           },
         },
-        "./playerauctionsProof": {
-          renderProofPng: async () => {
-            throw Error("must not render");
+        "./g2gProofEvidence": {
+          pendingOrderIds: async () => [],
+          submitOriginals: async () => {
+            throw Error("must not submit");
           },
         },
       },
@@ -924,10 +925,11 @@ test("fully delivered net paid quantity after a partial refund requires evidence
         }),
         g2gUploadDeliveryProof: async () => {},
       },
-      "./playerauctionsProof": {
-        renderProofPng: async (opts) => {
-          count = opts.accountCount;
-          return Buffer.from("evidence");
+      "./g2gProofEvidence": {
+        pendingOrderIds: async () => [],
+        submitOriginals: async item => {
+          count = item.delivered_qty;
+          return {uploaded:1};
         },
       },
     },
@@ -956,4 +958,30 @@ test("failed unshippable notices remain retryable while a successful notice supp
       assert.equal(notices, 2);
     },
   );
+});
+
+test("installed browser pins proof reads and defers a shared signed-out session before checking another queue",async () => {
+  let signedOut=true; const requests=[],alerts=[];
+  await harness({
+    "./g2gBrowserClient":{installed:()=>true},
+    "./intakeWatch":{failed:async (market,err)=>alerts.push([market,err.code])},
+    "./g2gProofEvidence":{pendingOrderIds:async ()=>["staged"]},
+    "./marketplaces":{
+      g2gOrders:async opts=>{
+        assert.equal(opts.source,"seller_browser"); requests.push(opts.status);
+        if(signedOut) throw Object.assign(new Error("login needed"),{code:"SIGN_IN_REQUIRED"});
+        return opts.status==="completed" ? [{orderItemId:"queue",source:opts.source}] : [];
+      },
+      g2gOrder:async (id,opts)=>{
+        assert.equal(opts.source,"seller_browser"); requests.push(id);
+        return {order_item_id:id,order_item_status:"completed",purchased_qty:1,delivered_qty:1,require_delivery_proof:false};
+      },
+    }
+  },async g => {
+    const stopped=await g.sweepDeliveryProofs();
+    assert.equal(stopped.discoveryErrors.length,1); assert.deepEqual(requests,["delivering"]);
+    assert.deepEqual(alerts,[["G2G","SIGN_IN_REQUIRED"]]); signedOut=false;
+    const healthy=await g.sweepDeliveryProofs();
+    assert.deepEqual(requests,["delivering","delivering","completed","queue","staged"]);assert.equal(healthy.already,2);
+  });
 });

@@ -208,7 +208,15 @@ function sdkAvailable() {
 // Send `text` to the DM channel we share with `buyerId`. Throws — loudly and
 // specifically — when it cannot, because a silent failure here means a buyer
 // paid and received nothing.
-async function sendToBuyer(buyerId, text, { dryRun, beforeSend, since } = {}) {
+async function sendToBuyer(buyerId, text, options = {}) {
+  const order = options.handover?.order;
+  if (!options.dryRun && order && require("./g2gHandoverTransport").serviceConfigured(order)) {
+    return require("./g2gHandoverTransport").dispatchOrderMessage(buyerId,text,options,sendLegacyMessage);
+  }
+  return sendLegacyMessage(buyerId,text,options);
+}
+
+async function sendLegacyMessage(buyerId, text, { dryRun, beforeSend, since } = {}) {
   const buyer = String(buyerId || "");
   if (!buyer) throw new Error("G2G chat: no buyer id");
   const body = String(text || "");

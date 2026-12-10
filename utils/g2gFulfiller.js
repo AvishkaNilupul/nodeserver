@@ -75,7 +75,6 @@ const PROOF_SWEEP_MS = 10 * 60 * 1000;
 const PROOF_RETRY_BASE_MS = 30 * 60 * 1000;
 const PROOF_RETRY_MAX_MS = 6 * 60 * 60 * 1000;
 const PROOF_PAGE_AFTER = 3;
-const G2G_SELLER_NAME = "Avishka_ReX";
 
 // The refusal for a no-claim row whose delivery switch is off
 // (docs/NOCLAIM-SHOP-LISTINGS-CONTRACT.md §0). One spelling for both places
@@ -337,10 +336,10 @@ async function markNoclaimSold(listing, order, units) {
 // whole packs on a bulk pack row (docs/bulk-packs/PACKS-2.md §2), so every
 // caller, the first send and the resume paths alike, reports packs and never
 // accounts.
-async function confirmOnG2g(listing, orderId, accounts, source) {
+async function confirmOnG2g(listing, orderId, accounts, source, order) {
   const n = unitsFor(listing, accounts);
   try {
-    await mp.g2gSetDeliveredQty(orderId, n);
+    await mp.g2gSetDeliveredQty(orderId, n, { order });
   } catch (e) {
     return {
       orderId,
@@ -418,7 +417,7 @@ function deliveryMessages(
   return parts;
 }
 
-async function plannedMessages(listing, order, blocks, { maxChars } = {}) {
+async function plannedMessages(listing, order, blocks, { maxChars, resume = false } = {}) {
   const units = unitsForOrder(listing, order.orderItemId);
   assertDistinctLogins(units);
   if (units.length !== blocks.length)
@@ -449,7 +448,7 @@ async function plannedMessages(listing, order, blocks, { maxChars } = {}) {
     if (
       u.g2gHandoverHash &&
       (u.g2gHandoverHash !== hash ||
-        u.g2gHandoverVersion !== 1 ||
+        ![1, 2].includes(u.g2gHandoverVersion) ||
         u.g2gHandoverOrdinal !== part.ordinal ||
         u.g2gHandoverTotal !== part.total)
     )
@@ -457,7 +456,7 @@ async function plannedMessages(listing, order, blocks, { maxChars } = {}) {
         "G2G handover changed after preparation; operator review required",
       );
     if (!u.g2gHandoverHash) {
-      u.g2gHandoverVersion = 1;
+      u.g2gHandoverVersion = !resume && require("./g2gHandoverTransport").serviceConfigured(order) ? 2 : 1;
       u.g2gHandoverOrdinal = part.ordinal;
       u.g2gHandoverTotal = part.total;
       u.g2gHandoverHash = hash;
@@ -473,12 +472,19 @@ async function plannedMessages(listing, order, blocks, { maxChars } = {}) {
   return { units, parts };
 }
 
-async function sendDeliveryMessages(listing, order, blocks) {
-  const { units, parts } = await plannedMessages(listing, order, blocks);
+async function sendDeliveryMessages(listing, order, blocks, { resume = false, prepare = false } = {}) {
+  const { units, parts } = await plannedMessages(listing, order, blocks, { resume });
+  if (prepare) await require("./g2gOrderGuard").prepareDelivery(mp, order);
   for (const part of parts) {
     const u = units[part.indexes[0]];
     if (u.messagedAt) continue;
     await chat.sendToBuyer(order.buyerId, part.text, {
+      handover: {
+        order,
+        part: "unit-" + part.ordinal,
+        previousPlan: resume && u.g2gHandoverVersion === 1,
+        operatorPending: Boolean(u.g2gOperatorNotifiedAt),
+      },
       since: u.g2gHandoverCreatedAt,
       beforeSend: async () => {
         await assertFreshDisclosure(listing, order, u);
@@ -907,6 +913,7 @@ async function deliverOrder(order, { dryRun }) {
         orderId,
         accountsForOrder(listing, qty),
         "confirm-only",
+        order,
       );
     }
     // Reserved, but nothing has reached the buyer. The send lives further down,
@@ -972,7 +979,7 @@ async function deliverOrder(order, { dryRun }) {
         u.messagedAt ? null : pendingBlocks[pendingIndex++],
       );
       try {
-        if (!chat.canSend || !chat.canSend()) {
+        if ((!chat.canSend || !chat.canSend()) && !require("./g2gHandoverTransport").serviceConfigured(order)) {
           const pending = await operatorHandover(listing, order, retryBlocks);
           return {
             orderId,
@@ -980,17 +987,17 @@ async function deliverOrder(order, { dryRun }) {
             detail: "outstanding credentials prepared for the operator",
           };
         }
-        await mp.g2gStartDeliver(orderId).catch(() => {});
-        await mp.g2gMarkDelivering(orderId).catch(() => {});
+
         // Throws unless the message is verifiably IN the channel, so the stamp
         // below can only ever follow a delivery that really happened.
-        await sendDeliveryMessages(listing, order, retryBlocks);
+        await sendDeliveryMessages(listing, order, retryBlocks, { resume: true, prepare: true });
         await markNoclaimSold(listing, order, mine);
         return await confirmOnG2g(
           listing,
           orderId,
           accountsForOrder(listing, qty),
           "retry-send",
+          order,
         );
       } catch (e) {
         // Units stay reserved to THIS order, so the next retry goes to the same
@@ -1200,12 +1207,6 @@ async function deliverOrder(order, { dryRun }) {
     };
   }
 
-  // G2G wants the seller to open the delivery details before delivering; both
-  // transitions are idempotent enough to re-run, and both must happen before we
-  // claim anything was delivered.
-  await mp.g2gStartDeliver(orderId).catch(() => {});
-  await mp.g2gMarkDelivering(orderId).catch(() => {});
-
   // Reserve onto the row BEFORE the send, so a crash mid-hand-over cannot hand
   // the same account to the next order.
   const now = new Date();
@@ -1228,7 +1229,7 @@ async function deliverOrder(order, { dryRun }) {
 
   let handedOver = "sendbird";
   try {
-    await sendDeliveryMessages(listing, order, blocks);
+    await sendDeliveryMessages(listing, order, blocks, { prepare: true });
   } catch (e) {
     // `__g2gChatDropped` means the SDK accepted the message and G2G silently
     // binned it — its moderation blocks credential-shaped text in chat, which is
@@ -1278,6 +1279,7 @@ async function deliverOrder(order, { dryRun }) {
     orderId,
     accountsForOrder(listing, qty),
     stock.source,
+    order,
   );
 }
 
@@ -1586,18 +1588,9 @@ async function deliverPendingOrders() {
     return { checked: 0 };
   }
 
-  if (counts.source === "seller_browser") {
-    // The browser can see the paid queues while the automatic handover
-    // transport is offline. Leave stock unclaimed for the operator.
-    const reason = "G2G seller browser shows " + waiting + " preparing and " + delivering +
-      " delivering. Open Seller browser under Listings to handle these orders.";
-    await intakeWatch("failed", "G2G", new Error(reason));
-    return { operatorRequired: true, waiting, delivering, source: counts.source, error: reason };
-  }
-
   let orders;
   try {
-    orders = await mp.g2gPendingOrders({});
+    orders = await mp.g2gPendingOrders(counts.source === "seller_browser" ? {source:counts.source} : {});
   } catch (e) {
     console.error("g2g fulfiller: could not read pending orders:", e.message);
     await intakeWatch("failed", "G2G", e);
@@ -2257,25 +2250,9 @@ async function sweepConfirmedFarmOrders() {
 }
 
 // DELIVERY PROOFS (2026-10-01). G2G holds a delivered order's income until a
-// proof image is uploaded — its order item says
-// require_delivery_proof_to_credit_income — so a buyer who never presses
-// "received" left the money parked until someone uploaded a screenshot by hand.
-//
-// Every PROOF_SWEEP_MS: each order G2G shows as fully delivered (delivered_qty
-// >= purchased_qty, awaiting the buyer) whose credential OUR chat send handed
-// over (a unit stamped `messagedAt`, or a rent-farm row with messageSentAt) and
-// that has no proof yet (G2G's own total_uploaded_proofs) gets one: the
-// delivery card utils/playerauctionsProof draws — order, offer, how many
-// accounts, when the credential was sent, and that it went through the G2G
-// chat; never the login or password. Orders we did not send are left alone (the
-// card would attest to something this system did not do). Units the owner
-// confirmed by hand also get their missing `deliveredAt` stamp here, so the
-// bookkeeping matches G2G.
-//
-// Exactly once per order: G2G's proof count is read before every upload. A
-// failure backs off (30 min doubling to 6 h) and pages once after
-// PROOF_PAGE_AFTER failures. In-memory state only; after a restart the proof
-// count on G2G is the record.
+// original delivery screenshot or video is attached. The seller panel stages
+// order-specific originals in private storage. Discovery verifies ownership
+// and full local handover coverage before attempting a website upload.
 const proofState = new Map(); // orderItemId -> { tries, nextAt, done, paged }
 const proofCandidates = new Map();
 const proofDiscovery = new Map(); // status -> continuation across bounded passes
@@ -2389,6 +2366,9 @@ async function sweepDeliveryProofs({ now = Date.now() } = {}) {
     evidenceNeeded: [],
   };
   out.discoveryErrors = [];
+  const browser = require("./g2gBrowserClient");
+  const browserSource = browser.installed?.() ? "seller_browser" : undefined;
+  const sessionFailure = error => browserSource && ["SIGN_IN_REQUIRED","VERIFICATION_REQUIRED","WRONG_SELLER","UNVERIFIED_SELLER","WORKER_OFFLINE"].includes(error.code);
   for (const status of PROOF_STATUSES) {
     let state = proofDiscovery.get(status) || {
       nextKey: undefined,
@@ -2403,6 +2383,7 @@ async function sweepDeliveryProofs({ now = Date.now() } = {}) {
           status,
           nextKey: state.nextKey,
           pendingProofOnly: true,
+          source: browserSource,
         });
         for (const o of got) {
           const id = String(o.orderItemId || "");
@@ -2423,6 +2404,11 @@ async function sweepDeliveryProofs({ now = Date.now() } = {}) {
         // resume the next page on the next pass, including >90 proof backlogs.
       } catch (e) {
         out.discoveryErrors.push(status + ": " + e.message);
+        if (e.code === "WORKER_BUSY") return out;
+        if (sessionFailure(e)) {
+          if (!dryRun) await intakeWatch("failed","G2G",e);
+          return out;
+        }
         discoveryError = e;
         console.error("g2g proof discovery " + status + " failed:", e.message);
         state = { nextKey: undefined, cursors: new Set() };
@@ -2463,6 +2449,13 @@ async function sweepDeliveryProofs({ now = Date.now() } = {}) {
       proofDiscoveryFailures.set(status, failure);
     } else if (discoveryComplete) proofDiscoveryFailures.delete(status);
   }
+  const evidenceStore = require("./g2gProofEvidence");
+  const stagedIds = new Set(await evidenceStore.pendingOrderIds());
+  for (const id of stagedIds) {
+    if (!proofCandidates.has(id)) proofCandidates.set(id, {orderItemId:id,source:browserSource});
+    const previous = proofState.get(id);
+    if (previous?.done || previous?.awaitingMedia) proofState.delete(id);
+  }
   for (const o of [...proofCandidates.values()]) {
     if (
       out.uploaded + out.failed >= PROOF_MAX_UPLOADS ||
@@ -2481,7 +2474,7 @@ async function sweepDeliveryProofs({ now = Date.now() } = {}) {
     proofCandidates.delete(id);
     proofCandidates.set(id, o); // rotate deferred/dry-run work behind the rest
     try {
-      const item = (await mp.g2gOrder(id)) || {};
+      const item = (await mp.g2gOrder(id, {source:o.source})) || {};
       if (String(item.order_item_id || "") !== id)
         throw new Error("G2G proof order identity mismatch");
       const quantities = orderQuantities({
@@ -2501,7 +2494,8 @@ async function sweepDeliveryProofs({ now = Date.now() } = {}) {
       const needed =
         item.require_delivery_proof_to_credit_income ||
         item.require_delivery_proof;
-      if (!needed || Number(item.total_uploaded_proofs) > 0) {
+      const existingProof = Number(item.total_uploaded_proofs) > 0;
+      if (existingProof ? !stagedIds.has(id) : !needed) {
         out.already++;
         proofState.set(id, { done: true });
         proofCandidates.delete(id);
@@ -2573,22 +2567,20 @@ async function sweepDeliveryProofs({ now = Date.now() } = {}) {
         out.wouldUpload++;
         continue;
       }
-      const png = await require("./playerauctionsProof").renderProofPng({
-        orderId: id,
-        offerTitle: item.offer_title || o.title || "",
-        accountCount: ours.accounts,
-        when: ours.sentAt ? new Date(ours.sentAt) : new Date(now),
-        sellerName: G2G_SELLER_NAME,
-        market: "G2G",
-        method: ours.method || "Sent to the buyer in the G2G chat",
-        banner:
-          ours.banner ||
-          "The account credentials were sent to the buyer in the G2G chat for this order.",
-      });
-      await mp.g2gUploadDeliveryProof(id, png);
-      out.uploaded++;
-      proofState.set(id, { done: true });
-      proofCandidates.delete(id);
+      const receipt = await evidenceStore.submitOriginals(item, browser, {maxUploads: PROOF_MAX_UPLOADS - out.uploaded - out.failed});
+      if (receipt.missing) {
+        out.evidenceNeeded.push(id);
+        const media = receipt.requiresVideo ? "the original delivery video for this order over USD 500" : "its original delivery screenshot or video";
+        await notify("G2G order " + id + " needs " + media + ". Attach the transaction evidence under Listings → Marketplace keys → G2G → Seller browser.");
+        proofState.set(id, { nextAt: now + PROOF_RETRY_MAX_MS, awaitingMedia: true });
+        continue;
+      }
+      out.uploaded += receipt.uploaded;
+      if (!receipt.remaining) {
+        proofState.set(id, { done: true });
+        proofCandidates.delete(id);
+      }
+      if (!receipt.uploaded) {out.already++; continue;}
       try {
         require("./systemLog")
           .logEvent({
@@ -2608,6 +2600,12 @@ async function sweepDeliveryProofs({ now = Date.now() } = {}) {
         /* diagnostics only */
       }
     } catch (e) {
+      if (e.code === "WORKER_BUSY") {out.deferred = "WORKER_BUSY"; return out;}
+      if (sessionFailure(e)) {
+        if (!dryRun) await intakeWatch("failed","G2G",e);
+        out.discoveryErrors.push("seller browser: " + e.code);
+        return out;
+      }
       out.failed++;
       const tries = ((st && st.tries) || 0) + 1;
       const wait = Math.min(

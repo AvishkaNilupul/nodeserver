@@ -489,3 +489,68 @@ test("linking refuses an offer outside Game Accounts or with a delivery setting 
   await assert.rejects(g2g.linkOffer({ offerId: "nope", games: BOTH }), /offer number/);
   mp.g2gGetOwnOffer = real;
 });
+
+test("the website sends only this sale's reserved account, holds an uncertain delivery and recovers confirmation", async (t) => {
+  await mkAccount("form-fixture", "form-fixture@example.test", BOTH, {
+    firstName: "Fixture",
+    dateOfBirth: "1998-03-05",
+  });
+  const id = "1793300000000NATV-1";
+  const order = newOrder(id, 1, {
+    buyer_id: "456",
+    seller_id: "123",
+    offer_id: OFFER,
+    brand_id: "lgc_game_33228",
+    service_id: g2g.GAME_ACCOUNTS_SERVICE,
+    payment_status: "paid",
+    delivery_speed: "manual",
+  });
+  order.source = "seller_browser";
+  order.buyerId = "456";
+  const row = G.orders.get(id),
+    client = require("../utils/g2gBrowserClient");
+  let calls = 0,
+    login;
+  t.mock.method(client, "submitClaimedAccountUnit", async (itemId, input, seller) => {
+    calls++;
+    assert.equal(itemId, id);
+    assert.equal(seller, "123");
+    assert.equal(input.buyerId, "456");
+    assert.equal(input.claimedRefs.length, 1);
+    const sale = await EpicSale.findOne({ orderId: "g2g:" + id }).lean();
+    assert.equal(sale.orderState, "browser_form_pending");
+    const acc = sale.accounts[0];
+    login = acc.login;
+    assert.equal(input.values.login, login);
+    const session = await BuyerMailSession.findById(acc.sessionId).lean();
+    assert.equal(session.orderRef, id);
+    assert.ok(await bcrypt.compare(input.values.mailPassword, session.passwordHash));
+    throw Object.assign(new Error("indeterminate"), { code: "ACCOUNT_SUBMIT_UNKNOWN" });
+  });
+  const legacy = G.submits.length;
+  const pending = await g2g.deliverOrder(order, { dryRun: false });
+  assert.match(pending.skipped, /acknowledge/);
+  assert.equal(calls, 1);
+  const sale = await EpicSale.findOne({ orderId: "g2g:" + id }).lean();
+  await EpicSale.collection.updateOne(
+    { _id: sale._id },
+    { $set: { createdAt: new Date(Date.now() - 25 * 60 * 1000) } },
+  );
+  row.delivered_qty = 1;
+  row.order_inventories = [{ upload_reference: "unrelated@example.test" }];
+  await g2g.sweep();
+  assert.equal((await EpicSale.findById(sale._id).lean()).deliveredAt, null);
+  row.order_item_status = "cancelled";
+  row.refunded_qty = 1;
+  await g2g.sweep();
+  assert.equal((await EpicSale.findById(sale._id).lean()).releasedAt, null);
+  assert.equal((await EpicAccount.findById(sale.accounts[0].epicAccountId).lean()).sold, true);
+  row.order_item_status = "completed";
+  row.refunded_qty = 0;
+  row.order_inventories = [{ upload_reference: login }];
+  const recovered = await g2g.deliverOrder(order, { dryRun: false });
+  assert.equal(recovered.delivered, 1);
+  assert.equal(calls, 1);
+  assert.equal(G.submits.length, legacy);
+  assert.ok((await EpicSale.findById(sale._id).lean()).deliveredAt);
+});

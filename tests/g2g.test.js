@@ -841,3 +841,39 @@ test("an offer write with an ambiguous upstream failure never switches to anothe
   await assert.rejects(mp.g2gReprice("G000ABC",2));
   assert.equal(edit.mock.callCount(),0);
 });
+
+test("signed-in seller browser remains the paid-order source with an older configured session", async t => {
+  const browser = require("../utils/g2gBrowserClient");
+  t.mock.method(browser, "installed", () => true);
+  t.mock.method(browser, "counts", async () => ({preparing:1, delivering:0}));
+  const id = "1700000000000ABC1-1";
+  const row = {order_item_id:id, seller_id:SELLER, buyer_id:"1234", offer_id:"G000AAA", purchased_qty:3,
+    delivered_qty:0, refunded_qty:1, order_item_status:"preparing", seller_sub_status:"to_deliver"};
+  const cursor = {page:2};
+  const pages = [];
+  t.mock.method(browser, "fulfillmentPage", async (input, seller) => {
+    assert.equal(seller, SELLER);
+    pages.push(input);
+    return input.status === "preparing" && !input.nextKey ? {rows:[row], nextKey:cursor} : {rows:[], nextKey:null};
+  });
+  t.mock.method(browser, "fulfillmentOrder", async () => row);
+  const {mp,calls} = loadG2G();
+  const counts = await mp.g2gOrderCounts();
+  assert.equal(counts.source, "seller_browser");
+  const orders = await mp.g2gPendingOrders({source:counts.source});
+  assert.equal(orders.length, 1);
+  assert.equal(orders[0].orderItemId, id);
+  assert.equal(orders[0].source, counts.source);
+  assert.equal((await mp.g2gOrder(id,{source:orders[0].source})).seller_id, SELLER);
+  assert.ok(pages.some(p => p.nextKey === cursor));
+  assert.equal(calls.length, 0);
+});
+
+test("stale browser continuation is recoverable and cannot become a legacy page", async t => {
+  const browser = require("../utils/g2gBrowserClient");
+  t.mock.method(browser, "installed", () => true);
+  t.mock.method(browser, "fulfillmentPage", async () => {throw Object.assign(new Error("stale"),{code:"BROWSER_CURSOR_EXPIRED"});});
+  const {mp,calls} = loadG2G();
+  await assert.rejects(mp.g2gOrders({status:"preparing", nextKey:{sellerBrowserPage:{page:2}}}),{status:410});
+  assert.equal(calls.length, 0);
+});

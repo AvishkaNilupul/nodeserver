@@ -336,10 +336,11 @@ for (const source of ["bundle", "Epic"])
                   }
                 : null,
           },
-          "../utils/playerauctionsProof": {
-            renderProofPng: async () => {
+          "../utils/g2gProofEvidence": {
+          pendingOrderIds: async () => [],
+            submitOriginals: async () => {
               rendered++;
-              return Buffer.from("proof");
+              return {uploaded:1};
             },
           },
         },
@@ -369,17 +370,18 @@ test("two distinct Epic logins establish two-unit proof coverage without exposin
             sentAt: new Date(),
           }),
         },
-        "../utils/playerauctionsProof": {
-          renderProofPng: async (value) => {
+        "../utils/g2gProofEvidence": {
+          pendingOrderIds: async () => [],
+          submitOriginals: async (value) => {
             options = value;
-            return Buffer.from("proof");
+            return {uploaded:1};
           },
         },
       },
     },
     async (g) => assert.equal((await g.sweepDeliveryProofs()).uploaded, 1),
   );
-  assert.equal(options.accountCount, 2);
+  assert.equal(options.delivered_qty, 2);
   assert.ok(!JSON.stringify(options).includes("First"));
   assert.ok(!JSON.stringify(options).includes("Second"));
 });
@@ -392,8 +394,9 @@ test("negative proof quantities refuse rendering and uploading", async () => {
           purchased_qty: -2,
           delivered_qty: -2,
         }),
-        "../utils/playerauctionsProof": {
-          renderProofPng: async () => rendered++,
+        "../utils/g2gProofEvidence": {
+          pendingOrderIds: async () => [],
+          submitOriginals: async () => rendered++,
         },
       },
     },
@@ -609,10 +612,11 @@ test("different historical logins cannot prove two accounts when the archive ide
             throw error;
           },
         },
-        "../utils/playerauctionsProof": {
-          renderProofPng: async () => {
+        "../utils/g2gProofEvidence": {
+          pendingOrderIds: async () => [],
+          submitOriginals: async () => {
             rendered++;
-            return Buffer.from("proof");
+            return {uploaded:1};
           },
         },
       },
@@ -647,8 +651,9 @@ test("an unavailable historical identity lookup stays retryable instead of certi
             throw Error("identity lookup unavailable");
           },
         },
-        "../utils/playerauctionsProof": {
-          renderProofPng: async () => rendered++,
+        "../utils/g2gProofEvidence": {
+          pendingOrderIds: async () => [],
+          submitOriginals: async () => rendered++,
         },
       },
     },
@@ -714,10 +719,11 @@ test("different Epic login aliases sharing one canonical account cannot prove tw
             sentAt: new Date(),
           }),
         },
-        "../utils/playerauctionsProof": {
-          renderProofPng: async () => {
+        "../utils/g2gProofEvidence": {
+          pendingOrderIds: async () => [],
+          submitOriginals: async () => {
             rendered++;
-            return Buffer.from("proof");
+            return {uploaded:1};
           },
         },
       },
@@ -741,5 +747,64 @@ test("archive units without source-set provenance are neither advertised nor han
     assert.ok(r.results[0].error);
     assert.equal(s.sent.length, 0);
     assert.ok(listing.units.every((u) => !u.orderId));
+  });
+});
+
+test("browser intake runs reservation, buyer handover, quantity confirmation and original proof on the same order", async () => {
+  const source = "seller_browser";
+  const order = {...baseOrder, source, purchasedQty:1};
+  const item = raw({seller_id:"12345", g2g_transport:source, payment_status:"paid", purchased_qty:1, delivered_qty:0,
+    require_delivery_proof_to_credit_income:true, total_uploaded_proofs:0});
+  const steps = [];
+  const mp = {
+    g2gOrderCounts: async () => ({preparing:item.delivered_qty ? 0 : 1, delivering:0, source}),
+    g2gPendingOrders: async opts => {assert.equal(opts.source,source); return [order];},
+    g2gOrder: async id => {assert.equal(id,order.orderItemId); return {...item};},
+    g2gStartDeliver: async () => {}, g2gMarkDelivering: async () => {},
+    g2gSetDeliveredQty: async (id, qty) => {
+      assert.equal(id,order.orderItemId); assert.equal(qty,1); assert.deepEqual(steps,["buyer"]);
+      item.delivered_qty = qty; item.order_item_status = "completed"; steps.push("confirmed");
+    },
+    g2gOrders: async opts => opts.status === "completed" ? [order] : [],
+  };
+  const extra = {
+    "../utils/marketplaces":mp,
+    "../utils/g2gChat": {
+      MAX_MESSAGE_CHARS:5000, canSend:() => true,
+      sendToBuyer:async (buyer,_text,options) => {
+        assert.equal(buyer,order.buyerId);
+        assert.equal(options.handover.order.orderItemId,order.orderItemId);
+        await options.beforeSend();
+        steps.push("buyer");
+        return {confirmed:true};
+      },
+    },
+    "../utils/g2gProofEvidence":{
+      pendingOrderIds:async () => [],
+      submitOriginals:async detail => {
+        assert.equal(detail.order_item_id,order.orderItemId);assert.equal(detail.delivered_qty,1);
+        steps.push("proof");
+        return {uploaded:1,proofCount:1};
+      },
+    },
+  };
+  await harness({extra}, async (g,state) => {
+    const delivered = await g.deliverPendingOrders();
+    assert.equal(delivered.results[0].delivered,1);
+    assert.equal(state.listing.units.filter(u => u.orderId === order.orderItemId && u.messagedAt).length,1);
+    assert.equal((await g.sweepDeliveryProofs()).uploaded,1);
+    assert.equal((await g.deliverPendingOrders()).checked,0);
+    assert.deepEqual(steps,["buyer","confirmed","proof"]);
+  });
+});
+
+
+test("an open payment dispute in the browser order stops allocation and disclosure", async () => {
+  const item = raw({g2g_transport:"seller_browser", payment_status:"paid", payment_dispute:"open"});
+  await harness({read:() => item},async (g,state) => {
+    const result = await g.deliverPendingOrders();
+    assert.match(result.results[0].error,/payment or case/);
+    assert.ok(state.listing.units.every(unit => !unit.orderId));
+    assert.equal(state.sent.length,0);
   });
 });

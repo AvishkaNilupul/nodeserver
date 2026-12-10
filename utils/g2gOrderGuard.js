@@ -30,6 +30,7 @@ function orderQuantities(order) {
 async function readFreshOrder(order) {
   const item = await require("./marketplaces").g2gOrder(
     String(order.orderItemId || ""),
+    {source:order.source || order.raw?.g2g_transport},
   );
   if (
     !item ||
@@ -65,6 +66,11 @@ async function readFreshOrder(order) {
 
 function assertPaidOutstanding(order) {
   const quantities = orderQuantities(order);
+  const item = order.raw;
+  if (item?.g2g_transport === "seller_browser" &&
+      (item.payment_status !== "paid" || item.payment_dispute === "open" ||
+       item.is_seller_refund || (item.report_case && item.report_case_status !== "close")))
+    throw new Error("G2G payment or case status prevents fulfillment");
   if (
     !["preparing", "delivering"].includes(
       String(order.status || "").toLowerCase(),
@@ -110,7 +116,18 @@ async function assertFreshDisclosure(listing, order, unit) {
   return fresh;
 }
 
+// The native Start deliver operation opens the details and verifies the new
+// status. Keep legacy installations' two best-effort transitions compatible.
+async function prepareDelivery(mp, order) {
+  const id = String(order.orderItemId);
+  if (order.source === "seller_browser" || order.raw?.g2g_transport === "seller_browser")
+    return mp.g2gMarkDelivering(id, { source: "seller_browser", order: order.raw });
+  await mp.g2gStartDeliver(id).catch(() => {});
+  await mp.g2gMarkDelivering(id).catch(() => {});
+}
+
 module.exports = {
+  prepareDelivery,
   orderQuantities,
   readFreshOrder,
   assertPaidOutstanding,

@@ -158,7 +158,7 @@ function projectOrder(item, id, sellerId) {
   };
 }
 
-async function readOrderDetail(page, id, sellerId) {
+async function readNativeOrder(page, id, sellerId) {
   if (typeof id !== "string" || !ITEM_ID.test(id)) throw fail("INVALID_ORDER");
   const observed = page
     .waitForResponse((r) => matchesResponse(r, "/order/item/" + id, page), {
@@ -180,7 +180,17 @@ async function readOrderDetail(page, id, sellerId) {
     .getByText("Order item", { exact: true })
     .first()
     .waitFor({ timeout: 5000 });
-  return projectOrder(await payload(response), id, sellerId);
+  const item = await payload(response);
+  if (
+    String(item.order_item_id || "") !== id ||
+    String(item.seller_id || "") !== sellerId
+  )
+    throw fail("UNVERIFIED_SELLER");
+  return item;
+}
+
+async function readOrderDetail(page, id, sellerId) {
+  return projectOrder(await readNativeOrder(page, id, sellerId), id, sellerId);
 }
 
 module.exports = {
@@ -190,5 +200,6 @@ module.exports = {
   classifyLocation,
   checkSellerPage,
   projectOrder,
+  readNativeOrder,
   readOrderDetail,
 };
