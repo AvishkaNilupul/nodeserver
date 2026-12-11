@@ -3944,25 +3944,63 @@ async function g2gPublish({
     body.offer_title_collection_tree = tree;
   }
 
-  const aion2 = require("./g2gAion2Shape").PROFILE;
-  const regional = service === aion2.serviceId && brand === aion2.brandId;
-  if (regional && String(relation) !== aion2.relationId) {
-    throw new Error("G2G AION 2: create requires the verified Global Asia product");
+  const aion2 = require("./g2gAion2Shape");
+  const regional = service === aion2.PROFILE.serviceId && brand === aion2.PROFILE.brandId;
+  if (regional) {
+    // The public v2 create publishes the complete offer in ONE call. Unlike
+    // the legacy draft POST below, any uncertain answer can leave a live offer.
+    // Match the existing copier COPY_MAYBE rule, without its HTTP-4xx exception
+    // swallowing a later read-back refusal. Only an actual POST 4xx is clean.
+    const expected = { sellerId: body.seller_id, title: body.title, price,
+      quantity: stock, currency: body.currency };
+    const regionalBody = { ...body, region_id: aion2.PROFILE.regionId };
+    const invalid = aion2.offerMismatches(regionalBody, expected);
+    if (invalid.length) throw new Error("G2G AION 2: unverified create fields: " + invalid.join(", "));
+    const { relation_id, actual_qty, ...content } = regionalBody;
+    let phase = "POST";
+    let offerId;
+    try {
+      const created = await g2gRequest("post", "/offer", {
+        body: { ...content, other_pricing: [], wholesale_details: [], other_wholesale_details: [] },
+        params: { v: "v2" },
+        // A 401 is a plain refusal; let the normal renewal worker handle auth.
+        // Do not replay a publishing POST inside the request helper.
+        __retried: true,
+        what: "G2G create offer",
+      });
+      phase = "create response";
+      offerId = created && (created.offer_id || created.id);
+      if (typeof offerId !== "string" || !/^[A-Za-z0-9_-]{1,80}$/.test(offerId)) {
+        phase = "create response missing usable offer id";
+        offerId = undefined;
+        throw new Error("no usable offer id");
+      }
+      phase = "read-back";
+      const back = await g2gGetOffer(offerId);
+      const mismatches = aion2.offerMismatches(back, { ...expected, offerId });
+      if (mismatches.length) {
+        phase = "read-back mismatch: " + mismatches.join(", ");
+        throw new Error("offer verification failed");
+      }
+      return { externalId: offerId, url: g2gOfferUrl(offerId) };
+    } catch (error) {
+      if (phase === "POST" && error && error.__g2g === true &&
+          Number.isInteger(error.status) && error.status >= 400 && error.status < 500 && !error.g2gSession) {
+        throw error;
+      }
+      // No raw upstream message/body: it might contain credentials or the
+      // '(HTTP 4xx)' text that would incorrectly defeat COPY_MAYBE after POST.
+      const held = new Error("G2G publish: AION 2 may be live" +
+        (offerId ? " (offer " + offerId + ")" : "") + "; " + phase +
+        " uncertain — HOLD for owner review; do not publish again");
+      held.__g2g = true;
+      throw held;
+    }
   }
-  // Public seller client (offer-update.34486130.js, createOffer) sends the
-  // complete offerReqPayload + region_id, service_id, brand_id, offer_type.
-  // Its API wrapper uses v=v2. A regional product cannot use the legacy
-  // three-field draft request: G2G cannot identify its product without region.
-  // Keep all other games' established draft POST and subsequent PUT unchanged.
-  // Those legacy POSTs return an empty draft shell (even on HTTP 200); the
-  // following PUT must fill it before read-back can report a published offer.
-  const { relation_id, actual_qty, ...content } = body;
+
+  // Established non-AION path: POST creates an empty draft; PUT fills it.
   const created = await g2gRequest("post", "/offer", {
-    body: regional ? {
-      ...content, region_id: aion2.regionId,
-      other_pricing: [], wholesale_details: [], other_wholesale_details: [],
-    } : { seller_id: g2gSellerId(), service_id: service, brand_id: brand },
-    ...(regional ? { params: { v: "v2" } } : {}),
+    body: { seller_id: g2gSellerId(), service_id: service, brand_id: brand },
     what: "G2G create offer",
   });
   const offerId = created && (created.offer_id || created.id);
@@ -3974,7 +4012,6 @@ async function g2gPublish({
 
   await g2gRequest("put", "/offer/" + encodeURIComponent(offerId), {
     body,
-    ...(regional ? { params: { v: "v2" } } : {}),
     what: "G2G publish offer",
   });
 

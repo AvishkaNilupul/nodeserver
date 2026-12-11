@@ -7,7 +7,47 @@ const PROFILE = Object.freeze({
   regionId: "7d971a93-e541-4055-8fcd-eb942b65701a",
   relationId: "8f0bfea1-99eb-424a-a1a7-88ea9c17be37",
   server: "Siel - Elyos [Asia]",
+  serverCollectionId: "lgc_37781_dropdown_13",
+  serverDatasetId: "lgc_37781_dropdown_13_64656",
+  itemTypeCollectionId: "9d076cba",
+  itemTypeDatasetId: "577f3561",
+  deliveryMethodId: "8d811418-7fe9-40d7-922e-d26ca2dee7f8",
 });
+
+// Return field names only: never include response bodies or credential values
+// in errors. Missing fields fail closed just like a conflicting value.
+function offerMismatches(offer, { sellerId, title, price, quantity, currency, offerId }) {
+  const o = offer || {};
+  const mismatches = [];
+  for (const [field, expected] of [
+    ["service_id", PROFILE.serviceId], ["brand_id", PROFILE.brandId],
+    ["region_id", PROFILE.regionId], ["relation_id", PROFILE.relationId],
+    ["seller_id", sellerId], ["title", title], ["status", "live"],
+    ["delivery_speed", "manual"],
+  ]) if (o[field] !== expected) mismatches.push(field);
+  if (offerId && o.offer_id !== offerId) mismatches.push("offer_id");
+  if (!Number.isFinite(Number(o.unit_price)) || Number(o.unit_price) !== price)
+    mismatches.push("unit_price");
+  if (o.actual_qty == null || !Number.isFinite(Number(o.actual_qty)) || Number(o.actual_qty) !== quantity)
+    mismatches.push("actual_qty");
+  // available_qty can shrink while checkout holds stock; actual_qty is the
+  // stored advertised quantity, and is the field the stock sync writes.
+  if ((o.offer_currency || o.currency) !== currency) mismatches.push("currency");
+  const attributes = Array.isArray(o.offer_attributes) ? o.offer_attributes : [];
+  for (const [collectionId, datasetId, label] of [
+    [PROFILE.serverCollectionId, PROFILE.serverDatasetId, "Server"],
+    [PROFILE.itemTypeCollectionId, PROFILE.itemTypeDatasetId, "Item Type"],
+  ]) {
+    const matches = attributes.filter(a => a && a.collection_id === collectionId);
+    if (matches.length !== 1 || matches[0].dataset_id !== datasetId ||
+        (matches[0].dataset_ids && matches[0].dataset_ids.length) || matches[0].is_all_datasets)
+      mismatches.push(label);
+  }
+  if (!Array.isArray(o.delivery_method_ids) || o.delivery_method_ids.length !== 1 ||
+      o.delivery_method_ids[0] !== PROFILE.deliveryMethodId)
+    mismatches.push("delivery_method_ids");
+  return mismatches;
+}
 function selectRelation(relations) {
   const matches = (relations || []).filter(r => r.service_id === PROFILE.serviceId &&
     r.brand_id === PROFILE.brandId && r.region_id === PROFILE.regionId &&
@@ -33,4 +73,4 @@ function resolveShape({ relations, collections, settings }) {
     throw new Error("G2G AION 2: verified delivery method unavailable or ambiguous");
   return { relationId, attributes, collectionTree: [], deliveryMethodIds: [methods[0].id] };
 }
-module.exports = { PROFILE, selectRelation, resolveShape };
+module.exports = { PROFILE, selectRelation, resolveShape, offerMismatches };
