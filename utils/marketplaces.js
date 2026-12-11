@@ -3910,27 +3910,6 @@ async function g2gPublish({
     }
   }
 
-  // PUBLISHING IS TWO CALLS, AND THE FIRST ONE IS NOT THE OFFER.
-  //
-  // POST /offer does NOT create the offer you asked for. It answers 200 with a
-  // real-looking offer_id, and every content field comes back empty:
-  // title "", unit_price 0, actual_qty 0, delivery_method_ids []. It is an
-  // empty DRAFT shell, and calling it twice returns the SAME shell — which is
-  // how two different publishes ended up sharing one externalId, each pointing
-  // at an offer that does not exist. The content only lands with the PUT below,
-  // so a create that skips it silently publishes nothing at all.
-  const created = await g2gRequest("post", "/offer", {
-    body: { seller_id: g2gSellerId(), service_id: service, brand_id: brand },
-    what: "G2G create offer",
-  });
-  const offerId = created && (created.offer_id || created.id);
-  if (!offerId) {
-    throw new Error(
-      "G2G create: no offer id in response: " +
-        JSON.stringify(created).slice(0, 300),
-    );
-  }
-
   const body = {
     seller_id: g2gSellerId(),
     service_id: service,
@@ -3965,8 +3944,37 @@ async function g2gPublish({
     body.offer_title_collection_tree = tree;
   }
 
+  const aion2 = require("./g2gAion2Shape").PROFILE;
+  const regional = service === aion2.serviceId && brand === aion2.brandId;
+  if (regional && String(relation) !== aion2.relationId) {
+    throw new Error("G2G AION 2: create requires the verified Global Asia product");
+  }
+  // Public seller client (offer-update.34486130.js, createOffer) sends the
+  // complete offerReqPayload + region_id, service_id, brand_id, offer_type.
+  // Its API wrapper uses v=v2. A regional product cannot use the legacy
+  // three-field draft request: G2G cannot identify its product without region.
+  // Keep all other games' established draft POST and subsequent PUT unchanged.
+  // Those legacy POSTs return an empty draft shell (even on HTTP 200); the
+  // following PUT must fill it before read-back can report a published offer.
+  const { relation_id, actual_qty, ...content } = body;
+  const created = await g2gRequest("post", "/offer", {
+    body: regional ? {
+      ...content, region_id: aion2.regionId,
+      other_pricing: [], wholesale_details: [], other_wholesale_details: [],
+    } : { seller_id: g2gSellerId(), service_id: service, brand_id: brand },
+    ...(regional ? { params: { v: "v2" } } : {}),
+    what: "G2G create offer",
+  });
+  const offerId = created && (created.offer_id || created.id);
+  if (!offerId) {
+    throw new Error(
+      "G2G create: no offer id in response: " + JSON.stringify(created).slice(0, 300),
+    );
+  }
+
   await g2gRequest("put", "/offer/" + encodeURIComponent(offerId), {
     body,
+    ...(regional ? { params: { v: "v2" } } : {}),
     what: "G2G publish offer",
   });
 

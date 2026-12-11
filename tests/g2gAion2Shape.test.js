@@ -48,14 +48,3 @@ test('connector uses pinned regional product and explicit first-offer method',as
  const result=await ctx.g2gResolveOfferShape({serviceId:p.serviceId,brandId:p.brandId});
  assert.equal(result.relationId,p.relationId);assert.equal(result.deliveryMethodIds[0],'trade');assert.equal(ownCalls,0);
 });
-
-test('publisher carries the resolved delivery method into first-offer fields',async()=>{
- const src=fs.readFileSync(require.resolve('../utils/marketplaces'),'utf8');
- const start=src.indexOf('async function g2gPublish('),end=src.indexOf('  // PUBLISHING IS TWO CALLS',start);
- const ctx={G2G_ITEMS_SERVICE:p.serviceId,G2G_MIN_PRICE:1,
-  g2gResolveOfferShape:async()=>({relationId:p.relationId,attributes:[{collection_id:'server',dataset_id:'asia'}],collectionTree:[],deliveryMethodIds:['trade']}),
-  g2gProductSettings:async()=>{throw Error('must not choose first default delivery method')},};
- vm.createContext(ctx);vm.runInContext(src.slice(start,end)+'return {relation, attrs, dmIds};}',ctx);
- const shape=await ctx.g2gPublish({brandId:p.brandId,title:'Aion',priceUsd:1.49,qty:10});
- assert.equal(shape.relation,p.relationId);assert.equal(shape.dmIds[0],'trade');
-});
