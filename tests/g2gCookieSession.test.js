@@ -533,13 +533,19 @@ test("seller 401/4001 and in-band refusal codes enter cooldown without another r
 
 
 test("seller renewal omits cookies and sends configurable Chrome headers only to auth", async () => {
-  const names = ["G2G_AUTH_MODE", "G2G_AUTH_USER_AGENT", "G2G_AUTH_SEC_CH_UA", "G2G_AUTH_SEC_CH_UA_MOBILE", "G2G_AUTH_SEC_CH_UA_PLATFORM"];
+  const names = ["G2G_AUTH_MODE", "G2G_AUTH_USER_AGENT", "G2G_AUTH_SEC_CH_UA", "G2G_AUTH_SEC_CH_UA_MOBILE", "G2G_AUTH_SEC_CH_UA_PLATFORM", "G2G_AUTH_SEC_FETCH_DEST", "G2G_AUTH_SEC_FETCH_MODE", "G2G_AUTH_SEC_FETCH_SITE", "G2G_AUTH_ACCEPT_LANGUAGE", "G2G_AUTH_PRIORITY"];
   const previous = Object.fromEntries(names.map(k => [k,process.env[k]]));
-  Object.assign(process.env, {G2G_AUTH_MODE:"seller", G2G_AUTH_USER_AGENT:"Fixture Chrome Mac", G2G_AUTH_SEC_CH_UA:'"Chromium";v="158"', G2G_AUTH_SEC_CH_UA_MOBILE:"?0", G2G_AUTH_SEC_CH_UA_PLATFORM:'"macOS"'});
+  Object.assign(process.env, {G2G_AUTH_MODE:"seller", G2G_AUTH_USER_AGENT:"Fixture Chrome Mac", G2G_AUTH_SEC_CH_UA:'"Chromium";v="158"', G2G_AUTH_SEC_CH_UA_MOBILE:"?0", G2G_AUTH_SEC_CH_UA_PLATFORM:'"macOS"',G2G_AUTH_SEC_FETCH_DEST:"empty",G2G_AUTH_SEC_FETCH_MODE:"cors",G2G_AUTH_SEC_FETCH_SITE:"same-site",G2G_AUTH_ACCEPT_LANGUAGE:"en-US,en-GB;q=0.9,en;q=0.8",G2G_AUTH_PRIORITY:"u=1, i"});
   try {
     const {mp,calls} = loadG2G({keys:{cookie:COOKIE},respond:call => call.url.endsWith("/user/refresh_access") ? okBody({access_token:FRESH_TOKEN}) : okBody({preparing:0})});
     await mp.g2gRefreshAccess();
     assert.equal(calls[0].headers.Cookie,undefined);
+    assert.equal(calls[0].headers.Accept,"application/json, text/plain, */*");
+    assert.equal(calls[0].headers["sec-fetch-dest"],"empty");
+    assert.equal(calls[0].headers["sec-fetch-mode"],"cors");
+    assert.equal(calls[0].headers["sec-fetch-site"],"same-site");
+    assert.equal(calls[0].headers["accept-language"],process.env.G2G_AUTH_ACCEPT_LANGUAGE);
+    assert.equal(calls[0].headers.priority,"u=1, i");
     assert.equal(calls[0].headers["User-Agent"],"Fixture Chrome Mac");
     assert.equal(calls[0].headers["sec-ch-ua"],process.env.G2G_AUTH_SEC_CH_UA);
     assert.equal(calls[0].headers["sec-ch-ua-mobile"],"?0");
