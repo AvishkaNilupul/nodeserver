@@ -3783,6 +3783,18 @@ async function g2gAttributesFromOwnOffers(brandId, { limit = 60 } = {}) {
 async function g2gResolveOfferShape({ serviceId, brandId }) {
   const service = String(serviceId || G2G_ITEMS_SERVICE);
   const brand = String(brandId || "");
+  const aion2 = require("./g2gAion2Shape");
+  if (service === aion2.PROFILE.serviceId && brand === aion2.PROFILE.brandId) {
+    const result = await g2gRequest("get", "/offer/keyword_relation/search", {
+      params: { service_id: service, brand_id: brand }, what: "G2G AION 2 regional products",
+    });
+    const relations = (result && result.results) || [];
+    const relation = aion2.selectRelation(relations);
+    const [collections, settings] = await Promise.all([
+      g2gCollections(relation), g2gProductSettings(service, brand),
+    ]);
+    return aion2.resolveShape({ relations, collections, settings });
+  }
   const learned = await g2gAttributesFromOwnOffers(brand);
   const relationId =
     (learned && learned.relationId) || (await g2gRelationId(service, brand));
@@ -3875,14 +3887,17 @@ async function g2gPublish({
   let relation = relationId || productId || "";
   let attrs = offerAttributes;
   let tree = collectionTree;
+  let resolvedDeliveryMethodIds;
   if (!relation || !Array.isArray(attrs) || !attrs.length) {
     const shape = await g2gResolveOfferShape({ serviceId: service, brandId: brand });
+    resolvedDeliveryMethodIds = shape.deliveryMethodIds;
     relation = relation || shape.relationId;
     if (!Array.isArray(attrs) || !attrs.length) attrs = shape.attributes;
     if (!Array.isArray(tree) || !tree.length) tree = shape.collectionTree;
   }
 
   let dmIds = deliveryMethodIds;
+  if (!Array.isArray(dmIds) || !dmIds.length) dmIds = resolvedDeliveryMethodIds;
   if (!Array.isArray(dmIds) || !dmIds.length) {
     // The product dictates which delivery methods are legal; take the first
     // one it offers rather than guessing an id that will be rejected.
