@@ -3387,6 +3387,9 @@ async function g2gRequest(method, path, opts = {}) {
   const keys = requireKeys("g2g");
   g2gCheckSession(keys);
   const send = async (token) => {
+    // Optional publishing boundary: key/session checks and any renewal have
+    // finished. From here an HTTP failure may mean the write reached G2G.
+    if (typeof opts.onSend === "function") opts.onSend();
     return axios({
       method,
       url: G2G_SLS + path,
@@ -3950,7 +3953,7 @@ async function g2gPublish({
     // The public v2 create publishes the complete offer in ONE call. Unlike
     // the legacy draft POST below, any uncertain answer can leave a live offer.
     // Match the existing copier COPY_MAYBE rule, without its HTTP-4xx exception
-    // swallowing a later read-back refusal. Only an actual POST 4xx is clean.
+    // swallowing a later read-back refusal. After send, only POST 4xx is clean.
     const expected = { sellerId: body.seller_id, title: body.title, price,
       quantity: stock, currency: body.currency };
     const regionalBody = { ...body, region_id: aion2.PROFILE.regionId };
@@ -3958,6 +3961,7 @@ async function g2gPublish({
     if (invalid.length) throw new Error("G2G AION 2: unverified create fields: " + invalid.join(", "));
     const { relation_id, actual_qty, ...content } = regionalBody;
     let phase = "POST";
+    let postSent = false;
     let offerId;
     try {
       const created = await g2gRequest("post", "/offer", {
@@ -3966,6 +3970,7 @@ async function g2gPublish({
         // A 401 is a plain refusal; let the normal renewal worker handle auth.
         // Do not replay a publishing POST inside the request helper.
         __retried: true,
+        onSend: () => { postSent = true; },
         what: "G2G create offer",
       });
       phase = "create response";
@@ -3984,6 +3989,9 @@ async function g2gPublish({
       }
       return { externalId: offerId, url: g2gOfferUrl(offerId) };
     } catch (error) {
+      // No offer request reached HTTP: cooldown, unavailable keys or a failed
+      // pre-send renewal cannot leave a live offer. Keep normal copier retry.
+      if (phase === "POST" && !postSent) throw error;
       if (phase === "POST" && error && error.__g2g === true &&
           Number.isInteger(error.status) && error.status >= 400 && error.status < 500 && !error.g2gSession) {
         throw error;

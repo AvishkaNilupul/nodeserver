@@ -38,6 +38,7 @@ function harness({ postError, postResult = { offer_id: 'G-test' }, back = validB
       { service_id: p.serviceId, brand_id: p.brandId, region_id: p.regionId, relation_id: p.relationId },
     ] };
     if (verb === 'post' && path === '/offer') {
+      if (opts.onSend) opts.onSend();
       if (postError) throw postError;
       return postResult;
     }
@@ -62,7 +63,47 @@ function harness({ postError, postResult = { offer_id: 'G-test' }, back = validB
   const end = source.indexOf('// Create a Game Accounts offer', start);
   assert.ok(start >= 0 && end > start);
   vm.runInContext(source.slice(start, end), ctx);
-  return { publish: ctx.g2gPublish, calls };
+  return { publish: ctx.g2gPublish, calls, context: ctx };
+}
+
+// The real request helper and real cooldown gate run inside the AION POST
+// try/catch. Explicit approved fields bypass catalog reads, so this cannot
+// pass merely by failing earlier in the resolver. Only HTTP and auth exchange
+// boundaries are stubs; no request can leave this fixture.
+function preSendHarness(mode = 'cooldown') {
+  const h = harness(), ctx = h.context, httpCalls = [];
+  let exchanges = 0, requests = 0;
+  const keys = { userId: 'test-seller', accessToken: ['cooldown', 'dispatch'].includes(mode) ? 'fixture-access' : '',
+    refreshToken: 'fixture-refresh', activeDeviceToken: 'fixture-device' };
+  Object.assign(ctx, {
+    crypto: require('node:crypto'), process: { env: { G2G_AUTH_MODE: 'seller' } },
+    G2G_EXPIRED_SESSION_RETRY_MS: 600000,
+    G2G_SLS: 'https://example.invalid', G2G_WEB: 'https://example.invalid', G2G_UA: 'fixture',
+    requireKeys: () => { if (mode === 'keys') throw Error('G2G credentials unavailable'); return keys; },
+    getKeys: () => keys, g2gTokenMsLeft: () => 0,
+    withG2gSessionLock: async fn => fn({ assertOwned: async () => {} }),
+    axios: async config => { httpCalls.push(config); throw Error('unexpected HTTP dispatch'); },
+    g2gExchangeAccess: async (current, state) => {
+      exchanges++;
+      if (mode === 'renewal-timeout') throw Error('G2G refresh failed: timeout');
+      throw ctx.g2gRejectSession(state, 'seller', { status: 401, data: { code: 4001 } });
+    },
+  });
+  vm.runInContext('let g2gSessionState;\n' + source.slice(
+    source.indexOf('function g2gSessionExpired('), source.indexOf('async function g2gSaveRotation(')), ctx);
+  vm.runInContext(source.slice(source.indexOf('function g2gError('),
+    source.indexOf('// Milliseconds until a JWT')), ctx);
+  const begin = source.indexOf('async function g2gRequest(');
+  vm.runInContext(source.slice(begin, source.indexOf('// The seller id', begin)), ctx);
+  const request = ctx.g2gRequest;
+  ctx.g2gRequest = (...args) => { requests++; return request(...args); };
+  if (mode === 'cooldown') {
+    try { ctx.g2gRejectSession(ctx.g2gCheckSession(keys), 'seller',
+      { status: 401, data: { code: 4001 } }); } catch { /* seed a real local cooldown */ }
+  }
+  return { ...h, input: { ...input, relationId: p.relationId,
+    offerAttributes: attrs, deliveryMethodIds: [method] }, httpCalls,
+    requests: () => requests, exchanges: () => exchanges };
 }
 
 test('AION complete publish: one regional content POST, verified read-back, no PUT', async () => {
@@ -127,6 +168,8 @@ for (const [name, options] of [
   ['POST 200 without id', { postResult: {} }],
   ['POST in-band error mentioning a 4xx', { postError: Object.assign(Error('code 5003 (HTTP 400)'), { __g2g: true }) }],
   ['read-back 4xx after POST succeeded', { readError: httpError(404) }],
+  ['read-back cooldown after POST succeeded', { readError: Object.assign(Error('local cooldown'),
+    { __g2g: true, status: 440, g2gSession: { source: 'cooldown' } }) }],
   ['read-back mismatch', { back: { ...validBack, region_id: 'Korea' } }],
 ]) test(name + ' is may-be-live and never sends another POST or PUT', async () => {
   const h = harness(options);
@@ -168,4 +211,27 @@ for (const status of [400, 401, 422, 429]) test('plain POST ' + status + ' remai
   await assert.rejects(h.publish(input), e => e === error);
   assert.equal(h.calls.filter(c => c.verb === 'post').length, 1);
   assert.equal(h.calls.filter(c => c.verb === 'read').length, 0);
+});
+
+for (const mode of ['cooldown', 'renewal-refusal', 'renewal-timeout', 'keys'])
+  test('AION pre-send ' + mode + ' stays clean with zero HTTP dispatches', async () => {
+    const h = preSendHarness(mode);
+    await assert.rejects(h.publish(h.input), error => {
+      assert.doesNotMatch(error.message, /^G2G publish|HOLD/);
+      if (mode === 'cooldown' || mode === 'renewal-refusal') {
+        assert.equal(error.status, 440);
+        assert.equal(error.g2gSession.source, mode === 'cooldown' ? 'cooldown' : 'upstream');
+      }
+      return true;
+    });
+    assert.equal(h.requests(), 1, 'must reach the POST request helper inside the AION catch');
+    assert.equal(h.httpCalls.length, 0);
+    assert.equal(h.exchanges(), mode.startsWith('renewal-') ? 1 : 0);
+  });
+
+test('AION real request dispatch failure still HOLDs after the send boundary', async () => {
+  const h = preSendHarness('dispatch');
+  await assert.rejects(h.publish(h.input), /^Error: G2G publish: AION 2 may be live/);
+  assert.equal(h.httpCalls.length, 1);
+  assert.equal(h.exchanges(), 0);
 });
