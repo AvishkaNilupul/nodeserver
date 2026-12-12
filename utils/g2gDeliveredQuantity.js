@@ -174,9 +174,26 @@ async function confirmDeliveredQuantity(order, target, deps) {
   };
   const identity = orderIdentity(order, seller),
     owner = randomUUID();
-  let state;
+  let previous,
+    transport = "main";
+  const readCurrent = async () => {
+    if (browser) {
+      try {
+        const item = await browser.fulfillmentOrder(
+          String(order.orderItemId),
+          seller,
+        );
+        transport = "browser";
+        return checked(item, order, seller, target);
+      } catch (error) {
+        // A read-only sign-out is the sole reason to change routes.
+        if (error.code !== "SIGN_IN_REQUIRED") throw error;
+      }
+    }
+    return checked(await readMain(), order, seller, target);
+  };
   try {
-    state = await attempts.create({
+    await attempts.create({
       ...key,
       orderKey: identity,
       owner,
@@ -185,11 +202,14 @@ async function confirmDeliveredQuantity(order, target, deps) {
     });
   } catch (error) {
     if (error.code !== 11000) throw error;
-    state = await attempts.findOne(key).lean();
+    const state = await attempts.findOne(key).lean();
     if (!state || state.orderKey !== identity)
       throw review("quantity writer identity changed");
     if (
       !["pending", "confirmed", "rejected"].includes(state.state) ||
+      !Number.isSafeInteger(state.targetQty) ||
+      state.targetQty < 1 ||
+      state.targetQty > q.purchased ||
       typeof state.owner !== "string" ||
       !state.owner
     )
@@ -202,41 +222,59 @@ async function confirmDeliveredQuantity(order, target, deps) {
         return { ...result(back), alreadyDelivered: true };
       throw review("an earlier quantity attempt is unresolved");
     }
+    if (state.state === "confirmed") {
+      // A crash can leave the listing unstamped after G2G acknowledged a
+      // count. Never let a stale marketplace read repeat that increment.
+      previous = state;
+      if (target <= previous.targetQty) {
+        const back = await readCurrent();
+        if (back.delivered_qty < previous.targetQty)
+          throw review("delivery count fell below the confirmed quantity");
+        return { ...result(back), alreadyDelivered: true };
+      }
+    }
     const claimed = await attempts.updateOne(
       { ...key, owner: state.owner, state: state.state },
-      { $set: { owner, state: "pending", targetQty: target, transport: "" } },
+      {
+        $set: {
+          owner,
+          state: "pending",
+          targetQty: target,
+          beforeQty: previous?.targetQty ?? 0,
+          transport: "",
+        },
+      },
     );
     if (claimed.modifiedCount !== 1)
       throw review("another quantity writer owns this order");
   }
-  let sent = false,
-    transport = "main";
-  const finish = async (state) => {
+  let sent = false;
+  const finish = async (changes) => {
     const r = await attempts.updateOne(
       { ...key, owner, state: "pending" },
-      { $set: { state } },
+      { $set: changes },
     );
     if (r.modifiedCount !== 1) throw review("quantity writer claim changed");
   };
+  // A failed larger request cannot revoke an earlier confirmation. Keep the
+  // new owner token so stale contenders cannot reclaim the restored record.
+  const rejectAttempt = () =>
+    finish(
+      previous
+        ? {
+            state: "confirmed",
+            targetQty: previous.targetQty,
+            beforeQty: previous.beforeQty ?? 0,
+            transport: previous.transport ?? "",
+          }
+        : { state: "rejected" },
+    );
   try {
-    let item;
-    if (browser) {
-      try {
-        item = await browser.fulfillmentOrder(
-          String(order.orderItemId),
-          seller,
-        );
-        transport = "browser";
-      } catch (error) {
-        // Select the fallback BEFORE sending anything. Never switch routes
-        // after an advance RPC, a timeout, a verification prompt or a refusal.
-        if (error.code !== "SIGN_IN_REQUIRED") throw error;
-      }
-    }
-    if (!item) item = await readMain();
-    item = checked(item, order, seller, target);
+    const item = await readCurrent();
+    if (previous && item.delivered_qty < previous.targetQty)
+      throw review("delivery count fell below the confirmed quantity");
     if (item.delivered_qty >= target) {
-      await finish("confirmed");
+      await finish({ state: "confirmed", targetQty: item.delivered_qty });
       return { ...result(item), alreadyDelivered: true };
     }
     actionable(item, target);
@@ -293,7 +331,7 @@ async function confirmDeliveredQuantity(order, target, deps) {
       throw review("quantity read-back is unconfirmed");
     }
     if (back.delivered_qty >= target) {
-      await finish("confirmed");
+      await finish({ state: "confirmed", targetQty: back.delivered_qty });
       return result(back);
     }
     if (
@@ -301,12 +339,12 @@ async function confirmDeliveredQuantity(order, target, deps) {
       error?.__g2g === true &&
       [400, 401, 403, 422].includes(error.status)
     ) {
-      await finish("rejected");
+      await rejectAttempt();
       throw review("quantity request was refused");
     }
     throw review("quantity result is unconfirmed");
   } catch (error) {
-    if (!sent) await finish("rejected");
+    if (!sent) await rejectAttempt();
     throw error;
   }
 }

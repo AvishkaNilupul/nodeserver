@@ -608,3 +608,133 @@ test("unowned and ambiguous handover records require review", async () => {
   f.deps.Listing.find = () => ({ lean: async () => [f.row, { ...f.row }] });
   await assert.rejects(f.run(), /ownership is missing or ambiguous/);
 });
+
+for (const ready of [true, false]) {
+  const route = ready ? "browser" : "main";
+  test(
+    route +
+      " cannot repeat a confirmed count after restart when the order read regresses",
+    async () => {
+      const first = fixture({ ready: !ready });
+      await first.run(order, 2);
+      const [saved] = first.attempts.rows.values();
+      const snapshot = { ...saved };
+      for (const target of [2, 1]) {
+        const retry = fixture({ ready, attempts: first.attempts });
+        await assert.rejects(
+          retry.run(order, target),
+          /below the confirmed quantity/,
+        );
+        assert.deepEqual(retry.writes(), []);
+        assert.ok(!retry.calls.includes("handover"));
+        assert.deepEqual(saved, snapshot);
+        retry.s.item.delivered_qty = 2;
+        assert.equal((await retry.run(order, target)).alreadyDelivered, true);
+        assert.deepEqual(saved, snapshot);
+        assert.deepEqual(retry.writes(), []);
+      }
+      assert.equal(first.writes().length, 1);
+    },
+  );
+
+  test(
+    route +
+      " requires the previous confirmed quantity before incrementing a higher target",
+    async () => {
+      const first = fixture({ ready: !ready });
+      await first.run(order, 2);
+      const retry = fixture({
+        ready,
+        item: raw({ delivered_qty: 1 }),
+        attempts: first.attempts,
+      });
+      await assert.rejects(retry.run(), /below the confirmed quantity/);
+      assert.deepEqual(retry.writes(), []);
+      const [saved] = retry.attempts.rows.values();
+      assert.equal(saved.state, "confirmed");
+      assert.equal(saved.targetQty, 2);
+      assert.equal(saved.transport, ready ? "main" : "browser");
+      const next = fixture({
+        ready,
+        item: raw({ delivered_qty: 2 }),
+        attempts: first.attempts,
+      });
+      assert.equal((await next.run()).delivered_qty, 3);
+      assert.deepEqual(next.writes(), [
+        ready ? ["browser-write", 3] : ["main-write", 1],
+      ]);
+      assert.equal(saved.beforeQty, 2);
+      assert.equal(saved.targetQty, 3);
+      assert.equal(saved.state, "confirmed");
+    },
+  );
+
+  test(
+    route +
+      " keeps a prior confirmation on failed checks and holds uncertain increases",
+    async () => {
+      const f = fixture({ ready });
+      await f.run(order, 1);
+      const [saved] = f.attempts.rows.values();
+      f.s.confirmed = false;
+      await assert.rejects(f.run(), /handover not confirmed/);
+      assert.equal(saved.state, "confirmed");
+      assert.equal(saved.targetQty, 1);
+      assert.equal(f.writes().length, 1);
+      f.s.confirmed = true;
+      if (ready)
+        f.deps.browser.advanceDelivery = async () => {
+          throw Error("timeout");
+        };
+      else
+        f.deps.writeMain = async (_, sent) => {
+          sent();
+          throw Error("timeout");
+        };
+      await assert.rejects(f.run(), /result is unconfirmed/);
+      assert.equal(saved.state, "pending");
+      assert.equal(saved.targetQty, 3);
+      assert.equal(saved.beforeQty, 1);
+      const restart = fixture({ ready: !ready, attempts: f.attempts });
+      await assert.rejects(restart.run(order, 1), /earlier quantity attempt/);
+      assert.deepEqual(restart.writes(), []);
+    },
+  );
+}
+
+test("a refused increase keeps the old confirmation across restarts", async () => {
+  const f = fixture({ ready: true });
+  await f.run(order, 2);
+  const retry = fixture({ item: f.s.item, attempts: f.attempts });
+  retry.deps.writeMain = async (_, sent) => {
+    sent();
+    throw Object.assign(Error("refused"), { __g2g: true, status: 422 });
+  };
+  await assert.rejects(retry.run(), /request was refused/);
+  const [saved] = retry.attempts.rows.values();
+  assert.equal(saved.state, "confirmed");
+  assert.equal(saved.targetQty, 2);
+  assert.equal(saved.transport, "browser");
+  const restarted = fixture({ attempts: f.attempts });
+  await assert.rejects(restarted.run(order, 2), /below the confirmed quantity/);
+  assert.deepEqual(restarted.writes(), []);
+});
+
+test("a higher delivered count observed on a phone is the new lower bound", async () => {
+  const f = fixture({ item: raw({ delivered_qty: 3 }) });
+  assert.equal((await f.run(order, 1)).alreadyDelivered, true);
+  f.s.item.delivered_qty = 1;
+  await assert.rejects(f.run(), /below the confirmed quantity/);
+  assert.deepEqual(f.writes(), []);
+});
+
+test("invalid persisted targets cannot be reused as permission to write", async () => {
+  const f = fixture();
+  await f.run(order, 1);
+  const [saved] = f.attempts.rows.values();
+  for (const value of [undefined, 0, -1, 1.5, 4, "1", true]) {
+    saved.targetQty = value;
+    await assert.rejects(f.run(), /writer record is invalid/);
+  }
+  assert.equal(f.writes().length, 1);
+});
