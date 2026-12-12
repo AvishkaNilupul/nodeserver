@@ -1,4 +1,4 @@
-const { parseReward, eligibility, labelOf } = require("../utils/tiktokRewards");
+const { parseReward, eligibility, buyerLabelOf, profileFor } = require("../utils/tiktokRewards");
 const source = require("../utils/codeShop/tiktok");
 const OBJECT_ID = /^[a-f0-9]{24}$/;
 const shop = () => require("../utils/codeShop/service").service;
@@ -13,7 +13,7 @@ async function inventoryStatus(rows, now = Date.now()) {
     return { ...r, shop: ledger ? { state: ledger.state, product: ledger.product, reason: ledger.problem || "" } : {
       state: reason ? "review" : r.reward.useBy <= now + 36 * 3600e3 ? "expiring" : r.revealedAt ? "held" : "pending",
       reason: reason || (r.revealedAt ? "Code was revealed; review before selling" : "Waiting for the next code-shop cycle"),
-    }, rewardLabel: r.reward ? labelOf(r.reward) : "", useBy: r.reward?.useBy || null };
+    }, rewardLabel: r.reward ? buyerLabelOf(r.reward) : "", useBy: r.reward?.useBy || null };
   });
 }
 
@@ -48,7 +48,9 @@ function mount(router, { Model, authenticate, jsonOnly, wrap, admin, now }) {
     const parsed = parseReward(reward);
     if (!parsed || parsed.campaign !== row.campaign || row.task !== "auto" && parsed.task !== row.task)
       return res.status(400).json({ error: "Reward metadata is incomplete or mismatched" });
-    if (row.reward && (["gameId", "giftId", "task", "redeemType", "redeemUrl"].some((k) => row.reward[k] !== parsed[k]) ||
+    if (row.reward && (profileFor(row.reward)?.gameNo !== profileFor(parsed)?.gameNo ||
+        (!eligibility(row.reward) && eligibility({ ...parsed, verifiedAt: now() })) ||
+        ["gameId", "giftId", "task", "redeemType", "redeemUrl"].some((k) => row.reward[k] !== parsed[k]) ||
         JSON.stringify(row.reward.items) !== JSON.stringify(parsed.items))) {
       await Model.updateOne(query, { $set: { rewardBlocked: true, rewardCheckError: "Verified reward details changed; review required" } }, { timestamps: false });
       return res.status(409).json({ error: "Stored reward identity changed" });

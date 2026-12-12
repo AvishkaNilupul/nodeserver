@@ -277,7 +277,7 @@ function buildDescription({ display, labels, guide, redeemBy, validUntil, eventL
   const n = labels.length;
   const one = n === 1;
   const many = eventCount > 1;
-  const facts = [];
+  const facts = guide.eligibilityNotice ? [guide.eligibilityNotice] : [];
   if (eventLong) {
     facts.push(
       many
@@ -314,7 +314,7 @@ function buildDescription({ display, labels, guide, redeemBy, validUntil, eventL
       "Two codes for the same reward will not both work on one account.",
     ...[stackableLine(labels, guide.accountWord)].filter(Boolean),
     ...opt("already"),
-    ...opt("more"),
+    ...(guide.eligibilityNotice ? [] : opt("more")),
     "",
     one ? "- 1 unit = 1 redeem code" : `- This is a bundle: 1 unit = all ${n} codes`,
     ...opt("delivery"),
@@ -372,7 +372,8 @@ function defaultTexts({ slots, guide, useBy, now, eventStarts } = {}) {
 
   // The title names the event once up front, so a box label's own
   // "(Event ...)" (rewardLabels) is left out of it to save room.
-  const items = titleItems(labels, { dropEvent: !!eventPart });
+  const titleLabels = g.titleLabel && n > 1 ? labels.map(g.titleLabel) : labels;
+  const items = titleItems(titleLabels, { dropEvent: !!eventPart });
 
   return {
     title: buildTitle(display, items, eventPart, n),

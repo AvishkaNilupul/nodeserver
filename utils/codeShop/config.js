@@ -69,6 +69,12 @@ const DEFAULTS = deepFreeze({
     "930006": { sell: true, marketGame: "Delta Force", displayName: "Delta Force Mobile" },
     "930007": { sell: true, marketGame: "Delta Force", displayName: "Delta Force (PC)" },
     "930008": { sell: true, marketGame: "OneState", displayName: "OneState (US)" },
+    "930009": { sell: true, marketGame: "World of Tanks", displayName: "World of Tanks (PC)" },
+    "930010": { sell: true, marketGame: "OneState", displayName: "OneState (Indonesia)" },
+    "930011": { sell: true, marketGame: "Rocket League", displayName: "Rocket League" },
+    "930012": { sell: true, marketGame: "Marathon", displayName: "Marathon" },
+    "930013": { sell: true, marketGame: "Minecraft", displayName: "Minecraft Bedrock (Non-transferable)" },
+    "930014": { sell: true, marketGame: "Free Fire", displayName: "Free Fire (Americas event)" },
     // gameNo -> { sell, marketGame, displayName }; unknown games do not sell
     "12": { sell: true, marketGame: "Overwatch", displayName: "Overwatch 2" },
     "200": { sell: true, marketGame: "Delta Force", displayName: "Delta Force" },

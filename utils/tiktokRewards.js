@@ -3,7 +3,7 @@
 // a campaign deadline. Unknown games remain visible but do not enter stock.
 const ID = /^\d{1,22}$/;
 const PROFILES = Object.freeze({
-  "7276576189992524804": { gameNo: "930001", name: "Infinity Nikki", host: "", type: 2 },
+  "7276576189992524804": { gameNo: "930001", name: "Infinity Nikki", host: "", type: 2, steps: /Pear-Pal.*Other.*Redeem Code/i },
   "7277023276584526852": { gameNo: "930002", name: "Happy Clinic", host: "store.nordcurrent.com", type: 1 },
   "7277642444328522756": { gameNo: "930003", name: "World of Tanks", host: "worldoftanks.eu", type: 1 },
   "7279025357352522244": { gameNo: "930004", name: "Wolvesville", host: "vouchers.wolvesville.com", type: 1 },
@@ -11,7 +11,63 @@ const PROFILES = Object.freeze({
   "7276730075688531204": { gameNo: "930006", name: "Delta Force Mobile", host: "www.playdeltaforce.com", path: "/en/cdkredeem.html", type: 1 },
   "7276547073576525572": { gameNo: "930007", name: "Delta Force", host: "www.playdeltaforce.com", path: "/en/cdkredeem.html", type: 1 },
   "7278453307944521732": { gameNo: "930008", name: "OneState", host: "onestate.com", path: "/promocode", type: 1, rewardName: /^\$10k State Bucks US$/ },
+  "7277595593256521476": { gameNo: "930011", name: "Rocket League", type: 2, steps: /Settings.*Extras.*Redeem Code/i },
+  "7277018690088521988": { gameNo: "930012", name: "Marathon", type: 1, host: "www.bungie.net", path: "/7/en/Codes/Redeem" },
+  "7287906317673466625": { gameNo: "930013", name: "Minecraft", type: 1, host: "www.minecraft.net", path: "/en-us/redeem" },
+  "7291117239749954306": { gameNo: "930014", name: "Free Fire", type: 1, host: "reward.ff.garena.com", path: "/es" },
 });
+
+// These variants share a game ID with an existing product but have a different
+// redemption contract. Never put them in that product's group or image lookup.
+const RESERVES = { gameNo: "930009", name: "World of Tanks", host: "wargaming.net", path: "/shop/redeem/", type: 1 };
+const STATE_ID = { gameNo: "930010", name: "OneState", host: "onestate.com", path: "/promocode", type: 1 };
+function profileFor(r) {
+  if (r?.gameId === "7277642444328522756" && (r.giftId === "7281452504616536580" || r.redeemUrl === "https://wargaming.net/shop/redeem/")) return RESERVES;
+  if (r?.gameId === "7278453307944521732" && (r.giftId === "7281554737704521732" || r.name === "$10k State Bucks ID")) return STATE_ID;
+  return PROFILES[r?.gameId];
+}
+
+// Match both the gift and the actual contents. Campaign-specific labels must
+// not follow a reused display name to another event or region.
+const GIFTS = {
+  "930009": {
+    "7281452504616536580": { campaign: "7709090342331091764", name: "Personal Reserves +50% Combat XP 1h.", count: 3,
+      label: "3x Personal Reserves (+50% Combat XP, 1 hour each)" },
+  },
+  "930010": {
+    "7281554737704521732": { name: "$10k State Bucks ID", item: "$10k State Bucks", label: "10,000 State Bucks" },
+  },
+  // These two native counts describe neither copies per buyer nor code count.
+  // The 3- and 15-minute tiers each issue one code for three different items.
+  "930011": {
+    "7281540830760533508": { campaign: "7713072898278640402", task: "7712759509088946965",
+      name: "Drop Rush: Club Champs Kick-Off Bundle 2", count: 2000000,
+      label: "Bundle 2 - TW Ninja Wheels + TW Dune Racer Decal + Lime Ballistic GE" },
+    "7281624223272557060": { campaign: "7713072898278640402", task: "7712759509088963349",
+      name: "Drop Rush: Club Champs Kick-Off Bundle 3", count: 2000000,
+      label: "Bundle 3 - Black Scn-Ln Decal + Crimson Big Splash GE + TW Ballistic GE" },
+  },
+  "930012": {
+    "7281470472744525316": { name: "Pixel Tick Emblem", item: "Pixel Tick Profile Emblem" },
+    "7281624223272535812": { name: "Dreams of Teeth Background", item: "Dreams of Teeth Profile Background" },
+    "7281624223272543236": { name: "Pixel Tick Weapon Sticker" },
+  },
+  "930013": {
+    "7281615053352528644": { campaign: "7711960803749923592", name: "Toying Around Add-On" },
+  },
+  "930014": {
+    "7281554737704524804": { campaign: "7708281200264350471", name: "Groza - Generación al aire (7 días)",
+      label: "Groza - Generacion al aire (7 days)" },
+    "7281595128360523012": { campaign: "7708281200264350471", name: "Katana - Torrente tranquilo" },
+  },
+};
+function matchingGift(r, profile) {
+  const spec = GIFTS[profile?.gameNo]?.[r?.giftId];
+  if (!spec || (spec.campaign && spec.campaign !== r.campaign) || (spec.task && spec.task !== r.task) ||
+      r.name !== spec.name || r.items?.length !== 1 || r.items[0].name !== (spec.item || spec.name) ||
+      r.items[0].count !== (spec.count ?? 1)) return null;
+  return spec;
+}
 const date = (v) => Number.isSafeInteger(v) && v >= 946684800000 && v < 4102444800000;
 const text = (v, max) => typeof v === "string" && v.trim().length > 0 && v.length <= max && !/[\x00-\x08\x0b-\x1f]/.test(v);
 function imageUrl(value) {
@@ -45,23 +101,27 @@ function parseReward(value) {
 }
 function eligibility(reward) {
   if (!reward?.verifiedAt || !parseReward(reward)) return "Waiting for verified reward and redemption dates";
-  const profile = PROFILES[reward.gameId];
+  const profile = profileFor(reward);
   if (!profile || profile.name !== reward.gameName) return "New game: redemption guide needs review";
   if (reward.redeemType !== profile.type) return "Redemption method needs review";
-  if (profile.host && (!reward.redeemUrl || new URL(reward.redeemUrl).hostname !== profile.host)) return "Redemption region or website needs review";
-  if (profile.path && new URL(reward.redeemUrl).pathname !== profile.path) return "Redemption region or website needs review";
+  const url = reward.redeemUrl ? new URL(reward.redeemUrl) : null;
+  if (profile.host && (url?.host !== profile.host || (profile.path && url.pathname !== profile.path))) return "Redemption region or website needs review";
   if (profile.rewardName && !profile.rewardName.test(reward.name)) return "Reward region needs review";
-  if (profile.type === 2 && !/Pear-Pal.*Other.*Redeem Code/i.test(reward.instructions)) return "Redemption instructions need review";
+  if (profile.steps && !profile.steps.test(reward.instructions)) return "Redemption instructions need review";
+  if (profile.gameNo === "930011" && url) return "Redemption method needs review";
+  if (GIFTS[profile.gameNo] && !matchingGift(reward, profile)) return "Reward identity or contents need review";
   return "";
 }
 function labelOf(reward) {
   return (Array.isArray(reward?.items) ? reward.items : []).map((i) => `${i.count}x ${i.name}`).join(" + ");
 }
-// Only this verified cosmetic gets a descriptive buyer label. Preserve its
-// native name separately; never strip platform words from arbitrary rewards.
+// The ledger retains the raw name. Only verified matches get a different
+// buyer label. Never remove source words from arbitrary rewards.
 function buyerLabelOf(reward) {
+  const gift = matchingGift(reward, profileFor(reward));
+  if (gift?.label) return gift.label;
   if (reward?.gameId === "7279025357352522244" && reward.items?.length === 1 &&
       reward.items[0].name === "TikTok Hair" && reward.items[0].count === 1) return "1x Hair Cosmetic";
   return labelOf(reward);
 }
-module.exports = { parseReward, eligibility, labelOf, buyerLabelOf, imageUrl, PROFILES };
+module.exports = { parseReward, eligibility, labelOf, buyerLabelOf, imageUrl, PROFILES, profileFor };

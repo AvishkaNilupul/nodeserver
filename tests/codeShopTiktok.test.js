@@ -251,3 +251,136 @@ test("verified hair cosmetic gets a descriptive label without weakening source g
   assert.equal(p.slots[0].label, "1x Hair Cosmetic", "existing draft repairs itself");
   assert.ok(checkBuyerText({ ...p.texts, title: "TikTok Hair" }, cfg).length > 0);
 });
+
+const gameReward = (gameId, gameName, redeemUrl, giftId, name, patch = {}) => reward({
+  gameId, gameName, redeemUrl, redeemType: 1, giftId, name,
+  items: [{ name, count: 1 }], instructions: "Sign in to redeem", ...patch,
+});
+const league = (tier) => {
+  const name = "Drop Rush: Club Champs Kick-Off Bundle " + tier;
+  return gameReward("7277595593256521476", "Rocket League", "",
+    tier === 2 ? "7281540830760533508" : "7281624223272557060", name, {
+      campaign: "7713072898278640402", task: tier === 2 ? "7712759509088946965" : "7712759509088963349",
+      redeemType: 2, instructions: "In-game: Settings > Extras > Redeem Code", items: [{ name, count: 2000000 }],
+    });
+};
+const seedGift = (account, r, extra) => seed(account, { campaign: r.campaign, task: r.task, reward: r, ...extra });
+
+test("regional profiles keep both the stock and artwork separate from existing offers", async () => {
+  const reserves = gameReward("7277642444328522756", "World of Tanks", "https://wargaming.net/shop/redeem/",
+    "7281452504616536580", "Personal Reserves +50% Combat XP 1h.", {
+      campaign: "7709090342331091764", items: [{ name: "Personal Reserves +50% Combat XP 1h.", count: 3 }],
+    });
+  const decal = gameReward(reserves.gameId, reserves.gameName, "https://worldoftanks.eu/", "444", "Decal",
+    { campaign: reserves.campaign, task: "201" });
+  const id = gameReward("7278453307944521732", "OneState", "https://onestate.com/promocode",
+    "7281554737704521732", "$10k State Bucks ID", { items: [{ name: "$10k State Bucks", count: 1 }] });
+  const us = { ...id, name: "$10k State Bucks US", giftId: "445", task: "202" };
+  for (const [i, r] of [reserves, decal, id, us].entries()) {
+    await seedGift("tiktok-0" + (i + 1), { ...r, image: "https://p16.tiktokcdn.com/" + r.giftId });
+  }
+  for (const r of [{ ...id, name: us.name }, { ...id, giftId: us.giftId }, { ...reserves, redeemUrl: decal.redeemUrl },
+    { ...reserves, giftId: "111" }, { ...decal, redeemUrl: reserves.redeemUrl }, { ...reserves, campaign: "666" }])
+    assert.ok(source.eligibility(r));
+  await createIngest(deps()).run();
+  const stock = await Stock.find({}).lean();
+  assert.deepEqual(stock.map(s => s.gameNo).sort(), ["930003", "930008", "930009", "930010"]);
+  const images = await source.images(deps(), stock);
+  assert.equal(images.size, 4);
+  for (const s of stock) assert.equal(images.get(s.slotKey), s.image);
+  await createPlanner(deps()).run();
+  const products = await models.CodeProduct.find({}).lean();
+  assert.equal(products.length, 4);
+  const texts = (no) => products.find(p => p.gameNo === no).texts;
+  assert.match(texts("930009").title, /3x Personal Reserves/);
+  assert.doesNotMatch(texts("930009").title, /EU|Global/);
+  assert.match(texts("930009").deliveryTemplate, /wargaming.net/);
+  assert.match(texts("930010").title, /Indonesia/);
+  assert.match(texts("930008").title, /US/);
+});
+
+test("two distinct league tiers yield a pair and spare, never a pool count or a revealed code", async () => {
+  const a = league(2), b = league(3);
+  for (const patch of [{ task: b.task }, { instructions: "Pear-Pal Other Redeem Code" }, { campaign: "1" },
+    { redeemUrl: "https://example.com/" }, { items: [{ name: a.name, count: 1 }] }, { giftId: "999" }])
+    assert.ok(source.eligibility({ ...a, ...patch }));
+  for (const account of ["tiktok-01", "tiktok-02"]) {
+    await seedGift(account, a, account === "tiktok-01" ? { revealedAt: new Date(NOW - 1000) } : {});
+    await seedGift(account, b);
+  }
+  const ingest = createIngest(deps());
+  await ingest.run(); await ingest.run();
+  assert.equal(await Stock.countDocuments({ state: "held" }), 1);
+  assert.equal(await Stock.countDocuments({ state: "in_stock", nameRaw: /^2000000x/ }), 3);
+  await createPlanner(deps()).run();
+  const products = await models.CodeProduct.find({}).lean();
+  assert.equal(products.length, 2);
+  for (const p of products) {
+    assert.equal(p.proposed.units, 1);
+    assert.deepEqual(p.markets, ["eldorado"]);
+    assert.doesNotMatch(JSON.stringify(p.texts), /2000000|2,000,000/);
+    assert.deepEqual(checkBuyerText({ ...p.texts, labels: p.slots.map(s => s.label) }, cfg), []);
+    assert.match(p.texts.description, /Big Splash/);
+  }
+  const p = products.find(p => p.slots.length === 2);
+  assert.match(p.texts.title, /Bundle 2.*Bundle 3/);
+  assert.match(p.texts.description, /Dune Racer/);
+  const ids = await Promise.all(p.slots.map(s => Stock.findOne({ slotKey: s.slotKey, state: "in_stock" }).distinct("_id")));
+  const active = { ...p, status: "active", offer: new mongoose.Types.ObjectId() };
+  await models.CodeProduct.updateOne({ _id: p._id }, { $set: { status: "active", offer: active.offer } });
+  const result = await createUnits(deps()).build(active, [ids.map(list => list[0])]);
+  assert.equal(result.built, 1);
+  const body = secret.decrypt((await models.SuppliedAccount.findById(result.unitIds[0])).password);
+  assert.ok(body.includes("SYNTHETIC-tiktok-02-" + a.task));
+  assert.ok(!body.includes("SYNTHETIC-tiktok-01-" + a.task));
+  assert.equal(body.split("\n").length, 2);
+});
+
+test("new game guides show promotion limits, exact durations and controlled redemption paths", async () => {
+  const marathon = gameReward("7277018690088521988", "Marathon", "https://www.bungie.net/7/en/Codes/Redeem",
+    "7281470472744525316", "Pixel Tick Emblem", { items: [{ name: "Pixel Tick Profile Emblem", count: 1 }] });
+  const minecraft = gameReward("7287906317673466625", "Minecraft", "https://www.minecraft.net/en-us/redeem",
+    "7281615053352528644", "Toying Around Add-On", { campaign: "7711960803749923592" });
+  const fire = (id, name, task) => gameReward("7291117239749954306", "Free Fire", "https://reward.ff.garena.com/es",
+    id, name, { task, campaign: "7708281200264350471" });
+  const gifts = [marathon, minecraft, fire("7281554737704524804", "Groza - Generación al aire (7 días)", "203"),
+    fire("7281595128360523012", "Katana - Torrente tranquilo", "204")];
+  for (const [i, r] of gifts.entries()) {
+    assert.equal(source.eligibility(r), "");
+    for (const patch of [{ redeemUrl: r.redeemUrl + "other" }, { redeemUrl: r.redeemUrl.replace(".com/", ".com:8443/").replace(".net/", ".net:8443/") },
+      { gameName: "Other" }, { verifiedAt: null }, { items: [{ name: "Gift Card", count: 1 }] }])
+      assert.ok(source.eligibility({ ...r, ...patch }));
+    await seedGift("tiktok-0" + (i + 1), r);
+  }
+  assert.ok(source.eligibility({ ...gifts[2], campaign: "999" }));
+  await createIngest(deps()).run(); await createPlanner(deps()).run();
+  const products = await models.CodeProduct.find({}).lean();
+  assert.equal(products.length, 3);
+  for (const p of products) {
+    assert.deepEqual(checkBuyerText({ ...p.texts, labels: p.slots.map(s => s.label) }, cfg), []);
+    assert.deepEqual(p.markets, ["eldorado"]);
+    assert.equal(p.pricing.priceUsd, 1);
+  }
+  const texts = (no) => products.find(p => p.gameNo === no).texts;
+  assert.match(texts("930012").title, /Pixel Tick Profile Emblem/);
+  assert.match(texts("930013").description, /NON-TRANSFERABLE.*Bedrock Edition.*Microsoft account/);
+  assert.doesNotMatch(texts("930013").description, /more than one account/);
+  assert.match(texts("930013").deliveryTemplate, /Non-transferable.*Bedrock/);
+  assert.match(texts("930014").description, /Americas event[\s\S]*7 days[\s\S]*Katana/);
+});
+
+test("unrecognized live tasks appear once in shop activity without code details or blocking imports", async () => {
+  const unknown = reward({ gameId: "999", gameName: "New Game" });
+  await seedGift("tiktok-01", unknown);
+  await seedGift("tiktok-02", unknown);
+  await seedGift("tiktok-03", { ...unknown, task: "201", useBy: NOW - DAY });
+  await seed("tiktok-04");
+  const log = require("../utils/codeShop/events").createEvents({ model: models.CodeShopEvent, now: () => NOW });
+  const ingest = createIngest({ ...deps(), events: log });
+  await ingest.run(); await ingest.run();
+  const notices = await log.recent({ kind: "reward-review" });
+  assert.equal(notices.length, 1);
+  assert.match(notices[0].msg, /New Game.*2 codes.*expiry/);
+  assert.doesNotMatch(JSON.stringify(notices), /SYNTHETIC/);
+  assert.equal(await Stock.countDocuments({}), 1);
+});

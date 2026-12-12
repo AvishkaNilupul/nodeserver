@@ -1,5 +1,5 @@
 "use strict";
-const { parseReward, eligibility, labelOf, buyerLabelOf, imageUrl, PROFILES } = require("../tiktokRewards");
+const { parseReward, eligibility, labelOf, buyerLabelOf, imageUrl, profileFor } = require("../tiktokRewards");
 const PREFIX = "tiktok:";
 const loginId = (account) => PREFIX + account;
 const itemKey = (id) => "run-" + id;
@@ -16,11 +16,23 @@ async function rows(deps) {
   if (!Run) return [];
   const runs = await Run.find({ state: "completed", rewardBlocked: { $ne: true }, code: { $exists: true }, "reward.verifiedAt": { $exists: true } })
     .select("account campaign task reward createdAt +code").lean();
-  const out = [];
+  const out = [], reviews = new Map();
+  const now = deps?.now ? Number(deps.now()) : Date.now();
   for (const run of runs) {
     const r = run.reward;
-    if (eligibility(r) || r.campaign !== run.campaign || (run.task !== "auto" && r.task !== run.task)) continue;
-    const game = PROFILES[r.gameId], groupKey = `${game.gameNo}:tiktok-${r.campaign}`;
+    const reason = eligibility(r);
+    if (reason) {
+      if (parseReward(r) && r.useBy > now) {
+        const key = `reward-review:${r.gameId}:${r.campaign}:${r.task}`;
+        const entry = reviews.get(key) || { game: r.gameName, task: r.task, count: 0, reason, deadline: r.useBy };
+        entry.count++;
+        entry.deadline = Math.min(entry.deadline, r.useBy);
+        reviews.set(key, entry);
+      }
+      continue;
+    }
+    if (r.campaign !== run.campaign || (run.task !== "auto" && r.task !== run.task)) continue;
+    const game = profileFor(r), groupKey = `${game.gameNo}:tiktok-${r.campaign}`;
     out.push({ loginId: loginId(run.account), itemKey: itemKey(run._id), itemId: run._id,
       gameNo: game.gameNo, gameName: game.name, campaignIdx: "tiktok-" + r.campaign,
       campaignTitle: "", campaignEndAt: new Date(r.campaignEndAt), groupKey,
@@ -28,6 +40,14 @@ async function rows(deps) {
       // different accounts earn them in a different order.
       explicitSlotKey: `${groupKey}:task-${r.task}`, nameRaw: labelOf(r), name: buyerLabelOf(r), image: imageUrl(r.image),
       earnedAt: run.createdAt, useBy: new Date(r.useBy), codeEnc: run.code, source: "tiktok" });
+  }
+  // A new game used to expire silently before the planner could see it.
+  // Record one shop activity entry per task, without exposing any code.
+  for (const [key, entry] of reviews) {
+    try {
+      await deps?.events?.stamp?.(key, { kind: "reward-review",
+        msg: `${entry.game} task ${entry.task} needs review before listing (${entry.count} codes, earliest expiry ${new Date(entry.deadline).toISOString()}). ${entry.reason}` });
+    } catch { /* Retry next cycle without stopping eligible stock. */ }
   }
   return out;
 }
@@ -57,7 +77,7 @@ async function images(deps, slots) {
     "reward.verifiedAt": { $exists: true } }).select("reward").sort({ "reward.verifiedAt": -1 }).lean();
   for (const { reward: r } of rows) {
     if (eligibility(r)) continue;
-    const key = `${PROFILES[r.gameId].gameNo}:tiktok-${r.campaign}:task-${r.task}`;
+    const key = `${profileFor(r).gameNo}:tiktok-${r.campaign}:task-${r.task}`;
     if (keys.has(key) && !result.has(key) && imageUrl(r.image)) result.set(key, imageUrl(r.image));
   }
   return result;
