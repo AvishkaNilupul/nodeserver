@@ -17,7 +17,7 @@ const fs = require('fs');
 const path = require('path');
 const { execFileSync } = require('child_process');
 
-const ANDROID_REV = 5;
+const ANDROID_REV = 6;
 const here = __dirname;
 const src = path.resolve(process.argv[2] || path.join(here, '..', 'epic-claim-helper'));
 const dist = path.join(here, 'dist');
@@ -53,11 +53,26 @@ for (const file of scripts) {
   // Keep the assigned job alive while the person completes a visible check.
   // Ending it immediately loses the context needed to click the free checkout.
   if (file === 'epic-claim-checkout.js') {
-    out = out.replace('problemSince=0;', 'problemSince=0,challengeSeen=false;');
+    out = out.replace('problemSince=0;', 'problemSince=0,challengeSeen=false,withdrawalAccepted=false;');
     const immediate = "if(/one more step|please complete a security check/i.test(text))return report('needs_captcha','Complete the visible security check in the claim tab');";
     if (!out.includes(immediate)) throw Error('Android security-check patch no longer matches source');
     out = out.replace(immediate, "if(/one more step|please complete a security check/i.test(text)){challengeSeen=true;return;}");
     out = out.replace("report('error',(clicked?", "report(challengeSeen?'needs_captcha':'error',(clicked?");
+    // EU free orders show a separate statutory withdrawal notice after the
+    // already-verified Add to library click. Keep the same job/account/offer
+    // checks and require an explicitly zero total before accepting it.
+    const clickedBlock = '  if(clicked){';
+    if (!out.includes(clickedBlock)) throw Error('Android withdrawal patch no longer matches source');
+    out = out.replace(clickedBlock, clickedBlock + `
+   if(!withdrawalAccepted&&/right of withdrawal information/i.test(text)){
+    const amounts=[...text.matchAll(/(?:[$€£¥₽₹₩₺₴₫]|\\b[A-Z]{3})\\s*(\\d+(?:[.,]\\d+)?)/g)].map(m=>Number(m[1].replace(',','.')));
+    const accept=[...document.querySelectorAll('button')].find(b=>/^I accept$/i.test(b.innerText.trim())&&visible(b)&&!b.disabled);
+    if(text.includes(job.displayName)&&/this is free/i.test(text)&&amounts.length&&amounts.every(n=>n===0)&&accept){
+     withdrawalAccepted=true;accept.click();return;
+    }
+   }
+`);
+
   }
   if (/\bchrome\.[a-z]/.test(out)) throw Error(file + ': chrome. call left after rewrite');
   fs.writeFileSync(path.join(dist, file), out);
