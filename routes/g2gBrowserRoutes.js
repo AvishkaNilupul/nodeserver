@@ -85,7 +85,32 @@ function desktopRequest(req, res, next) {
   return sameOrigin(req,res,next);
 }
 
-function createRouter(client = browser, store = evidence, readOrder = id => require("../utils/marketplaces").g2gOrder(id, {source:browser.installed() ? "seller_browser" : undefined})) {
+async function readEvidenceOrder(
+  id,
+  client = browser,
+  mp = require("../utils/marketplaces"),
+) {
+  let source;
+  if (client.installed?.()) {
+    const status = await client.status();
+    if (status.state !== "sign_in_required") source = "seller_browser";
+  }
+  try {
+    return await mp.g2gOrder(id, { source });
+  } catch (error) {
+    // The browser can expire between its status read and the order read.
+    // Only an explicit signed-out result permits the main-login fallback.
+    if (source !== "seller_browser" || error.code !== "SIGN_IN_REQUIRED")
+      throw error;
+    return mp.g2gOrder(id);
+  }
+}
+
+function createRouter(
+  client = browser,
+  store = evidence,
+  readOrder = id => readEvidenceOrder(id, client),
+) {
   const router = express.Router();
   router.use(requireSuperadmin, (req, res, next) => {
     res.set("Cache-Control", "no-store");
@@ -222,3 +247,4 @@ function createRouter(client = browser, store = evidence, readOrder = id => requ
 
 module.exports = createRouter();
 module.exports.createRouter = createRouter;
+module.exports.readEvidenceOrder = readEvidenceOrder;

@@ -6,7 +6,7 @@ const path = require("node:path");
 const os = require("node:os");
 const { createHash } = require("node:crypto");
 const express = require("express");
-const { createRouter } = require("../routes/g2gBrowserRoutes");
+const { createRouter, readEvidenceOrder } = require("../routes/g2gBrowserRoutes");
 const { createStore, bind } = require("../utils/g2gProofEvidence");
 const id = "1700000000000ABC1-1",
   other = "1700000000000ABC1-2";
@@ -20,7 +20,7 @@ const canonical = {
   total_uploaded_proofs: 0,
 };
 const hash = (buf) => createHash("sha256").update(buf).digest("hex");
-async function harness(t) {
+async function harness(t, reader) {
   const directory = await fs.mkdtemp(
     path.join(os.tmpdir(), "g2g-proof-routes-"),
   );
@@ -42,7 +42,7 @@ async function harness(t) {
   app.use(
     createRouter({}, store, async (reqId) => {
       reads.push(reqId);
-      return canonical;
+      return reader ? reader(reqId) : canonical;
     }),
   );
   const server = await new Promise((resolve) => {
@@ -198,4 +198,119 @@ test("a 26 MiB video crosses a 25 MiB ingress cap in bounded, resumable, order- 
     409,
   );
   assert.equal((await store.list(bind(canonical))).length, 1);
+});
+
+function readerFixture(state = "sign_in_required") {
+  const reads = [];
+  let statusReads = 0;
+  const client = {
+    installed: () => true,
+    status: async () => {
+      statusReads++;
+      return { state };
+    },
+  };
+  const mp = {
+    g2gOrder: async (orderId, options) => {
+      reads.push({ orderId, source: options?.source });
+      return canonical;
+    },
+  };
+  return {
+    client,
+    mp,
+    reads,
+    statusReads: () => statusReads,
+    read: (orderId) => readEvidenceOrder(orderId, client, mp),
+  };
+}
+
+test("signed-out installed browser uses the main login for proof order reads", async () => {
+  const f = readerFixture();
+  assert.equal(await f.read(id), canonical);
+  assert.deepEqual(f.reads, [{ orderId: id, source: undefined }]);
+  assert.equal(f.statusReads(), 1);
+});
+test("ready installed browser retains seller-browser proof order reads", async () => {
+  const f = readerFixture("ready");
+  await f.read(id);
+  assert.deepEqual(f.reads, [{ orderId: id, source: "seller_browser" }]);
+});
+test("without a browser installation proof reads use the main login without a status call", async () => {
+  const f = readerFixture();
+  f.client.installed = () => false;
+  await f.read(id);
+  assert.equal(f.statusReads(), 0);
+  assert.deepEqual(f.reads, [{ orderId: id, source: undefined }]);
+});
+test("sign-out between status and the order read falls back once", async () => {
+  const f = readerFixture("ready");
+  f.mp.g2gOrder = async (orderId, opts) => {
+    f.reads.push({ orderId, source: opts?.source });
+    if (opts?.source)
+      throw Object.assign(Error("signed out"), { code: "SIGN_IN_REQUIRED" });
+    return canonical;
+  };
+  await f.read(id);
+  assert.deepEqual(f.reads, [
+    { orderId: id, source: "seller_browser" },
+    { orderId: id, source: undefined },
+  ]);
+});
+for (const code of [
+  "VERIFICATION_REQUIRED",
+  "WRONG_SELLER",
+  "WORKER_OFFLINE",
+  "SELLER_UI_UNAVAILABLE",
+]) {
+  test(
+    "proof reader does not hide " + code + " behind the main login",
+    async () => {
+      const f = readerFixture("ready");
+      f.mp.g2gOrder = async (orderId, opts) => {
+        f.reads.push({ orderId, source: opts?.source });
+        throw Object.assign(Error(code), { code });
+      };
+      await assert.rejects(f.read(id), { code });
+      assert.equal(f.reads.length, 1);
+    },
+  );
+}
+test("failed browser status and failed main reads are propagated without repeated fallback", async () => {
+  const a = readerFixture();
+  a.client.status = async () => {
+    throw Error("status failed");
+  };
+  await assert.rejects(a.read(id), /status failed/);
+  assert.equal(a.reads.length, 0);
+  const b = readerFixture();
+  b.mp.g2gOrder = async () => {
+    b.reads.push(1);
+    throw Error("main read failed");
+  };
+  await assert.rejects(b.read(id), /main read failed/);
+  assert.equal(b.reads.length, 1);
+});
+test("manual screenshot intake/list succeeds through main login while the window is signed out", async (t) => {
+  const f = readerFixture(),
+    { call } = await harness(t, f.read);
+  const png = Buffer.from("89504e470d0a1a0a0000000d4948445254657374", "hex");
+  const form = new FormData();
+  form.append("media", new Blob([png]), "original.png");
+  assert.deepEqual((await call("", "POST", form)).body, {
+    success: true,
+    data: { state: "queued" },
+  });
+  const listed = await call("", "GET");
+  assert.equal(listed.status, 200);
+  assert.equal(listed.body.data.length, 1);
+  assert.ok(f.reads.every((r) => r.source === undefined));
+});
+test("signed-out fallback still refuses a different order before staging a screenshot", async (t) => {
+  const f = readerFixture(),
+    { call, store } = await harness(t, f.read);
+  const form = new FormData();
+  form.append("media", new Blob([Buffer.alloc(16)]), "original.png");
+  assert.equal((await call("", "POST", form, {}, other)).status, 409);
+  assert.deepEqual(await store.list(bind(canonical)), []);
 });
