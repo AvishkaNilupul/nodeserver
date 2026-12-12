@@ -43,6 +43,8 @@ function createRouter({ Model = Run, Automation = Schedule, workerKey = () => pr
   const runtimes = new Map();
   const heartbeatSaved = new Map();
   const online = (account) => seen.has(account) && now() - seen.get(account) < ONLINE_MS;
+  const retired = (account) => typeof account === "string" && SLOT.test(account) &&
+    Automation.exists({ account, retiredAt: { $ne: null } });
   const fresh = (account) => {
     const catalog = catalogs.get(account);
     return catalog && now() - catalog.updatedAt < CATALOG_MS ? catalog : null;
@@ -135,16 +137,18 @@ function createRouter({ Model = Run, Automation = Schedule, workerKey = () => pr
       Model.find({ active: true }).sort({ createdAt: -1 }).lean(),
       Model.find({ state: "completed", code: { $exists: true } })
         .select("account campaign task eventName duration updatedAt").sort({ updatedAt: -1 }).limit(200).lean(),
-      Automation.find({}).select("account enabled nextScanAt lastScanAt lastResult lastApiRoute lastHeartbeatAt runtime lastCatalog credentialsSavedAt setupState setupSerial setupHandle setupReason setupLog -_id").lean(),
+      Automation.find({}).select("account enabled retiredAt nextScanAt lastScanAt lastResult lastApiRoute lastHeartbeatAt runtime lastCatalog credentialsSavedAt setupState setupSerial setupHandle setupReason setupLog -_id").lean(),
       Model.aggregate(summaryPipeline(now())),
     ]);
     const runs = [...new Map([...active, ...history].map((run) => [String(run._id), run])).values()];
     const scheduled = new Map(schedules.map((schedule) => [schedule.account, schedule]));
     const stats = new Map(statistics.map(({ _id, ...values }) => [_id, values]));
     const accounts = [];
+    const retiredAccounts = schedules.filter((schedule) => schedule.retiredAt).map((schedule) => schedule.account).sort();
     for (const account of new Set([...seen.keys(), ...scheduled.keys(), ...stats.keys()])) {
       const scan = scans.get(account);
       const record = scheduled.get(account) || {};
+      if (record.retiredAt) continue;
       const { credentialsSavedAt, setupState, setupSerial, setupHandle, setupReason, setupLog,
         runtime, lastHeartbeatAt, lastCatalog, ...schedule } = record;
       const feed = upcomingFeeds.get(account);
@@ -162,7 +166,7 @@ function createRouter({ Model = Run, Automation = Schedule, workerKey = () => pr
       claimed24h: result.claimed24h + row.claimed24h, review: result.review + row.review,
       lastClaimAt: row.lastClaimAt && (!result.lastClaimAt || row.lastClaimAt > result.lastClaimAt) ? row.lastClaimAt : result.lastClaimAt,
     }), { codes: 0, claimed24h: 0, review: 0, lastClaimAt: null });
-    res.json({ accounts, runs, codes, codeCount: totals.codes, totals, hosts: groupHosts(accounts),
+    res.json({ accounts, retiredAccounts, runs, codes, codeCount: totals.codes, totals, hosts: groupHosts(accounts),
       serverTime: now(), setupOnline: setupOnline(), autoScanMinutes: AUTO_SCAN_MS / 60_000 });
   }));
   router.get("/api/tiktok-farm/inventory", ...admin, wrap(async (req, res) => {
@@ -186,13 +190,14 @@ function createRouter({ Model = Run, Automation = Schedule, workerKey = () => pr
     if (!SLOT.test(account) || !credential) {
       return res.status(400).json({ error: "Enter a valid account slot, username, and password" });
     }
+    if (await retired(account)) return res.status(409).json({ error: "This account slot is retired" });
     await Automation.init();
     const setup = await Automation.findOne({ account }).select("setupTarget setupState +sessionPacket").lean();
     if (setup?.setupTarget === "phone" && (setup.sessionPacket ||
         ["booting", "installing", "signing-in", "verifying", "capturing", "registering", "transferring", "phone-check"].includes(setup.setupState)))
       return res.status(409).json({ error: "Wait for the current account setup before changing its login" });
     const credentials = encrypt(JSON.stringify(credential));
-    await Automation.updateOne({ account }, {
+    await Automation.updateOne({ account, retiredAt: null }, {
       $set: { credentials, credentialsSavedAt: new Date(now()) },
     }, { upsert: true });
     res.json({ ok: true });
@@ -206,6 +211,7 @@ function createRouter({ Model = Run, Automation = Schedule, workerKey = () => pr
     res.json(JSON.parse(credential));
   }));
   async function enqueue(account, event, batch, automatic = false) {
+    if (await retired(account)) return { account, queued: false, reason: "Account retired" };
     const { campaign, room, task, name, duration, anchor } = event;
     const target = { account, campaign, task };
     const metadata = name ? { eventName: name, duration, anchor } : {};
@@ -257,6 +263,7 @@ function createRouter({ Model = Run, Automation = Schedule, workerKey = () => pr
   }
 
   async function createScan(account, { auto, batch, scheduleToken, retrySoon }) {
+    if (await retired(account)) return { account, reason: "Account retired" };
     if (scans.get(account)?.expiresAt > now()) return { account, reason: "Scan already running" };
     if (await Model.exists({ account, active: true })) return { account, reason: "Worker busy" };
     // The seed only prompts a fresh authenticated discovery request.
@@ -273,7 +280,7 @@ function createRouter({ Model = Run, Automation = Schedule, workerKey = () => pr
 
   async function scheduleScan(account) {
     if (scans.get(account)?.expiresAt > now()) return;
-    const due = { account, enabled: true, nextScanAt: { $lte: new Date(now()) } };
+    const due = { account, retiredAt: null, enabled: true, nextScanAt: { $lte: new Date(now()) } };
     if (!await Automation.exists(due)) return;
     await sweep(account);
     if (await Model.exists({ account, active: true })) return;
@@ -296,11 +303,12 @@ function createRouter({ Model = Run, Automation = Schedule, workerKey = () => pr
     }
     await Automation.init();
     const results = await Promise.all(accounts.map(async (account) => {
+      if (enabled && await retired(account)) return { account, reason: "Account retired" };
       if (enabled && (!online(account) || !capabilities.has(account))) {
         return { account, reason: "Scanner unavailable" };
       }
       if (enabled) {
-        await Automation.updateOne({ account }, [{
+        await Automation.updateOne({ account, retiredAt: null }, [{
           $set: { enabled: true, nextScanAt: { $cond: ["$enabled", "$nextScanAt", new Date(now())] } },
         }], { upsert: true, updatePipeline: true });
       } else {
@@ -377,6 +385,9 @@ function createRouter({ Model = Run, Automation = Schedule, workerKey = () => pr
         (jobId !== undefined && (typeof jobId !== "string" || !OBJECT_ID.test(jobId)))) {
       return res.status(400).json({ error: "Invalid account slot or run ID" });
     }
+    // Retired slots remain reserved for their history and inventory. A stale
+    // worker must not advertise presence or acquire any new work for them.
+    if (await retired(account)) return res.json({ job: null, retired: true });
     for (const [slot, lastSeen] of seen) {
       if (now() - lastSeen >= ONLINE_MS && !(scans.get(slot)?.expiresAt > now())) {
         seen.delete(slot);
@@ -421,6 +432,7 @@ function createRouter({ Model = Run, Automation = Schedule, workerKey = () => pr
   }));
   router.post("/api/tiktok-farm/worker/catalog", authenticate, jsonOnly, wrap(async (req, res) => {
     const { account, id, events, upcoming = [], campaigns = [], partial = false, error, apiRoute } = req.body || {};
+    if (await retired(account)) return res.status(409).json({ error: "Account retired" });
     const scan = scans.get(account);
     if (!scan?.sent || scan.id !== id || scan.expiresAt <= now()) {
       return res.status(409).json({ error: "Scan unavailable" });

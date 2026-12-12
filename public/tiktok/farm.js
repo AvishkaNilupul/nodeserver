@@ -141,7 +141,7 @@
   }
 
   function renderAccounts() {
-    const signature = JSON.stringify(data.accounts.map((a) => [a.account, a.online]));
+    const signature = JSON.stringify([data.accounts.map((a) => [a.account, a.online]), data.retiredAccounts]);
     if (signature !== pickerSignature) {
       pickerSignature = signature; $('#accounts').replaceChildren(); const filter = $('#codeAccount'), selectedFilter = filter.value; filter.replaceChildren(make('option', '', 'All accounts')); filter.firstChild.value = '';
       for (const worker of data.accounts) {
@@ -149,6 +149,9 @@
         input.onchange = () => { choices.set(worker.account, input.checked); controls(); renderEvents(); };
         label.append(input, worker.account); $('#accounts').append(label);
         const option = make('option', '', worker.account); option.value = worker.account; filter.append(option);
+      }
+      for (const account of data.retiredAccounts || []) {
+        const option = make('option', '', account + ' (retired)'); option.value = account; filter.append(option);
       }
       filter.value = selectedFilter;
     }
@@ -176,10 +179,10 @@
           'birthdate-required': 'TikTok needs a birthdate before login. Enter it here, or complete it in the Android window, then resume.',
           'agreement-required': 'Review the agreement in the Android window, then choose Resume setup.',
           'verification-required': 'Complete verification in the Android window on the Mac, then choose Resume setup.',
-          'phone-check-failed': 'The phone could not verify this session. Resume retries the handoff.',
+          'phone-check-failed': 'The API worker could not verify this session. Resume retries the handoff.',
         };
         detail.append(make('summary', '', 'Account setup: ' + worker.setup.state.replaceAll('-', ' ')),
-          make('p', '', messages[worker.setup.reason] || worker.setup.reason?.replaceAll('-', ' ') || 'Login → session capture → phone verification → automatic farming.'));
+          make('p', '', messages[worker.setup.reason] || worker.setup.reason?.replaceAll('-', ' ') || 'Login → session capture → API verification → automatic farming.'));
         let birthdate;
         if (birthday) {
           const label = make('label', '', 'Birthdate'); birthdate = make('input'); birthdate.type = 'date';
@@ -204,12 +207,12 @@
     }
     set('#automationHelp', 'Checks every ' + data.autoScanMinutes + ' minutes while idle, even with this page closed.');
     const form = $('#credentialsForm');
-    if (!form.elements.account.value && !form.elements.username.value) {
-      const occupied = new Set(data.accounts.map(a => a.account));
+    if ((!form.elements.account.value || data.retiredAccounts?.includes(form.elements.account.value)) && !form.elements.username.value) {
+      const occupied = new Set([...data.accounts.map(a => a.account), ...(data.retiredAccounts || [])]);
       const next = Array.from({ length: 97 }, (_, n) => 'tiktok-' + String(n + 3).padStart(2, '0')).find(slot => !occupied.has(slot));
       if (next) form.elements.account.value = next;
     }
-    set('#setupWorkerStatus', data.setupOnline ? 'Setup is online. New accounts will be added to the phone farm.' : 'Setup is offline. Start it on the Mac to add accounts; existing phone accounts continue farming.');
+    set('#setupWorkerStatus', data.setupOnline ? 'Setup is online. New accounts will be added to the API farm.' : 'Setup is offline. Start it on the Mac to add accounts; existing API accounts continue farming.');
   }
 
   function renderEvents() {
@@ -342,7 +345,7 @@
     event.preventDefault();
     if (pending.size || !data.setupOnline) return;
     let entries;
-    try { entries = window.TikTokAccountInput.plan($('#batchLogins').value, data.accounts); }
+    try { entries = window.TikTokAccountInput.plan($('#batchLogins').value, data.accounts, data.retiredAccounts); }
     catch (failure) { return error(failure.message); }
     const birthdate = event.currentTarget.elements.birthdate.value;
     event.currentTarget.reset(); pending.add('batch'); controls(); error('');

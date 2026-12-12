@@ -17,3 +17,9 @@ test('the complete batch is validated before anything can be queued', () => {
   assert.throws(() => plan(Array.from({length:21},(_,i)=>'user'+i+':pass').join('\n')), /1 and 20/);
   assert.throws(() => plan('alpha:pass',Array.from({length:97},(_,i)=>({account:'tiktok-'+String(i+3).padStart(2,'0')}))), /free account slots/);
 });
+test('retired slots remain reserved when the active account list omits them', () => {
+  const active = Array.from({length:4}, (_,n) => ({account:'tiktok-'+String(n+1).padStart(2,'0')}));
+  const retired = Array.from({length:8}, (_,n) => 'tiktok-'+String(n+5).padStart(2,'0'));
+  const result = plan('fresh:fixture-password', active, retired);
+  assert.equal(result[0].account, 'tiktok-13');
+});

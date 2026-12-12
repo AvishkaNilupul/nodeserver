@@ -46,13 +46,15 @@ function mountOnboarding(router, { Automation, Model, admin, jsonOnly, wrap, now
     if (!SETUP_SLOT.test(account) || !credential) {
       return res.status(400).json({ error: "Use a new slot from tiktok-03 to tiktok-99 and enter its login" });
     }
+    if (await Automation.exists({ account, retiredAt: { $ne: null } }))
+      return res.status(409).json({ error: "This account slot is retired" });
     if (online(account) || await Model.exists({ account })) {
       return res.status(409).json({ error: "This slot already belongs to a farm worker" });
     }
     await Automation.init();
     try {
       await Automation.updateOne({
-        account, enabled: { $ne: true }, setupState: { $exists: false },
+        account, retiredAt: null, enabled: { $ne: true }, setupState: { $exists: false },
       }, {
         $set: { credentials: encrypt(JSON.stringify(credential)), credentialsSavedAt: new Date(now()),
           setupState: "queued", setupTarget: "phone", enabled: false },
@@ -72,6 +74,7 @@ function mountOnboarding(router, { Automation, Model, admin, jsonOnly, wrap, now
     if (birthdate !== undefined && !validBirthdate(birthdate))
       return res.status(400).json({ error: "Enter a valid birthdate as YYYY-MM-DD" });
     const pending = await Automation.findOne({ account }).select("+sessionPacket +credentials").lean();
+    if (pending?.retiredAt) return res.status(409).json({ error: "This account slot is retired" });
     let credentials;
     if (birthdate !== undefined) {
       if (!pending?.credentials || pending.sessionPacket || pending.enabled ||
@@ -83,7 +86,7 @@ function mountOnboarding(router, { Automation, Model, admin, jsonOnly, wrap, now
       credentials = encrypt(JSON.stringify(credential));
     }
     const next = pending?.sessionPacket ? "transferring" : "queued";
-    const result = await Automation.updateOne({ account, enabled: false,
+    const result = await Automation.updateOne({ account, retiredAt: null, enabled: false,
       setupState: { $in: credentials ? ["queued", "attention", "failed"] : ["attention", "failed"] },
       ...(credentials && { credentials: pending.credentials, credentialsSavedAt: pending.credentialsSavedAt,
         sessionPacket: { $exists: false } }),
@@ -106,13 +109,13 @@ function mountOnboarding(router, { Automation, Model, admin, jsonOnly, wrap, now
       return res.status(400).json({ error: "Invalid setup capacity" });
     }
     seenAt = now();
-    const cleanup = cleanupCandidates.length ? (await Automation.find({ setupState: "ready", enabled: true,
+    const cleanup = cleanupCandidates.length ? (await Automation.find({ retiredAt: null, setupState: "ready", enabled: true,
       sessionInstalledAt: { $type: "date" }, sessionPacket: { $exists: false },
       $or: cleanupCandidates.map((item) => ({account:item.account,credentialsSavedAt:new Date(item.credentialVersion)})),
     }).select("account -_id").lean()).map((item) => item.account) : [];
     const lease = randomUUID();
     const record = await Automation.findOneAndUpdate({
-      setupTarget: "phone", enabled: false, setupState: { $in: ["queued", ...RUNNING] },
+      retiredAt: null, setupTarget: "phone", enabled: false, setupState: { $in: ["queued", ...RUNNING] },
       ...(!capacityAvailable && { account: { $in: activeAccounts } }),
       $or: [{ setupLeaseUntil: { $exists: false } }, { setupLeaseUntil: { $lte: new Date(now()) } }],
     }, {
@@ -123,7 +126,7 @@ function mountOnboarding(router, { Automation, Model, admin, jsonOnly, wrap, now
     const clear = decrypt(record.credentials);
     const credential = clear && parseCredential(JSON.parse(clear));
     if (!credential) {
-      await Automation.updateOne({ account: record.account, setupLease: lease }, {
+      await Automation.updateOne({ account: record.account, retiredAt: null, setupLease: lease }, {
         $set: { setupState: "failed", setupReason: "credentials-unavailable" },
         $unset: { setupLease: 1, setupLeaseUntil: 1 },
         $push: { setupLog: log("failed", "credentials-unavailable") },
@@ -144,10 +147,10 @@ function mountOnboarding(router, { Automation, Model, admin, jsonOnly, wrap, now
       return res.status(400).json({ error: "Invalid setup status" });
     }
     seenAt = now();
-    if (state === "ready") return res.status(409).json({ error: "The phone must verify this account before it is ready" });
+    if (state === "ready") return res.status(409).json({ error: "The API worker must verify this account before it is ready" });
     const ended = TERMINAL.includes(state);
     const result = await Automation.updateOne({
-      account, setupLease: lease, setupLeaseUntil: { $gt: new Date(now()) }, setupState: { $in: RUNNING },
+      account, retiredAt: null, setupLease: lease, setupLeaseUntil: { $gt: new Date(now()) }, setupState: { $in: RUNNING },
     }, {
       $set: { setupState: state, ...(serial && { setupSerial: serial }), ...(reason && { setupReason: reason }),
         ...(!ended && { setupLeaseUntil: new Date(now() + SETUP_LEASE_MS) }) },
@@ -163,18 +166,18 @@ function mountOnboarding(router, { Automation, Model, admin, jsonOnly, wrap, now
     const parsed = typeof account === "string" && SETUP_SLOT.test(account) && parsePacket(packet, account);
     if (!parsed || typeof lease !== "string" || typeof handle !== "string" || !/^@[a-zA-Z0-9_.]{1,32}$/.test(handle))
       return res.status(400).json({ error: "Invalid session handoff" });
-    const record = await Automation.findOne({ account, setupLease: lease, setupTarget: "phone",
+    const record = await Automation.findOne({ account, retiredAt: null, setupLease: lease, setupTarget: "phone",
       setupLeaseUntil: { $gt: new Date(now()) }, setupState: { $in: RUNNING }, enabled: false }).select("+sessionDigest").lean();
     // A response may have been lost after the encrypted packet was committed.
     if (!record) {
-      const saved = await Automation.findOne({ account, setupTarget: "phone", sessionDigest: parsed.digest,
+      const saved = await Automation.findOne({ account, retiredAt: null, setupTarget: "phone", sessionDigest: parsed.digest,
         setupState: { $in: ["transferring", "phone-check", "ready"] } }).lean();
       return saved ? res.json({ ok: true }) : res.status(409).json({ error: "Setup lease unavailable" });
     }
     if (record.credentialsSavedAt?.toISOString() !== credentialVersion || online(account) || await Model.exists({ account }))
       return res.status(409).json({ error: "Account changed during setup" });
     const duplicate = async () => {
-      await Automation.updateOne({ account, setupLease: lease, enabled: false }, {
+      await Automation.updateOne({ account, retiredAt: null, setupLease: lease, enabled: false }, {
         $set: { setupState: "attention", setupReason: "duplicate-account" },
         $unset: { setupLease: 1, setupLeaseUntil: 1 }, $push: { setupLog: log("attention", "duplicate-account") },
       });
@@ -184,7 +187,7 @@ function mountOnboarding(router, { Automation, Model, admin, jsonOnly, wrap, now
       { setupIdentity: handle.toLowerCase() }, { setupHandle: new RegExp("^" + handle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "$", "i") } ] }))
       return duplicate();
     try {
-      const changed = await Automation.updateOne({ account, setupLease: lease, enabled: false,
+      const changed = await Automation.updateOne({ account, retiredAt: null, setupLease: lease, enabled: false,
         credentialsSavedAt: record.credentialsSavedAt, setupLeaseUntil: { $gt: new Date(now()) } }, {
         $set: { sessionPacket: encrypt(parsed.text), sessionDigest: parsed.digest,
           setupHandle: handle, setupIdentity: handle.toLowerCase(), setupState: "transferring" },
@@ -196,7 +199,7 @@ function mountOnboarding(router, { Automation, Model, admin, jsonOnly, wrap, now
   }));
 
   router.post(PREFIX + "/worker/enrollment/poll", phoneAuth, jsonOnly, wrap(async (_req, res) => {
-    const record = await Automation.findOneAndUpdate({ setupTarget: "phone", enabled: false,
+    const record = await Automation.findOneAndUpdate({ retiredAt: null, setupTarget: "phone", enabled: false,
       setupState: { $in: ["transferring", "phone-check"] }, sessionPacket: { $type: "string" },
       $or: [{ deliveryLeaseUntil: { $exists: false } }, { deliveryLeaseUntil: { $lte: new Date(now()) } }],
     }, { $set: { setupState: "phone-check", deliveryLease: randomUUID(), deliveryLeaseUntil: new Date(now() + SETUP_LEASE_MS) } },
@@ -213,9 +216,9 @@ function mountOnboarding(router, { Automation, Model, admin, jsonOnly, wrap, now
     if (typeof account !== "string" || !SETUP_SLOT.test(account) || typeof lease !== "string" ||
         typeof digest !== "string" || !/^[a-f0-9]{64}$/.test(digest) || typeof ok !== "boolean")
       return res.status(400).json({ error: "Invalid enrollment status" });
-    if (ok && await Automation.exists({ account, setupState: "ready", sessionDigest: digest, deliveryLease: lease }))
+    if (ok && await Automation.exists({ account, retiredAt: null, setupState: "ready", sessionDigest: digest, deliveryLease: lease }))
       return res.json({ ok: true });
-    const changed = await Automation.updateOne({ account, setupState: "phone-check", enabled: false,
+    const changed = await Automation.updateOne({ account, retiredAt: null, setupState: "phone-check", enabled: false,
       deliveryLease: lease, sessionDigest: digest, deliveryLeaseUntil: { $gt: new Date(now()) } }, {
       $set: ok ? { setupState: "ready", enabled: true, nextScanAt: new Date(now()), sessionInstalledAt: new Date(now()) }
         : { setupState: "attention", setupReason: "phone-check-failed" },

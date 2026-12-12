@@ -3,6 +3,7 @@ const mongoose = require("mongoose");
 const schema = new mongoose.Schema({
   account: { type: String, required: true, unique: true },
   enabled: { type: Boolean, default: false },
+  retiredAt: Date,
   nextScanAt: Date,
   scanToken: String,
   lastScanAt: Date,

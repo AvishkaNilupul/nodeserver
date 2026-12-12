@@ -1,10 +1,10 @@
 (function (root) {
   'use strict';
-  function plan(text, accounts = []) {
+  function plan(text, accounts = [], retiredAccounts = []) {
     const lines = text.split(/\r?\n/).filter((line) => line.trim());
     if (!lines.length || lines.length > 20) throw new Error('Paste between 1 and 20 accounts.');
     const seen = new Set(accounts.map((a) => a.setup?.handle?.replace(/^@/, '').toLowerCase()).filter(Boolean));
-    const occupied = new Set(accounts.map((a) => a.account));
+    const occupied = new Set([...accounts.map((a) => a.account), ...retiredAccounts]);
     const free = Array.from({ length: 97 }, (_, n) => 'tiktok-' + String(n + 3).padStart(2, '0')).filter((a) => !occupied.has(a));
     if (free.length < lines.length) throw new Error('There are not enough free account slots.');
     return lines.map((line, index) => {

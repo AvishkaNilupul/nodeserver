@@ -417,3 +417,67 @@ test("dashboard keeps paused accounts, saved feeds, complete inventory and dedup
   assert.equal((await call("inventory?page=-1")).status, 400);
   assert.equal((await call("inventory", undefined, "", false)).status, 401);
 });
+
+test("retiring a live slot preserves its codes and reserves its identity without accepting new work", async (t) => {
+  process.env.CRED_SECRET = "test-only retired account encryption secret";
+  const { encrypt } = require("../utils/secretBox");
+  const mongo = await MongoMemoryServer.create();
+  t.after(async () => { await mongoose.disconnect(); await mongo.stop(); });
+  await mongoose.connect(mongo.getUri());
+  await Promise.all([Run.init(), Schedule.init()]);
+  const clock = Date.now(), key = "retired account fixture worker authentication key";
+  const setupKey = "retired account fixture setup authentication key";
+  const app = express(); app.use(express.json());
+  app.use((req, _res, next) => { if (req.headers["x-admin"]) req.session = { admin: {role:"superadmin",tfa:true} }; next(); });
+  app.use(createRouter({ workerKey: () => key, setupKey: () => setupKey, now: () => clock }));
+  const server = app.listen(0,"127.0.0.1"); await new Promise(r => server.once("listening",r));
+  t.after(() => new Promise(r => server.close(r)));
+  async function call(path, body, role="admin") {
+    const response = await fetch(`http://127.0.0.1:${server.address().port}/api/tiktok-farm/${path}`, {
+      method: body === undefined ? "GET" : "POST", headers: {"content-type":"application/json",
+        ...(role === "admin" ? {"x-admin":"1"} : {authorization:"Bearer "+(role === "setup" ? setupKey : key)})},
+      ...(body !== undefined && {body:JSON.stringify(body)}),
+    });
+    return {status:response.status,...await response.json()};
+  }
+  const account="tiktok-05", runtime={kind:"android-api",instance:"b".repeat(32),slots:1,
+    uptimeSeconds:20,rssKiB:40000,peakRssKiB:42000,supervised:true};
+  await call("worker/poll",{account,scanCapable:true,apiRoute:"mac",runtime},"worker");
+  const heartbeat=(await Schedule.findOne({account}).lean()).lastHeartbeatAt;
+  const stored=await Run.create({account,campaign:"123",room:"456",task:"789",batch:"history",
+    active:false,state:"completed",phase:"stored",code:encrypt("retained-code")});
+  const queued=await Run.create({account,campaign:"124",room:"456",task:"790",batch:"history",active:true,state:"queued"});
+  const lease="a".repeat(36),digest="b".repeat(64);
+  await Schedule.updateOne({account},{$set:{retiredAt:new Date(clock),enabled:false,setupTarget:"phone",
+    setupState:"phone-check",sessionPacket:encrypt("retired-handoff-must-not-be-delivered"),sessionDigest:digest,
+    deliveryLease:lease,deliveryLeaseUntil:new Date(clock+60_000)}});
+  const before=await Run.findById(stored.id).select("+code +codeHash").lean();
+  const poll=await call("worker/poll",{account,scanCapable:true,stockCapable:true,runtime},"worker");
+  assert.deepEqual(poll,{status:200,job:null,retired:true});
+  assert.equal(+(await Schedule.findOne({account}).lean()).lastHeartbeatAt,+heartbeat);
+  assert.equal((await Run.findById(queued.id).lean()).state,"queued");
+  const state=await call("state");
+  assert.deepEqual(state.retiredAccounts,[account]); assert.deepEqual(state.accounts,[]); assert.deepEqual(state.hosts,[]);
+  assert.equal(state.codeCount,1); assert.equal(state.totals.codes,1);
+  assert(state.codes.some(row=>row.account===account)); assert(state.runs.some(row=>String(row._id)===stored.id));
+  assert.equal((await call("inventory?account="+account)).total,1);
+  assert.equal((await call("automation",{accounts:[account],enabled:true})).results[0].reason,"Account retired");
+  assert.equal((await call("start",{accounts:[account],campaign:"125",room:"456",task:"791"})).results[0].reason,"Account retired");
+  assert.equal((await call("scan",{accounts:[account]})).results[0].reason,"Account retired");
+  const credential={username:"new.identity",password:"fixture-password"};
+  assert.equal((await call("accounts/"+account+"/credentials",{credential})).status,409);
+  assert.equal((await call("accounts/"+account+"/setup",{credential})).status,409);
+  assert.equal((await call("accounts/"+account+"/setup/resume",{})).status,409);
+  assert.equal((await call("worker/enrollment/poll",{},"worker")).job,null);
+  assert.equal((await call("worker/enrollment/update",{account,lease,digest,ok:true},"worker")).status,409);
+  await Schedule.updateOne({account},{$set:{setupState:"queued"}});
+  assert.equal((await call("worker/setup/poll",{},"setup")).job,null);
+  assert.equal((await Schedule.findOne({account}).lean()).enabled,false);
+  assert.deepEqual(await Run.findById(stored.id).select("+code +codeHash").lean(),before);
+  // A claim already authorized before retirement can still deliver its durable outbox.
+  await Run.updateOne({_id:queued.id},{$set:{state:"running",phase:"claiming",claimAuthorized:true,
+    lease,leaseUntil:new Date(clock+60_000)}});
+  assert.equal((await call("worker/update",{id:queued.id,lease,status:"completed",seconds:60,
+    code:"retired-late-outbox-code"},"worker")).status,200);
+  assert.equal((await call("inventory?account="+account)).total,2);
+});
