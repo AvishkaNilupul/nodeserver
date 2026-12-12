@@ -576,6 +576,55 @@ test("main-session proof order reads never bounce back to a signed-out browser",
   assert.strictEqual(desktop.mock.callCount(), 0);
 });
 
+test("a proof attachment cannot replay inside the request helper after a 401", async t => {
+  const { mp, calls } = loadG2G({
+    respond: call => {
+      if (call.url.endsWith("/order/upload_url"))
+        return okBody({ url: "https://example.invalid/storage", fields: { key: "proof/fixture.png" } });
+      if (call.url.endsWith("/refresh_access")) return okBody({ access_token: FRESH_TOKEN });
+      throw httpError(401, { message: "expired" });
+    },
+  });
+  const staging = t.mock.method(globalThis, "fetch", async () => ({ ok: true }));
+  await assert.rejects(mp.g2gUploadDeliveryProof("1700000000000ABC1-1", Buffer.from("fixture")), { status: 401 });
+  assert.strictEqual(staging.mock.callCount(), 1);
+  assert.strictEqual(calls.filter(c => c.url.endsWith("/delivery_proof")).length, 1);
+  assert.strictEqual(refreshCalls(calls).length, 0);
+});
+
+test("failure staging a proof before attachment leaves a safe retry", async t => {
+  const { mp, calls } = loadG2G({
+    respond: () => okBody({ url: "https://example.invalid/storage", fields: { key: "proof/fixture.png" } }),
+  });
+  t.mock.method(globalThis, "fetch", async () => { throw Error("interrupted"); });
+  await assert.rejects(mp.g2gUploadDeliveryProof("1700000000000ABC1-1", Buffer.from("fixture")),
+    { code: "PROOF_BEFORE_SUBMIT" });
+  assert.strictEqual(calls.length, 1);
+  assert.ok(calls[0].url.endsWith("/order/upload_url"));
+});
+
+test("proof attachment matches the exact staged key and refuses a seller change during staging", async t => {
+  const id = "1700000000000ABC1-1";
+  const key = "proof/fixture.png";
+  let switchSeller = false;
+  const { mp, calls, g2g } = loadG2G({
+    respond: call => call.url.endsWith("/order/upload_url")
+      ? okBody({ url: "https://example.invalid/storage", fields: { key } })
+      : okBody({ results: ["fixture.png"] }),
+  });
+  t.mock.method(globalThis, "fetch", async () => {
+    if (switchSeller) g2g().userId = "909";
+    return { ok: true };
+  });
+  const send = () => mp.g2gUploadDeliveryProof(id, Buffer.from("fixture"), { sellerId: SELLER });
+  assert.deepStrictEqual(await send(), { key, results: ["fixture.png"] });
+  assert.deepStrictEqual(calls[1].body, { upload_list: [key], seller_id: SELLER });
+  assert.ok(calls[1].url.endsWith("/order/item/" + id + "/delivery_proof"));
+  switchSeller = true;
+  await assert.rejects(send(), { code: "PROOF_BEFORE_SUBMIT" });
+  assert.strictEqual(calls.length, 3);
+});
+
 test("no uploaded proof reads as none, not as a failure", async () => {
   // A confirmed order completes with NO proof at all — verified on a real
   // completed order, whose delivery_proofs answers 404 4041. If that reads as

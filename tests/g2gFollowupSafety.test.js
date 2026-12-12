@@ -1006,3 +1006,63 @@ test("browser verification state does not switch proof work to the cookie sessio
     "./marketplaces":{g2gOrders:async opts=>{requested=opts.source;throw Object.assign(new Error("verification"),{code:"VERIFICATION_REQUIRED"})}},
   }, async g=>{const r=await g.sweepDeliveryProofs();assert.equal(requested,"seller_browser");assert.equal(r.discoveryErrors.length,1);});
 });
+
+test("an original staged before full delivery is picked up at the next signed-out sweep, once", async t => {
+  const fs = require("node:fs/promises");
+  const path = require("node:path");
+  const dir = await fs.mkdtemp(path.join(require("node:os").tmpdir(), "g2g-sweep-original-"));
+  t.after(() => fs.rm(dir, {recursive: true, force: true}));
+  const evidence = require("../utils/g2gProofEvidence");
+  const store = evidence.createStore(dir);
+  const id = "1700000000000ABC1-1";
+  const item = {
+    order_item_id: id, buyer_id: "201", seller_id: "301", offer_id: "G123",
+    order_item_status: "delivering", require_delivery_proof: true, total_uploaded_proofs: 0,
+    purchased_qty: 1, delivered_qty: 0, refunded_qty: 0,
+  };
+  const bytes = Buffer.from("89504e470d0a1a0a0000000d4948445254657374", "hex");
+  const file = path.join(dir, "fixture.png");
+  await fs.writeFile(file, bytes);
+  await store.stage(item, {path: file, size: bytes.length});
+  const listing = row([{orderId: id, messagedAt: new Date(), deliveredAt: new Date()}]);
+  let installed = true, writes = 0;
+  await harness({
+    "../models/MarketplaceListing": {findOne: async () => listing},
+    "./g2gBrowserClient": {
+      installed: () => installed,
+      status: async () => ({state: "sign_in_required"}),
+      uploadEvidence: async () => { throw Error("unexpected desktop write"); },
+    },
+    "./g2gProofEvidence": {...evidence, ...store},
+    "./marketplaces": {
+      g2gOrders: async () => [],
+      g2gSellerId: () => item.seller_id,
+      g2gOrder: async (orderId, options) => {
+        assert.equal(orderId, id);
+        assert.notEqual(options?.source, "seller_browser");
+        return {...item};
+      },
+      g2gUploadDeliveryProof: async (orderId, original) => {
+        assert.equal(orderId, id);
+        assert.deepEqual(original, bytes);
+        writes++;
+        item.total_uploaded_proofs++;
+      },
+    },
+  }, async g => {
+    const sweep = minutes => g.sweepDeliveryProofs({now: 1_000 + minutes * 60_000});
+    assert.equal((await sweep(0)).checked, 1);
+    assert.equal(writes, 0);
+    item.delivered_qty = 1;
+    installed = false;
+    assert.equal((await sweep(10)).deferred, "WORKER_OFFLINE");
+    const ref = evidence.bind(item);
+    assert.equal((await store.list(ref))[0].state, "queued");
+    installed = true;
+    assert.equal((await sweep(20)).uploaded, 1);
+    assert.equal((await store.list(ref))[0].state, "uploaded");
+    assert.equal((await sweep(30)).uploaded, 0);
+    assert.deepEqual(await store.pendingOrderIds(), []);
+    assert.equal(writes, 1);
+  });
+});

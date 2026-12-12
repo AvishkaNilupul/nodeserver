@@ -2541,7 +2541,9 @@ async function sweepDeliveryProofs({ now = Date.now() } = {}) {
   for (const id of stagedIds) {
     if (!proofCandidates.has(id)) proofCandidates.set(id, {orderItemId:id,source:browserSource});
     const previous = proofState.get(id);
-    if (previous?.done || previous?.awaitingMedia) proofState.delete(id);
+    // A staged original can become eligible between ticks. Re-check its
+    // quantity on the next sweep without clearing any failed-upload backoff.
+    if (previous?.done || previous?.awaitingMedia || previous?.awaitingDelivery) proofState.delete(id);
   }
   for (const o of [...proofCandidates.values()]) {
     if (
@@ -2575,7 +2577,11 @@ async function sweepDeliveryProofs({ now = Date.now() } = {}) {
         quantities.delivered < quantities.target
       ) {
         proofCandidates.delete(id);
-        proofState.set(id, { nextAt: now + PROOF_RETRY_BASE_MS });
+        proofState.set(id, {
+          nextAt: now + PROOF_RETRY_BASE_MS,
+          awaitingDelivery: item.order_item_status === "delivering" &&
+            quantities.target > 0 && quantities.delivered < quantities.target,
+        });
         continue;
       }
       const needed =
@@ -2652,6 +2658,12 @@ async function sweepDeliveryProofs({ now = Date.now() } = {}) {
       }
       if (dryRun) {
         out.wouldUpload++;
+        continue;
+      }
+      // A missing worker socket isn't a signed-out session. Don't create a
+      // durable sending claim for a file we already know cannot be dispatched.
+      if (proofClient === browser && stagedIds.has(id) && !browser.installed?.()) {
+        out.deferred = "WORKER_OFFLINE";
         continue;
       }
       const receipt = await evidenceStore.submitOriginals(item, proofClient, {maxUploads: PROOF_MAX_UPLOADS - out.uploaded - out.failed});

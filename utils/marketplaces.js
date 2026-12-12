@@ -4569,9 +4569,7 @@ async function g2gDeliveries(orderItemId) {
 //   3. POST /order/item/<id>/delivery_proof { upload_list: [key], seller_id }.
 // G2G holds an order's income until a proof is uploaded: its order item says
 // require_delivery_proof_to_credit_income. `png` is the image bytes (Buffer).
-// Returns { key, results }; throws when any step fails or G2G does not list the
-// file as accepted.
-async function g2gUploadDeliveryProof(orderItemId, png, { fileName, contentType = "image/png" } = {}) {
+async function g2gStageDeliveryProof(orderItemId, png, { fileName, contentType = "image/png" } = {}) {
   if (!orderItemId) throw new Error("G2G order_item_id is required");
   if (!png || !png.length) throw new Error("G2G delivery proof: no image");
   const name = fileName || "delivery-proof-" + String(orderItemId).replace(/[^A-Za-z0-9_-]/g, "") + ".png";
@@ -4601,20 +4599,44 @@ async function g2gUploadDeliveryProof(orderItemId, png, { fileName, contentType 
     const txt = await res.text().catch(() => "");
     throw new Error("G2G proof upload failed (HTTP " + res.status + "): " + String(txt).slice(0, 200));
   }
-  const p = await g2gRequest(
-    "post",
-    "/order/item/" + encodeURIComponent(orderItemId) + "/delivery_proof",
-    { body: { upload_list: [fields.key], seller_id: g2gSellerId() }, what: "G2G delivery proof" },
-  );
+  return fields.key;
+}
+
+async function g2gUploadDeliveryProof(orderItemId, bytes, options) {
+  // Staging alone cannot attach a file to an order. Once attachment starts,
+  // only the proof journal may decide whether another attempt is safe.
+  let key, p, dispatched = false;
+  try {
+    const seller = g2gSellerId();
+    if (options?.sellerId != null && String(options.sellerId) !== seller)
+      throw new Error("G2G proof seller changed before staging");
+    key = await g2gStageDeliveryProof(orderItemId, bytes, options);
+    p = await g2gRequest(
+      "post",
+      "/order/item/" + encodeURIComponent(orderItemId) + "/delivery_proof",
+      {
+        body: { upload_list: [key], seller_id: seller },
+        what: "G2G delivery proof",
+        __retried: true,
+        onSend: () => {
+          if (g2gSellerId() !== seller) throw new Error("G2G proof seller changed during staging");
+          dispatched = true;
+        },
+      },
+    );
+  } catch (error) {
+    if (dispatched) throw error;
+    throw Object.assign(new Error("G2G proof could not be staged"), { code: "PROOF_BEFORE_SUBMIT" });
+  }
   const results = (p && p.results) || [];
   // G2G answers with the stored file's NAME, not the upload key: the key
   // "delivery_proof/<uuid>.png" comes back as "<uuid>.png" (seen live on
   // 2026-10-01 — every proof was accepted and still reported as refused).
-  const base = String(fields.key).split("/").pop();
-  if (!results.some((r) => r === fields.key || r === base)) {
+  const base = String(key).split("/").pop();
+  if (!results.some((r) => r === key || r === base)) {
     throw new Error("G2G delivery proof: the uploaded file was not accepted (" + JSON.stringify(results).slice(0, 120) + ")");
   }
-  return { key: fields.key, results };
+  return { key, results };
 }
 
 // Proof of delivery. G2G only holds payment when a buyer does NOT confirm or
