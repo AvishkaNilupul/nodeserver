@@ -85,7 +85,7 @@ async function main() {
    const Account=require(path.join(root,'models/EpicAccount'));
    const region=require(path.join(root,'utils/epicRegion'));
    const accounts=await Account.find({sold:{$ne:true}}).select('library accountDetails autoClaimLog status').lean();
-   const blocked=region.blockedCountries(accounts);let owned=0,regionBlocked=0,unverified=0;
+   const blocked=await region.loadBlockedCountries(Account);let owned=0,regionBlocked=0,unverified=0;
    for(const a of accounts) {
     if(a.library?.some(g=>g.namespace===state.targetNamespace))owned++;
     else if(region.regionBlock(a,{offerId:state.targetOfferId},blocked))regionBlocked++;
