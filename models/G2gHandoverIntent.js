@@ -10,6 +10,11 @@ const schema = new mongoose.Schema(
     transport: { type: String, enum: ["legacy", "browser"], required: true },
     legacySubmitted: { type: Boolean, default: false },
     confirmed: { type: Boolean, default: false },
+    lastSendOutcome: { type: String, default: "" },
+    domainRejectedTextHash: { type: String, default: "" },
+    domainNoticeAt: { type: Date, default: null },
+    domainRepreparedFrom: { type: String, default: "" },
+    domainRepreparedTo: { type: String, default: "" },
   },
   { versionKey: false },
 );

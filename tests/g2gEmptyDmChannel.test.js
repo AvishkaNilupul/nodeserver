@@ -189,7 +189,7 @@ test("REGRESSION: the send waits for SendBird's acknowledgement", async () => {
   );
   assert.match(
     CHAT,
-    /const sent = await sendAndWait\(channel, \{ message: body \}\);/,
+    /const sent = await sendAndWait\(channel, \{ message: body \}\)/,
   );
   assert.doesNotMatch(CHAT, /=\s*await channel\.sendUserMessage\(/);
 });

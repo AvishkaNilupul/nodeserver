@@ -107,25 +107,41 @@ function farmMessage(creds, { game, days }, { until = null } = {}) {
   // "automatic farming is now running" stay: utils/g2gInbox recognises our own
   // hand-over in a thread by them.
   const list = Array.isArray(creds) ? creds : [];
+  const text = require("./g2gChatText");
+  for (const c of list) {
+    text.assertNoWebAddress(c.login);
+    text.assertNoWebAddress(c.password);
+  }
   const blocks = list.map(
     (c, i) =>
-      (list.length > 1 ? "=== ACCOUNT " + (i + 1) + " of " + list.length + " ===\n" : "") +
-      "Username: " + c.login + "\nPassword: " + c.password,
+      (list.length > 1
+        ? "=== ACCOUNT " + (i + 1) + " of " + list.length + " ===\n"
+        : "") +
+      "Username: " +
+      c.login +
+      "\nPassword: " +
+      c.password,
   );
-  return (
-    "Your " + game + " Twitch Drops automatic farming is now running for " +
-    farmHandover.termWords(days) +
-    (until ? ", until " + farmHandover.dayText(until) + " (UTC)" : "") + ".\n\n" +
-    "TWITCH DROP ACCOUNT\n\n" +
-    blocks.join("\n\n") +
-    "\n\n" + farmHandover.connectFirstText(game) +
-    "\n\nThen keep it linked to your game account: our farm claims every drop " +
-    "automatically the moment it unlocks, and the rewards land on the game " +
-    "account you connected. Sign in to Twitch with it any time to see them " +
-    "arrive.\n\n" +
-    "Please do not change the password or email — it would disconnect the " +
-    "farm, and that is not covered by a refund.\n\n" +
-    "Any problem at all, message me here first and I will sort it out."
+  return text.assertNoWebAddress(
+    text.prose(
+      "Your " +
+        game +
+        " Twitch Drops automatic farming is now running for " +
+        farmHandover.termWords(days) +
+        (until ? ", until " + farmHandover.dayText(until) + " (UTC)" : "") +
+        ".\n\n" +
+        "TWITCH DROP ACCOUNT\n\n" +
+        blocks.join("\n\n") +
+        "\n\n" +
+        text.prose(farmHandover.connectFirstText(game)) +
+        "\n\nThen keep it linked to your game account: our farm claims every drop " +
+        "automatically the moment it unlocks, and the rewards land on the game " +
+        "account you connected. Sign in to Twitch with it any time to see them " +
+        "arrive.\n\n" +
+        "Please do not change the password or email — it would disconnect the " +
+        "farm, and that is not covered by a refund.\n\n" +
+        "Any problem at all, message me here first and I will sort it out.",
+    ),
   );
 }
 

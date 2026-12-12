@@ -199,13 +199,15 @@ function unitsForOrder(listing, orderId) {
   return (listing.units || []).filter((u) => u.orderId === orderId);
 }
 
-// The credential text. Reuses Eldorado's copy verbatim rather than forking it —
-// a second version of this text drifts and starts making promises the other
-// platforms do not (the "if this event is still running" hedge in particular is
-// load-bearing: a sold no-claim account keeps farming only until the operator
-// runs the spent scan).
+// Keep the shared guide's claims and timing, replacing web addresses with
+// menu paths only for G2G. Eldorado and PlayerAuctions keep their existing copy.
 function g2gDeliveryCode(login, password, opts = {}) {
-  return eld.eldoradoDeliveryCode(login, password, opts);
+  const text = require("./g2gChatText");
+  // Prose is sanitized before the original credential bytes are inserted.
+  return text
+    .prose(eld.eldoradoDeliveryCode("__G2G_LOGIN__", "__G2G_PASSWORD__", opts))
+    .replace(/__G2G_LOGIN__|__G2G_PASSWORD__/g, marker =>
+      marker === "__G2G_LOGIN__" ? String(login) : String(password));
 }
 
 // The AccountOffer behind an account listing (contract B5), or null for every
@@ -238,8 +240,18 @@ async function offerForListing(listing) {
 // `unclaimed` (a no-claim row) picks the guide for drops that are still
 // unclaimed — connect first, then claim (eldoradoUnclaimedGuide).
 function deliveryBlock(c, offer, opts = {}) {
+  if (opts.previousText)
+    return offer
+      ? require("./suppliedStock").deliveryText(c, offer)
+      : eld.eldoradoDeliveryCode(c.login, c.password, opts);
   if (!offer) return g2gDeliveryCode(c.login, c.password, opts);
-  return require("./suppliedStock").deliveryText(c, offer);
+  // Strip addresses from the template before inserting any credential.
+  const text = require("./g2gChatText");
+  const template = text.prose(offer.deliveryTemplate);
+  return require("./suppliedStock").deliveryText(c, {
+    ...offer,
+    deliveryTemplate: template,
+  });
 }
 
 // Put stock back. Archive and no-claim stock is released by BotAccount id
@@ -387,6 +399,7 @@ function deliveryMessages(
     maxChars = chat.MAX_MESSAGE_CHARS || 5000,
     offset = 0,
     total = offset + blocks.length,
+    previousText = false,
   } = {},
 ) {
   const limit = Math.min(maxChars, chat.MAX_MESSAGE_CHARS || 5000);
@@ -410,6 +423,9 @@ function deliveryMessages(
           },
         ],
   );
+  if (!previousText)
+    for (const part of parts)
+      require("./g2gChatText").assertNoWebAddress(part.text);
   if (parts.some((part) => part.text.length > limit))
     throw new Error(
       "G2G delivery: an individual account handover exceeds the message limit",
@@ -417,7 +433,12 @@ function deliveryMessages(
   return parts;
 }
 
-async function plannedMessages(listing, order, blocks, { maxChars, resume = false } = {}) {
+async function plannedMessages(
+  listing,
+  order,
+  blocks,
+  { maxChars, resume = false, previousBlocks } = {},
+) {
   const units = unitsForOrder(listing, order.orderItemId);
   assertDistinctLogins(units);
   if (units.length !== blocks.length)
@@ -438,6 +459,13 @@ async function plannedMessages(listing, order, blocks, { maxChars, resume = fals
     blocks.map((b, i) => (units[i].messagedAt ? null : b)),
     { maxChars, offset, total },
   );
+  const previousParts = previousBlocks
+    ? deliveryMessages(
+        order,
+        previousBlocks.map((b, i) => (units[i].messagedAt ? null : b)),
+        { maxChars, offset, total, previousText: true },
+      )
+    : [];
   let changed = false;
   for (const part of parts) {
     const u = units[part.indexes[0]];
@@ -445,6 +473,26 @@ async function plannedMessages(listing, order, blocks, { maxChars, resume = fals
       .createHash("sha256")
       .update(part.text)
       .digest("hex");
+    if (
+      u.g2gHandoverHash &&
+      u.g2gHandoverHash !== hash &&
+      resume &&
+      !u.messagedAt &&
+      !u.g2gOperatorNotifiedAt &&
+      u.g2gHandoverVersion === 2 &&
+      u.g2gHandoverOrdinal === part.ordinal &&
+      u.g2gHandoverTotal === part.total
+    ) {
+      await require("./g2gHandoverTransport").reprepareDomainRefusedMessage(
+        order,
+        "unit-" + part.ordinal,
+        u.g2gHandoverHash,
+        previousParts.find((p) => p.ordinal === part.ordinal)?.text,
+        part.text,
+      );
+      u.g2gHandoverHash = hash;
+      changed = true;
+    }
     if (
       u.g2gHandoverHash &&
       (u.g2gHandoverHash !== hash ||
@@ -456,7 +504,10 @@ async function plannedMessages(listing, order, blocks, { maxChars, resume = fals
         "G2G handover changed after preparation; operator review required",
       );
     if (!u.g2gHandoverHash) {
-      u.g2gHandoverVersion = !resume && require("./g2gHandoverTransport").serviceConfigured(order) ? 2 : 1;
+      u.g2gHandoverVersion =
+        !resume && require("./g2gHandoverTransport").serviceConfigured(order)
+          ? 2
+          : 1;
       u.g2gHandoverOrdinal = part.ordinal;
       u.g2gHandoverTotal = part.total;
       u.g2gHandoverHash = hash;
@@ -472,8 +523,16 @@ async function plannedMessages(listing, order, blocks, { maxChars, resume = fals
   return { units, parts };
 }
 
-async function sendDeliveryMessages(listing, order, blocks, { resume = false, prepare = false } = {}) {
-  const { units, parts } = await plannedMessages(listing, order, blocks, { resume });
+async function sendDeliveryMessages(
+  listing,
+  order,
+  blocks,
+  { resume = false, prepare = false, previousBlocks } = {},
+) {
+  const { units, parts } = await plannedMessages(listing, order, blocks, {
+    resume,
+    previousBlocks,
+  });
   if (prepare) await require("./g2gOrderGuard").prepareDelivery(mp, order);
   for (const part of parts) {
     const u = units[part.indexes[0]];
@@ -990,7 +1049,21 @@ async function deliverOrder(order, { dryRun }) {
 
         // Throws unless the message is verifiably IN the channel, so the stamp
         // below can only ever follow a delivery that really happened.
-        await sendDeliveryMessages(listing, order, retryBlocks, { resume: true, prepare: true });
+        const previousPending = retryCreds.map((c) =>
+          deliveryBlock(c, retryOffer, {
+            unclaimed: !!listing.noclaimStock,
+            previousText: true,
+          }),
+        );
+        let previousIndex = 0;
+        const previousBlocks = mine.map((u) =>
+          u.messagedAt ? null : previousPending[previousIndex++],
+        );
+        await sendDeliveryMessages(listing, order, retryBlocks, {
+          resume: true,
+          prepare: true,
+          previousBlocks,
+        });
         await markNoclaimSold(listing, order, mine);
         return await confirmOnG2g(
           listing,
@@ -2674,6 +2747,7 @@ module.exports = {
   G2G_CLAIM_TAG,
   start,
   g2gDeliveryCode,
+  deliveryBlock,
   buildMessage,
   deliveryMessages,
   sendDeliveryMessages,
