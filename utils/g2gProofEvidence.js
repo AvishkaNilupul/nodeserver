@@ -215,6 +215,18 @@ function createStore(
     return { state: existing.state, sha256 };
   }
 
+  // Operator holds live outside the checkout and survive restarts. A marker
+  // is named for the complete item ID, including its line-item suffix.
+  async function heldOrderIds() {
+    try {
+      const names = await fs.readdir(path.join(base, "holds"));
+      return new Set(names.map(name => name.toUpperCase()));
+    } catch (e) {
+      if (e.code === "ENOENT") return new Set();
+      throw e;
+    }
+  }
+
   async function pendingOrderIds() {
     await chunks.expire();
     try {
@@ -486,6 +498,7 @@ function createStore(
   return {
     temp,
     stage,
+    heldOrderIds,
     pendingOrderIds,
     submitOriginals,
     list,

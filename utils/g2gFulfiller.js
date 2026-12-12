@@ -1679,8 +1679,13 @@ async function deliverPendingOrders() {
     console.error(error.message);
     await intakeWatch("failed", "G2G", error, { partial: true });
   } else await intakeWatch("ok", "G2G");
+  const held = await require("./g2gProofEvidence").heldOrderIds();
   const results = [];
   for (const order of orders) {
+    if (held.has(String(order.orderItemId).toUpperCase())) {
+      results.push({ orderId: order.orderItemId, skipped: "operator hold" });
+      continue;
+    }
     let r;
     try {
       Object.assign(order, await readFreshOrder(order));
@@ -2535,6 +2540,7 @@ async function sweepDeliveryProofs({ now = Date.now() } = {}) {
     } else if (discoveryComplete) proofDiscoveryFailures.delete(status);
   }
   const evidenceStore = require("./g2gProofEvidence");
+  const held = await evidenceStore.heldOrderIds();
   const stagedIds = new Set(await evidenceStore.pendingOrderIds());
   for (const id of stagedIds) {
     if (!proofCandidates.has(id)) proofCandidates.set(id, {orderItemId:id,source:browserSource});
@@ -2551,7 +2557,7 @@ async function sweepDeliveryProofs({ now = Date.now() } = {}) {
       break;
     const id = String(o.orderItemId || "");
     // Fully delivered: awaiting the buyer, or completed.
-    if (!id) {
+    if (!id || held.has(id.toUpperCase())) {
       proofCandidates.delete(id);
       continue;
     }

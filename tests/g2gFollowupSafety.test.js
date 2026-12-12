@@ -43,6 +43,11 @@ async function harness(extra, fn) {
     },
     ...extra,
   };
+  base["./g2gProofEvidence"] = {
+    heldOrderIds: async () => new Set(),
+    pendingOrderIds: async () => [],
+    ...base["./g2gProofEvidence"],
+  };
   const map = new Map(
     Object.entries(base).map(([k, v]) => [
       Module._resolveFilename(k, {

@@ -129,6 +129,11 @@ async function harness(
     },
     ...extra,
   };
+  stocks["../utils/g2gProofEvidence"] = {
+    heldOrderIds: async () => new Set(),
+    pendingOrderIds: async () => [],
+    ...stocks["../utils/g2gProofEvidence"],
+  };
   const map = new Map(
     Object.entries(stocks).map(([name, value]) => [
       require.resolve(name),
@@ -894,5 +899,77 @@ test("a new paid order sends each account once, verifies the delivered count, th
     assert.equal((await g.sweepDeliveryProofs()).uploaded, 0);
     assert.deepEqual(steps, ["unit-1", "unit-2", "delivered", "receipt"]);
     assert.equal((await store.list(evidence.bind(item)))[0].state, "uploaded");
+  });
+});
+
+test("a private hold excludes only the specified order from delivery and proof, including staged files and restarts", async t => {
+  const fs = require("node:fs/promises");
+  const path = require("node:path");
+  const { createStore } = require("../utils/g2gProofEvidence");
+  const dir = await fs.mkdtemp(path.join(require("node:os").tmpdir(), "g2g-hold-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const held = "1700000000000ABC4-1", other = "1700000000000ABC4-2";
+  const row = { orderItemId: held, buyerId: "201", offerId: "G123" };
+  const details = {
+    seller_id: "301", buyer_id: row.buyerId, offer_id: row.offerId,
+    order_item_status: "completed", purchased_qty: 1, delivered_qty: 1,
+    refunded_qty: 0, total_uploaded_proofs: 1,
+  };
+  const store = createStore(dir);
+  await fs.mkdir(path.join(dir, "holds"));
+  await fs.writeFile(path.join(dir, "holds", held.toLowerCase()), "");
+  const file = path.join(dir, "sample.png");
+  const bytes = Buffer.from("89504e470d0a1a0a0000000d4948445254657374", "hex");
+  await fs.writeFile(file, bytes);
+  await store.stage({ ...details, order_item_id: held }, { path: file, size: bytes.length });
+  const reads = [];
+  for (let pass = 0; pass < 2; pass++) {
+    const journal = createStore(dir);
+    const orders = [row, { ...row, orderItemId: other }];
+    await harness({ extra: {
+      "../utils/g2gProofEvidence": journal,
+      "../utils/marketplaces": {
+        g2gOrderCounts: async () => ({ delivering: 2 }),
+        g2gPendingOrders: async () => orders,
+        g2gOrders: async ({ status }) => status === "completed" ? orders : [],
+        g2gOrder: async id => {
+          reads.push(id);
+          return { ...details, order_item_id: id };
+        },
+      },
+    }}, async (g, state) => {
+      const delivery = await g.deliverPendingOrders();
+      assert.equal(delivery.results[0].skipped, "operator hold");
+      const sweep = await g.sweepDeliveryProofs();
+      assert.equal(sweep.checked, 1);
+      assert.equal(sweep.already, 1);
+      assert.equal(sweep.uploaded, 0);
+      assert.deepEqual(state.sent, []);
+      assert.deepEqual(state.confirmed, []);
+      assert.deepEqual(await journal.pendingOrderIds(), [held]);
+    });
+  }
+  assert.deepEqual(reads, [other, other, other, other]);
+});
+
+test("an unreadable order hold directory stops both jobs before they can act", async t => {
+  const fs = require("node:fs/promises");
+  const path = require("node:path");
+  const { createStore } = require("../utils/g2gProofEvidence");
+  const dir = await fs.mkdtemp(path.join(require("node:os").tmpdir(), "g2g-bad-hold-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  await fs.writeFile(path.join(dir, "holds"), "");
+  await harness({ extra: {
+    "../utils/g2gProofEvidence": createStore(dir),
+    "../utils/marketplaces": {
+      g2gOrderCounts: async () => ({ delivering: 1 }),
+      g2gPendingOrders: async () => [baseOrder],
+      g2gOrders: async () => [baseOrder],
+    },
+  }}, async (g, state) => {
+    await assert.rejects(g.deliverPendingOrders(), { code: "ENOTDIR" });
+    await assert.rejects(g.sweepDeliveryProofs(), { code: "ENOTDIR" });
+    assert.deepEqual(state.sent, []);
+    assert.deepEqual(state.confirmed, []);
   });
 });
