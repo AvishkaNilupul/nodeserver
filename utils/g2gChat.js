@@ -209,11 +209,34 @@ function sdkAvailable() {
 // specifically — when it cannot, because a silent failure here means a buyer
 // paid and received nothing.
 async function sendToBuyer(buyerId, text, options = {}) {
+  require("./g2gChatText").assertNoWebAddress(text);
   const order = options.handover?.order;
-  if (!options.dryRun && order && require("./g2gHandoverTransport").serviceConfigured(order)) {
-    return require("./g2gHandoverTransport").dispatchOrderMessage(buyerId,text,options,sendLegacyMessage);
+  if (
+    !options.dryRun &&
+    order &&
+    require("./g2gHandoverTransport").serviceConfigured(order)
+  ) {
+    return require("./g2gHandoverTransport").dispatchOrderMessage(
+      buyerId,
+      text,
+      options,
+      sendLegacyMessage,
+    );
   }
-  return sendLegacyMessage(buyerId,text,options);
+  try {
+    return await sendLegacyMessage(buyerId, text, options);
+  } catch (e) {
+    if (require("./g2gChatText").isDomainFilterRefusal(e)) {
+      const notice = await require("./telegram").sendTelegram(
+        "G2G " +
+          (order ? "order " + order.orderItemId : "chat") +
+          " handover refused by the domain filter; delivery is not confirmed. Keep the reserved stock.",
+      );
+      if (!(Number(notice?.sent) > 0))
+        throw new Error("G2G domain-filter refusal; Telegram notice pending");
+    }
+    throw e;
+  }
 }
 
 async function sendLegacyMessage(buyerId, text, { dryRun, beforeSend, since } = {}) {
@@ -324,7 +347,9 @@ async function sendLegacyMessage(buyerId, text, { dryRun, beforeSend, since } = 
     // Run after connecting, opening the channel and reading history: every
     // await before this point is an opportunity for ownership to change.
     if (beforeSend) await beforeSend();
-    const sent = await sendAndWait(channel, { message: body });
+    const sent = await sendAndWait(channel, { message: body }).catch((e) => {
+      throw require("./g2gChatText").markDomainFilterRefusal(e);
+    });
 
     // sendUserMessage RESOLVING IS NOT PROOF THE BUYER GOT IT.
     //
