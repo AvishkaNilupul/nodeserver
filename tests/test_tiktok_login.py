@@ -159,6 +159,17 @@ class LoginTests(unittest.TestCase):
                     login.sign_in(device,{'username':'fixture.account','password':'fixture-pass'},Mock())
             self.assertEqual(caught.exception.reason,'verification-required');tap.assert_not_called()
 
+    def test_observed_choose_your_interests_screen_skips_without_selecting_preferences(self):
+        with tempfile.TemporaryDirectory() as directory:
+            device=Mock();device.state=Path(directory)
+            skip=node('Skip',kind='android.widget.TextView',clickable='false');profile=node('Profile')
+            screens=[[node('Choose your interests'),node('Get better video recommendations'),skip,node('Next')],
+                     [profile],[node('Edit profile'),node('@fixture.account')]]
+            with patch.object(login,'nodes',side_effect=screens),patch.object(login,'tap') as tap,patch.object(login.time,'sleep'):
+                result=login.sign_in(device,{'username':'fixture.account','password':'fixture-pass'},Mock())
+            self.assertEqual(result,'@fixture.account')
+            self.assertEqual([call.args[1] for call in tap.call_args_list],[skip,profile])
+
     def test_wrong_signed_in_identity_is_rejected(self):
         with self.assertRaises(login.LoginAttention) as caught:
             login.verified_profile([node('Edit profile'),node('@another.account')],'fixture.account')
