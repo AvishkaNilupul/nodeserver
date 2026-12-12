@@ -100,23 +100,25 @@ function mountOnboarding(router, { Automation, Model, admin, jsonOnly, wrap, now
   }));
 
   router.post(PREFIX + "/worker/setup/poll", authenticate, jsonOnly, wrap(async (req, res) => {
-    const { capacityAvailable = true, activeAccounts = [], cleanupCandidates = [] } = req.body || {};
+    const { capacityAvailable = true, activeAccounts = [], busyAccounts = [], cleanupCandidates = [] } = req.body || {};
     if (typeof capacityAvailable !== "boolean" || !Array.isArray(activeAccounts) || activeAccounts.length > 8 ||
         !activeAccounts.every((account) => typeof account === "string" && SETUP_SLOT.test(account)) ||
+        !Array.isArray(busyAccounts) || busyAccounts.length > 8 || new Set(busyAccounts).size !== busyAccounts.length ||
+        !busyAccounts.every((account) => typeof account === "string" && SETUP_SLOT.test(account)) ||
         !Array.isArray(cleanupCandidates) || cleanupCandidates.length > 20 || !cleanupCandidates.every((item) =>
           item && typeof item.account === "string" && SETUP_SLOT.test(item.account) &&
           typeof item.credentialVersion === "string" && Number.isFinite(Date.parse(item.credentialVersion)))) {
       return res.status(400).json({ error: "Invalid setup capacity" });
     }
     seenAt = now();
-    const cleanup = cleanupCandidates.length ? (await Automation.find({ retiredAt: null, setupState: "ready", enabled: true,
+    const cleanup = cleanupCandidates.length ? (await Automation.find({ retiredAt: null, account: { $nin: busyAccounts }, setupState: "ready", enabled: true,
       sessionInstalledAt: { $type: "date" }, sessionPacket: { $exists: false },
       $or: cleanupCandidates.map((item) => ({account:item.account,credentialsSavedAt:new Date(item.credentialVersion)})),
     }).select("account -_id").lean()).map((item) => item.account) : [];
     const lease = randomUUID();
     const record = await Automation.findOneAndUpdate({
       retiredAt: null, setupTarget: "phone", enabled: false, setupState: { $in: ["queued", ...RUNNING] },
-      ...(!capacityAvailable && { account: { $in: activeAccounts } }),
+      account: { $nin: busyAccounts, ...(!capacityAvailable && { $in: activeAccounts }) },
       $or: [{ setupLeaseUntil: { $exists: false } }, { setupLeaseUntil: { $lte: new Date(now()) } }],
     }, {
       $set: { setupState: "booting", setupLease: lease, setupLeaseUntil: new Date(now() + SETUP_LEASE_MS) },

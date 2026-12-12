@@ -481,3 +481,40 @@ test("retiring a live slot preserves its codes and reserves its identity without
     code:"retired-late-outbox-code"},"worker")).status,200);
   assert.equal((await call("inventory?account="+account)).total,2);
 });
+
+test("setup polling excludes busy leases and only resumes existing devices when physical capacity is full", async (t) => {
+  process.env.CRED_SECRET = "test-only parallel setup encryption secret";
+  const {encrypt}=require("../utils/secretBox");
+  const mongo=await MongoMemoryServer.create();
+  t.after(async()=>{await mongoose.disconnect();await mongo.stop();});
+  await mongoose.connect(mongo.getUri()); await Schedule.init();
+  let clock=Date.now(); const setupKey="parallel setup fixture authentication key";
+  const app=express();app.use(express.json());
+  app.use((req,_res,next)=>{if(req.headers['x-admin'])req.session={admin:{role:'superadmin',tfa:true}};next();});
+  app.use(createRouter({setupKey:()=>setupKey,now:()=>clock}));
+  const server=app.listen(0,'127.0.0.1');await new Promise(r=>server.once('listening',r));
+  t.after(()=>new Promise(r=>server.close(r)));
+  async function request(path,body,admin=false){
+    const response=await fetch(`http://127.0.0.1:${server.address().port}/api/tiktok-farm/${path}`,{
+      method:'POST',headers:{'content-type':'application/json',...(admin?{'x-admin':'1'}:{authorization:'Bearer '+setupKey})},
+      body:JSON.stringify(body)});
+    return {status:response.status,...await response.json()};
+  }
+  const slots=['tiktok-15','tiktok-16','tiktok-17'];
+  await Schedule.insertMany(slots.map((account,n)=>({account,enabled:false,setupTarget:'phone',setupState:'queued',
+    credentials:encrypt(JSON.stringify({username:'fixture.'+n,password:'fixture-password'})),credentialsSavedAt:new Date(clock+n)})));
+  const poll=body=>request('worker/setup/poll',body);
+  const first=(await poll({})).job;assert.equal(first.account,'tiktok-15');
+  clock+=6*60_000+1;
+  const second=(await poll({capacityAvailable:false,activeAccounts:slots.slice(0,2),busyAccounts:['tiktok-15']})).job;
+  assert.equal(second.account,'tiktok-16');
+  assert.equal((await Schedule.findOne({account:'tiktok-15'}).select('+setupLease').lean()).setupLease,first.lease);
+  assert.equal((await poll({capacityAvailable:false,activeAccounts:slots.slice(0,2),busyAccounts:slots.slice(0,2)})).job,null);
+  for(const busyAccounts of [null,'tiktok-15',['../invalid'],['tiktok-15','tiktok-15'],Array(9).fill('tiktok-15')])
+    assert.equal((await poll({busyAccounts})).status,400);
+  await Schedule.updateOne({account:'tiktok-15'},{$set:{setupState:'attention'},$unset:{setupLease:1,setupLeaseUntil:1}});
+  assert.equal((await request('accounts/tiktok-15/setup/resume',{},true)).status,202);
+  const resumed=(await poll({capacityAvailable:false,activeAccounts:slots.slice(0,2),busyAccounts:['tiktok-16']})).job;
+  assert.equal(resumed.account,'tiktok-15');assert.notEqual(resumed.lease,first.lease);
+  assert.equal((await Schedule.findOne({account:'tiktok-17'}).lean()).setupState,'queued');
+});

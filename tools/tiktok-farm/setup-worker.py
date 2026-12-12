@@ -9,6 +9,7 @@ import runpy
 import re
 import shutil
 import subprocess
+import threading
 import time
 
 
@@ -19,12 +20,14 @@ worker_tools = runpy.run_path(str(HERE / "mac-worker.py"))
 RUNTIME, TRACE = device_tools["RUNTIME"], device_tools["TRACE"]
 
 
-def capacity(max_running):
+def capacity(max_running, busy_accounts=()):
     pilot = runpy.run_path(str(device_tools['ROOT'] / 'tiktok_mac.py'))
     active = [name for name, row in pilot['records']().items() if pilot['is_active'](row)]
     accounts = [name.removesuffix('-managed') for name in active
                 if re.fullmatch(r'tiktok-(0[3-9]|[1-9][0-9])-managed', name)]
-    return {'capacityAvailable': len(active) < max_running and shutil.disk_usage(RUNTIME).free >= 12 * 1024**3,
+    # A leased setup reserves its device slot before its boot appears in the registry.
+    used = len(active) + len(set(busy_accounts) - set(accounts))
+    return {'capacityAvailable': used < max_running and shutil.disk_usage(RUNTIME).free >= 12 * 1024**3,
             'activeAccounts': accounts[:8]}
 
 
@@ -166,11 +169,60 @@ def setup(control, job, args):
 
 
 
+class SetupDispatcher:
+    """One controller, at most two independent account setup threads."""
+    def __init__(self, control, args):
+        self.control, self.args = control, args
+        self.threads = {}
+
+    def busy_accounts(self):
+        for account, thread in list(self.threads.items()):
+            if not thread.is_alive():
+                thread.join()
+                del self.threads[account]
+        return sorted(self.threads)
+
+    def start(self, job):
+        busy = self.busy_accounts()
+        account = job['account']
+        if account in busy or len(busy) >= self.args.max_running:
+            return False
+        thread = threading.Thread(target=self.run, args=(job,), name='setup-' + account)
+        self.threads[account] = thread
+        thread.start()
+        return True
+
+    def run(self, job):
+        try:
+            setup(self.control, job, self.args)
+        except Exception as error:
+            # Account failures must not take down another account's live setup.
+            print(f"{job['account']} setup ended ({type(error).__name__})", flush=True)
+
+    def poll(self):
+        busy = self.busy_accounts()
+        if len(busy) >= self.args.max_running:
+            return False
+        candidates = [item for item in cleanup_candidates() if item['account'] not in busy]
+        reply = self.control.post('setup/poll', {**capacity(self.args.max_running, busy),
+            'busyAccounts': busy, 'cleanupCandidates': candidates})
+        allowed = {item['account'] for item in candidates}
+        for account in reply.get('cleanup', []):
+            if account in allowed:
+                try:
+                    if device_tools['Device'](account, self.args.max_running).cleanup():
+                        print(f'{account} temporary Android files released', flush=True)
+                except (OSError, ValueError, device_tools['SetupError']):
+                    print(f'{account} temporary-file cleanup deferred', flush=True)
+        job = reply.get('job')
+        return self.start(job) if job else False
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--server", required=True)
     parser.add_argument("--key-file", type=Path, required=True)
-    parser.add_argument("--max-running", type=int, default=1, choices=range(1, 9))
+    parser.add_argument("--max-running", type=int, default=2, choices=(1, 2))
     args = parser.parse_args()
     os.umask(0o077)
     key = args.key_file.read_text().strip()
@@ -179,20 +231,10 @@ def main():
     control = worker_tools["Control"](args.server, key)
     with (RUNTIME / "setup-worker.lock").open("a") as handle:
         fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        dispatcher = SetupDispatcher(control, args)
         while True:
             try:
-                candidates = cleanup_candidates()
-                reply = control.post("setup/poll", {**capacity(args.max_running), 'cleanupCandidates': candidates})
-                allowed = {item['account'] for item in candidates}
-                for account in reply.get('cleanup', []):
-                    if account in allowed:
-                        try:
-                            if device_tools['Device'](account, args.max_running).cleanup():
-                                print(f'{account} temporary Android files released', flush=True)
-                        except (OSError, ValueError, device_tools['SetupError']):
-                            print(f'{account} temporary-file cleanup deferred', flush=True)
-                if job := reply.get("job"):
-                    setup(control, job, args)
+                dispatcher.poll()
             except (OSError, ValueError, subprocess.SubprocessError, device_tools["SetupError"], worker_tools["LeaseLost"]):
                 print("Setup control unavailable", flush=True)
                 time.sleep(12)
