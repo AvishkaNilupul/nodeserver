@@ -13,6 +13,7 @@ from pathlib import Path
 import re
 import resource
 import signal
+import sys
 import subprocess
 import threading
 import time
@@ -30,8 +31,18 @@ PROCESS_INSTANCE = uuid.uuid4().hex
 PROCESS_SLOTS = 1
 
 
-def runtime_snapshot():
+def peak_rss_kib():
+    """Darwin reports ru_maxrss in bytes; Linux/Android report KiB."""
     peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return int(peak // 1024 if sys.platform == "darwin" else peak)
+
+
+def api_route():
+    return "mac" if sys.platform == "darwin" else "phone"
+
+
+def runtime_snapshot():
+    peak = peak_rss_kib()
     try:
         status = Path('/proc/self/status').read_text()
         rss = int(re.search(r'^VmRSS:\s+(\d+)', status, re.M)[1])
@@ -154,7 +165,7 @@ class Worker:
     def status(self, phase, **fields):
         value = {'phase': phase, 'account': self.packet['account'], 'pid': os.getpid(),
                  'updatedAt': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
-                 'maxRssKiB': resource.getrusage(resource.RUSAGE_SELF).ru_maxrss, **fields}
+                 'maxRssKiB': peak_rss_kib(), **fields}
         temporary = self.state / 'status.tmp'
         temporary.write_text(json.dumps(value))
         temporary.replace(self.state / 'status.json')
@@ -292,14 +303,14 @@ def run_loop(worker, stopping):
                     if control.post('update', json.loads(pending.read_text())).get('ok') is not True:
                         raise OSError('Result storage is not acknowledged')
                     pending.unlink()
-                reply = control.post('poll', {'account': packet['account'], 'scanCapable': True, 'stockCapable': True, 'apiRoute': 'phone'})
+                reply = control.post('poll', {'account': packet['account'], 'scanCapable': True, 'stockCapable': True, 'apiRoute': api_route()})
                 if job := reply.get('job'):
                     if job.get('account') != packet['account']:
                         raise ValueError('Account mismatch')
                     process(control, job, worker.run, None, pending)
                     worker.status('job-reported', run=job['id'])
                 elif scan := reply.get('scan'):
-                    result = {'account': packet['account'], 'id': scan['id'], 'events': [], 'apiRoute': 'phone'}
+                    result = {'account': packet['account'], 'id': scan['id'], 'events': [], 'apiRoute': api_route()}
                     try:
                         result.update(worker.catalog())
                     except (OSError, ValueError, FarmError) as error:
@@ -421,7 +432,7 @@ def run_fleet(root, stopping):
                 PROCESS_SLOTS = len(threads)
                 value = {'pid': os.getpid(), 'accounts': [name for name, thread in threads.items() if thread.is_alive()],
                          'updatedAt': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
-                         'maxRssKiB': resource.getrusage(resource.RUSAGE_SELF).ru_maxrss}
+                         'maxRssKiB': peak_rss_kib()}
                 temporary = root / 'status.tmp'
                 temporary.write_text(json.dumps(value))
                 temporary.replace(root / 'status.json')

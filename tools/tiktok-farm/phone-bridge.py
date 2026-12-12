@@ -40,7 +40,7 @@ def request(req):
     read_fd, write_fd = os.pipe()
     args = ["curl", "-q", "--silent", "--compressed", "--path-as-is", "--max-time", "12", "--max-filesize", "2000000",
             "--noproxy", "*", "--request", req["method"], "--write-out", "\n%{http_code}",
-            "--config", f"/proc/self/fd/{read_fd}"]
+            "--config", f"{'/dev/fd' if sys.platform == 'darwin' else '/proc/self/fd'}/{read_fd}"]
     if req["method"] == "POST":
         args.extend(["--data-binary", "@-"])
     with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,

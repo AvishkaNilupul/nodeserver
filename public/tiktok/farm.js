@@ -126,7 +126,7 @@
     const hostBox = $('#hostDetails'); hostBox.replaceChildren();
     $('#hostBadge').replaceWith(Object.assign(badge(host?.online ? 'Connected' : host ? 'Offline' : 'Waiting', host?.online ? 'good' : 'neutral'), { id: 'hostBadge' }));
     if (host) {
-      hostBox.append(make('h3', 'host-name', 'Android host'), make('p', 'host-sub', 'Shared API worker · ' + host.accounts.length + ' accounts'));
+      hostBox.append(make('h3', 'host-name', 'API host'), make('p', 'host-sub', 'Shared API worker · ' + host.accounts.length + ' accounts'));
       const uptime = host.uptimeSeconds + (host.online ? Math.max(0, (now() - host.reportedAt) / 1000) : 0);
       const hours = Math.floor(uptime / 3600), minutes = Math.floor(uptime % 3600 / 60);
       const values = [['Memory in use', (host.rssKiB * 1024 / 1e6).toFixed(1) + ' MB'], ['Peak memory', (host.peakRssKiB * 1024 / 1e6).toFixed(1) + ' MB'], ['Worker uptime', hours ? hours + 'h ' + minutes + 'm' : minutes + ' min'], ['Crash recovery', host.supervised ? 'Supervised' : 'Not reported']];
@@ -158,7 +158,7 @@
     if (!data.accounts.length) empty(box, 'No saved accounts', 'Use saved logins below to add account details.');
     for (const worker of data.accounts) {
       const card = make('article', 'account-card'), title = make('div', 'card-title'); title.append(make('h3', '', worker.account), badge(...workerState(worker))); card.append(title);
-      card.append(make('small', '', worker.runtime?.kind === 'android-api' ? 'Android API worker' : worker.apiRoute === 'phone' ? 'Phone API route' : worker.apiRoute === 'mac' ? 'Mac worker' : 'Awaiting enrollment'));
+      card.append(make('small', '', worker.apiRoute === 'mac' ? 'Mac API worker' : worker.runtime?.kind === 'android-api' ? 'Android API worker' : worker.apiRoute === 'phone' ? 'Phone API route' : 'Awaiting enrollment'));
       const stats = make('div', 'stats-line'); for (const [value, label] of [[worker.statistics?.codes || 0, 'Codes stored'], [worker.statistics?.review || 0, 'Need review']]) { const item = make('div'); item.append(make('strong', '', value), make('small', '', label)); stats.append(item); } card.append(stats);
       card.append(make('small', '', 'Last event check · ' + date(worker.catalog?.updatedAt || worker.schedule?.lastScanAt)), make('small', '', 'Last contact · ' + date(worker.lastSeen)), make('small', '', nextCheck(worker)));
       const last = worker.schedule?.lastResult || worker.automation?.lastResult; if (last) card.append(make('p', '', last));

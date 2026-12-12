@@ -69,3 +69,33 @@ restart recovery while idle, a duplicate-launch check, and continued SOOP health
 Unit tests cover room binding, exact claim scope, lease failure, uncertain claims,
 durable recovery after a storage outage, concurrent account execution and wrong-slot rejection. A short test does not establish
 indefinite uptime or future compatibility with changed reward protocols.
+
+
+## Temporary macOS host
+
+The existing API worker also runs on macOS. Use a private Python environment with
+websocket-client, zstandard and certifi, plus Node and curl. The curl bridge uses
+macOS inherited /dev/fd descriptors; request headers remain off command arguments.
+The worker normalizes Darwin peak-memory bytes to KiB and reports the mac API route.
+The existing android-api telemetry discriminator is retained for compatibility
+with the deployed dashboard parser; it identifies the legacy wire schema.
+
+Before moving, pause the existing dashboard schedules and verify there is no active
+run, pending-result outbox or enrollment acknowledgment. Stop/disable the old phone
+worker with its dedicated disabled marker. Copy the complete accounts directory,
+including encrypted sessions, matching keys and known-room history, over a private
+channel. Verify every copied session/key hash. Renew expired sessions separately;
+copying state cannot restore an invalidated login. Never run both hosts together.
+
+After read-only per-account scans pass (or explicitly identify existing expired
+sessions), install the staged runtime using install-mac.py from the user's Terminal.
+It refuses an existing destination or service, takes the source fleet lock while
+copying, installs dependencies from a supplied wheel directory and bootstraps a
+user launchd service. run-mac.sh holds the Mac awake on mains power and uses certifi.
+The Mac must be on, online and logged in for farming. All secrets remain outside Git.
+The service uses the worker's existing fleet and per-account singleton locks.
+
+Verify fresh controller heartbeats, API route, a safe idle restart and a supported
+fresh reward when available before declaring the migration complete. Preserve
+inventory and pending/uncertain claim records through any rollback. Do not resume
+the old phone until the Mac worker is stopped and state changes are reconciled.
