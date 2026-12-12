@@ -1,10 +1,12 @@
 const express = require("express");
 const fs = require("node:fs/promises");
+const { setTimeout: delay } = require("node:timers/promises");
 const multer = require("multer");
 const { CHUNK_SIZE } = require("../utils/g2gEvidenceChunks");
 const evidence = require("../utils/g2gProofEvidence");
 const { requireSuperadmin } = require("../middleware/auth");
 const browser = require("../utils/g2gBrowserClient");
+const { projectOrder, fail } = require("../utils/g2gBrowserDetail");
 
 const { QUEUES, ITEM_ID } = browser;
 const states = new Set(["ready", "sign_in_required", "verification_required", "wrong_seller", "unverified_seller", "unavailable"]);
@@ -25,6 +27,7 @@ const errors = new Map([
   ["PROOF_REQUIRED_FIELDS", [409, "G2G has not confirmed this order is eligible for delivery proof."]],
   ["INVALID_ORDER", [400, "Enter a valid G2G order item ID."]],
   ["SIGN_IN_REQUIRED", [409, "Sign in to G2G on the private seller desktop."]],
+  ["MAIN_SESSION_UNAVAILABLE", [503, "Could not read the order through the saved G2G login. Check the saved session and try again."]],
   ["VERIFICATION_REQUIRED", [409, "Complete G2G verification on the private seller desktop."]],
   ["WRONG_SELLER", [409, "Sign in with the configured seller on the private seller desktop."]],
   ["UNVERIFIED_SELLER", [409, "Open the configured seller account on the private seller desktop and check again."]],
@@ -85,32 +88,52 @@ function desktopRequest(req, res, next) {
   return sameOrigin(req,res,next);
 }
 
-async function readEvidenceOrder(
-  id,
-  client = browser,
-  mp = require("../utils/marketplaces"),
-) {
-  let source;
-  if (client.installed?.()) {
-    const status = await client.status();
-    if (status.state !== "sign_in_required") source = "seller_browser";
+// The dashboard lookup and proof endpoints must make the same decision.
+// Only explicit sign-out is a fallback signal, including a race after status.
+async function readWithSellerLogin(client, readDesktop, readMain) {
+  const { state } = await client.status();
+  if (state === "sign_in_required") return readMain();
+  if (state !== "ready") {
+    if (["verification_required", "wrong_seller", "unverified_seller"].includes(state))
+      throw fail(state.toUpperCase());
+    throw fail("SELLER_UI_UNAVAILABLE");
   }
-  try {
-    return await mp.g2gOrder(id, { source });
-  } catch (error) {
-    // The browser can expire between its status read and the order read.
-    // Only an explicit signed-out result permits the main-login fallback.
-    if (source !== "seller_browser" || error.code !== "SIGN_IN_REQUIRED")
-      throw error;
-    return mp.g2gOrder(id);
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await readDesktop();
+    } catch (error) {
+      if (error.code === "SIGN_IN_REQUIRED") return readMain();
+      // The worker may still be closing its status tab after replying.
+      // Retry only the read, once, on the same desktop.
+      if (attempt || error.code !== "WORKER_BUSY") throw error;
+      await delay(200);
+    }
   }
 }
 
-function createRouter(
-  client = browser,
-  store = evidence,
-  readOrder = id => readEvidenceOrder(id, client),
-) {
+async function mainOrder(id, mp = require("../utils/marketplaces")) {
+  const seller = String(mp.g2gSellerId());
+  if (!/^\d{1,20}$/.test(seller)) throw fail("UNVERIFIED_SELLER");
+  let item;
+  try {
+    item = await mp.g2gOrder(id, { source: "main_session" });
+  } catch (error) {
+    if (error.status === 404) throw fail("ORDER_NOT_FOUND");
+    if (error.status === 401 || error.status === 440) throw fail("MAIN_SESSION_UNAVAILABLE");
+    throw error;
+  }
+  if (String(item?.seller_id) !== seller) throw fail("WRONG_SELLER");
+  if (item.order_item_id !== id) throw fail("PROOF_REQUIRED_FIELDS");
+  return { item, seller };
+}
+
+function readEvidenceOrder(id, client = browser, mp = require("../utils/marketplaces")) {
+  const readMain = async () => (await mainOrder(id, mp)).item;
+  if (!client.installed?.()) return readMain();
+  return readWithSellerLogin(client, () => mp.g2gOrder(id, { source: "seller_browser" }), readMain);
+}
+
+function createRouter(client = browser, store = evidence, mp) {
   const router = express.Router();
   router.use(requireSuperadmin, (req, res, next) => {
     res.set("Cache-Control", "no-store");
@@ -134,11 +157,15 @@ function createRouter(
   router.post("/order", async (req, res) => {
     const id = req.body?.orderItemId;
     if (typeof id !== "string" || !ITEM_ID.test(id)) return res.status(400).json({ success: false, message: errors.get("INVALID_ORDER")[1] });
-    const row = await client.detail(id);
+    const row = await readWithSellerLogin(client, () => client.detail(id), async () => {
+      const { item, seller } = await mainOrder(id, mp);
+      return { ...projectOrder(item, id, seller), source: "main_session" };
+    });
     expectResponse(row?.orderItemId === id);
     const data = { ...summary(row), offerId: field(row.offerId, "id"), serviceId: field(row.serviceId, "id"),
       sellerStatus: field(row.sellerStatus, "text"), deliveredQty: field(row.deliveredQty, "quantity"),
       refundedQty: field(row.refundedQty, "quantity"), unitPrice: field(row.unitPrice, "amount") };
+    if (row.source === "main_session") data.source = "main_session";
     res.json({ success: true, data });
   });
   router.post("/offer", async (req, res) => {
@@ -170,7 +197,7 @@ function createRouter(
 
   async function orderForEvidence(id) {
     if (!ITEM_ID.test(id)) throw Object.assign(new Error("Invalid order"),{code:"INVALID_ORDER"});
-    const item = await readOrder(id);
+    const item = await readEvidenceOrder(id, client, mp);
     if (String(item?.order_item_id) !== id) throw Object.assign(new Error("Order mismatch"),{code:"PROOF_REQUIRED_FIELDS"});
     return item;
   }

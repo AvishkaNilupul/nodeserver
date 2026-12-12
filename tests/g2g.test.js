@@ -561,6 +561,21 @@ test("pending orders are the ones still owed a delivery", async () => {
 
 /* --------------------------- 7. delivery proofs ------------------------- */
 
+test("main-session proof order reads never bounce back to a signed-out browser", async t => {
+  const browser = require("../utils/g2gBrowserClient");
+  t.mock.method(browser, "installed", () => true);
+  const desktop = t.mock.method(browser, "fulfillmentOrder", async () => {
+    throw Error("unexpected browser read");
+  });
+  const { mp, calls } = loadG2G({
+    respond: () => { throw httpError(440, { message: "session expired" }); },
+  });
+  await assert.rejects(mp.g2gOrder("1700000000000ABC1-1", { source: "main_session" }), { status: 440 });
+  assert.strictEqual(calls.length, 1);
+  assert.strictEqual(calls[0].params.seller_id, SELLER);
+  assert.strictEqual(desktop.mock.callCount(), 0);
+});
+
 test("no uploaded proof reads as none, not as a failure", async () => {
   // A confirmed order completes with NO proof at all — verified on a real
   // completed order, whose delivery_proofs answers 404 4041. If that reads as

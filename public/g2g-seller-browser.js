@@ -17,12 +17,14 @@ function mountG2gSellerBrowser(panel, api) {
   const offerForm = find("[data-browser-offer]");
   const offerResult = find("[data-browser-offer-result]");
   const offerSubmit = offerForm.querySelector("button");
-  let connected = false;
+  let desktopState = "unavailable";
   let busy = false;
+  const connected = () => desktopState === "ready";
+  const canLookup = () => connected() || desktopState === "sign_in_required";
 
   const states = {
     ready: "Connected to the G2G seller account.",
-    sign_in_required: "Sign in to G2G on the private seller desktop.",
+    sign_in_required: "Seller browser signed out. Enter the order item ID below to look up delivery proof using the saved G2G login.",
     verification_required: "Complete G2G verification on the private seller desktop.",
     wrong_seller: "Sign in with the configured seller on the private seller desktop.",
     unverified_seller: "The browser could not confirm the configured seller account.",
@@ -34,7 +36,7 @@ function mountG2gSellerBrowser(panel, api) {
     // A session can expire after the last check or while Seller Orders is loading.
     if (error.message === "The seller browser is busy. Try again shortly." ||
         error.message === "G2G could not find this seller order.") return;
-    connected = false;
+    desktopState = "unavailable";
     state.textContent = "Check the connection again before reading orders.";
   }
 
@@ -47,12 +49,14 @@ function mountG2gSellerBrowser(panel, api) {
   function controls(pending) {
     busy = pending;
     check.disabled = pending;
-    queue.disabled = pending;
-    submit.disabled = pending || !connected;
-    lookupSubmit.disabled = pending || !connected;
+    queue.disabled = pending || !connected();
+    submit.disabled = pending || !connected();
+    lookupSubmit.disabled = pending || !canLookup();
     lookup.elements.orderItemId.disabled = pending;
-    offerSubmit.disabled = pending || !connected;
+    offerSubmit.disabled = pending || !connected();
     offerForm.elements.offerId.disabled = pending;
+    for (const button of panel.querySelectorAll("button[data-order-item]"))
+      button.disabled = pending || !connected();
   }
 
   async function readStatus() {
@@ -64,10 +68,10 @@ function mountG2gSellerBrowser(panel, api) {
     lookupResult.replaceChildren();
     try {
       const { data } = await api(prefix + "/status");
-      connected = data.state === "ready";
+      desktopState = data.state;
       state.textContent = states[data.state] || states.unavailable;
     } catch (error) {
-      connected = false;
+      desktopState = "unavailable";
       state.textContent = error.message;
     } finally {
       controls(false);
@@ -76,7 +80,7 @@ function mountG2gSellerBrowser(panel, api) {
 
   form.addEventListener("submit", async event => {
     event.preventDefault();
-    if (busy || !connected) return;
+    if (busy || !connected()) return;
     controls(true);
     clearOrders();
     summary.textContent = "Reading the queue on G2G…";
@@ -136,6 +140,11 @@ function mountG2gSellerBrowser(panel, api) {
     detail.textContent = "Reading the order on G2G…";
     try {
       const { data } = await api(prefix + "/order", { method: "POST", body: { orderItemId } });
+      if (data.orderItemId !== orderItemId) throw new Error("The returned order did not match the requested item.");
+      if (data.source === "main_session") {
+        desktopState = "sign_in_required";
+        state.textContent = states.sign_in_required;
+      }
       const fields = [
         ["Order", data.orderItemId], ["Title", data.title], ["Order status", data.status], ["Seller status", data.sellerStatus], ["Offer", data.offerId],
         ["Service", data.serviceId], ["Purchased", data.purchasedQty], ["Delivered", data.deliveredQty],
@@ -144,18 +153,20 @@ function mountG2gSellerBrowser(panel, api) {
       detail.textContent = fields.filter(([, value]) => value != null).map(([label, value]) => label + " " + value).join(" · ");
       const actions = document.createElement("div");
       actions.className = "mp-actions";
-      for (const [action, label] of [["open-order", "Open in seller browser"], ["open-chat", "Open buyer chat"]]) {
-        const open = document.createElement("button");
-        open.type = "button";
-        open.className = "btn";
-        open.textContent = label;
-        open.dataset.action = action;
-        open.dataset.orderItem = data.orderItemId;
-        actions.append(open);
+      if (connected()) {
+        for (const [action, label] of [["open-order", "Open in seller browser"], ["open-chat", "Open buyer chat"]]) {
+          const open = document.createElement("button");
+          open.type = "button";
+          open.className = "btn";
+          open.textContent = label;
+          open.dataset.action = action;
+          open.dataset.orderItem = data.orderItemId;
+          actions.append(open);
+        }
+        const message = document.createElement("output");
+        message.setAttribute("role", "status");
+        actions.append(message);
       }
-      const message = document.createElement("output");
-      message.setAttribute("role", "status");
-      actions.append(message);
       if (["delivering","completed"].includes(data.status)) {
         const attach = document.createElement("form");
         const label = document.createElement("label");
@@ -177,7 +188,10 @@ function mountG2gSellerBrowser(panel, api) {
           send.disabled = true;
           try {
             const result = await queueEvidence(data.orderItemId,original,feedback);
-            feedback.textContent = ({queued:"Original evidence queued for this order.",uploaded:"This evidence was already uploaded.",
+            feedback.textContent = ({queued: data.deliveredQty < data.purchasedQty - data.refundedQty
+              ? "Proof queued. Upload waits for G2G to show full delivery."
+              : "Proof queued for the next delivery check. Use View queued evidence to confirm upload.",
+              uploaded:"This evidence was already uploaded.",
               review:"A prior upload needs review in this order’s Proof gallery."})[result.data.state] || "Check the order’s Proof gallery.";
             file.value = "";
           } catch(error) {feedback.textContent = error.message;}
@@ -242,7 +256,7 @@ function mountG2gSellerBrowser(panel, api) {
   // The queue rows and the independent item lookup use the same native desktop actions.
   panel.addEventListener("click", async event => {
     const button = event.target.closest("button[data-order-item]");
-    if (!button || busy || !connected) return;
+    if (!button || busy || !connected()) return;
     controls(true);
     button.disabled = true;
     try {
@@ -266,7 +280,7 @@ function mountG2gSellerBrowser(panel, api) {
 
   lookup.addEventListener("submit", async event => {
     event.preventDefault();
-    if (busy || !connected) return;
+    if (busy || !canLookup()) return;
     const id = lookup.elements.orderItemId.value.trim();
     if (!/^[0-9]{10,16}[A-Za-z0-9]{2,16}-[1-9][0-9]{0,5}$/.test(id)) {
       lookupResult.textContent = "Enter the full order item ID, including the item suffix.";
@@ -282,7 +296,7 @@ function mountG2gSellerBrowser(panel, api) {
   lookup.elements.orderItemId.addEventListener("input", () => lookupResult.replaceChildren());
   offerForm.addEventListener("submit", async event => {
     event.preventDefault();
-    if (busy || !connected) return;
+    if (busy || !connected()) return;
     const offerId = offerForm.elements.offerId.value.trim();
     controls(true);
     offerResult.textContent = "Reading the offer on G2G…";

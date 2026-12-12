@@ -16,11 +16,17 @@ const canonical = {
   seller_id: "301",
   offer_id: "G123",
   order_item_status: "completed",
+  offer_title: "Game item",
+  purchased_qty: "1",
+  delivered_qty: "1",
+  refunded_qty: "0",
+  unit_price: "2.55",
+  offer_currency: "USD",
   require_delivery_proof: true,
   total_uploaded_proofs: 0,
 };
 const hash = (buf) => createHash("sha256").update(buf).digest("hex");
-async function harness(t, reader) {
+async function harness(t, fixture = readerFixture()) {
   const directory = await fs.mkdtemp(
     path.join(os.tmpdir(), "g2g-proof-routes-"),
   );
@@ -38,13 +44,7 @@ async function harness(t, reader) {
     };
     next();
   });
-  const reads = [];
-  app.use(
-    createRouter({}, store, async (reqId) => {
-      reads.push(reqId);
-      return reader ? reader(reqId) : canonical;
-    }),
-  );
+  app.use(createRouter(fixture.client, store, fixture.mp));
   const server = await new Promise((resolve) => {
     const s = app.listen(0, "127.0.0.1", () => resolve(s));
   });
@@ -66,7 +66,15 @@ async function harness(t, reader) {
     const res = await fetch(url + "/evidence/" + orderId + route, request);
     return { status: res.status, body: await res.json() };
   }
-  return { store, call, reads };
+  async function lookup(orderItemId = id) {
+    const res = await fetch(url + "/order", {
+      method: "POST",
+      headers: { origin, "content-type": "application/json" },
+      body: JSON.stringify({ orderItemId }),
+    });
+    return { status: res.status, body: await res.json() };
+  }
+  return { store, call, lookup, reads: fixture.reads };
 }
 test("2FA and same-origin evidence intake verifies the canonical item and never returns file paths or contents", async (t) => {
   const { store, call, reads } = await harness(t);
@@ -211,6 +219,7 @@ function readerFixture(state = "sign_in_required") {
     },
   };
   const mp = {
+    g2gSellerId: () => canonical.seller_id,
     g2gOrder: async (orderId, options) => {
       reads.push({ orderId, source: options?.source });
       return canonical;
@@ -228,7 +237,7 @@ function readerFixture(state = "sign_in_required") {
 test("signed-out installed browser uses the main login for proof order reads", async () => {
   const f = readerFixture();
   assert.equal(await f.read(id), canonical);
-  assert.deepEqual(f.reads, [{ orderId: id, source: undefined }]);
+  assert.deepEqual(f.reads, [{ orderId: id, source: "main_session" }]);
   assert.equal(f.statusReads(), 1);
 });
 test("ready installed browser retains seller-browser proof order reads", async () => {
@@ -241,20 +250,20 @@ test("without a browser installation proof reads use the main login without a st
   f.client.installed = () => false;
   await f.read(id);
   assert.equal(f.statusReads(), 0);
-  assert.deepEqual(f.reads, [{ orderId: id, source: undefined }]);
+  assert.deepEqual(f.reads, [{ orderId: id, source: "main_session" }]);
 });
 test("sign-out between status and the order read falls back once", async () => {
   const f = readerFixture("ready");
   f.mp.g2gOrder = async (orderId, opts) => {
     f.reads.push({ orderId, source: opts?.source });
-    if (opts?.source)
+    if (opts?.source === "seller_browser")
       throw Object.assign(Error("signed out"), { code: "SIGN_IN_REQUIRED" });
     return canonical;
   };
   await f.read(id);
   assert.deepEqual(f.reads, [
     { orderId: id, source: "seller_browser" },
-    { orderId: id, source: undefined },
+    { orderId: id, source: "main_session" },
   ]);
 });
 for (const code of [
@@ -291,9 +300,16 @@ test("failed browser status and failed main reads are propagated without repeate
   await assert.rejects(b.read(id), /main read failed/);
   assert.equal(b.reads.length, 1);
 });
-test("manual screenshot intake/list succeeds through main login while the window is signed out", async (t) => {
+test("signed-out order lookup, original screenshot intake and queue review use the same seller", async (t) => {
   const f = readerFixture(),
-    { call } = await harness(t, f.read);
+    { call, lookup } = await harness(t, f);
+  const detail = await lookup();
+  assert.equal(detail.status, 200);
+  assert.deepEqual(detail.body.data, {
+    source: "main_session", orderItemId: id, title: "Game item", status: "completed",
+    offerId: "G123", serviceId: null, sellerStatus: null, purchasedQty: 1, deliveredQty: 1,
+    refundedQty: 0, currency: "USD", unitPrice: 2.55,
+  });
   const png = Buffer.from("89504e470d0a1a0a0000000d4948445254657374", "hex");
   const form = new FormData();
   form.append("media", new Blob([png]), "original.png");
@@ -304,13 +320,72 @@ test("manual screenshot intake/list succeeds through main login while the window
   const listed = await call("", "GET");
   assert.equal(listed.status, 200);
   assert.equal(listed.body.data.length, 1);
-  assert.ok(f.reads.every((r) => r.source === undefined));
+  assert.equal(f.reads.length, 3);
+  assert.ok(f.reads.every((r) => r.source === "main_session" && r.orderId === id));
 });
 test("signed-out fallback still refuses a different order before staging a screenshot", async (t) => {
   const f = readerFixture(),
-    { call, store } = await harness(t, f.read);
+    { call, store, lookup } = await harness(t, f);
+  assert.equal((await lookup(other)).status, 409);
   const form = new FormData();
   form.append("media", new Blob([Buffer.alloc(16)]), "original.png");
   assert.equal((await call("", "POST", form, {}, other)).status, 409);
   assert.deepEqual(await store.list(bind(canonical)), []);
+});
+
+test("lookup recovers once if the browser signs out after the ready check", async (t) => {
+  const f = readerFixture("ready");
+  let attempts = 0;
+  f.client.detail = async () => {
+    attempts++;
+    throw Object.assign(Error(), { code: "SIGN_IN_REQUIRED" });
+  };
+  const { lookup } = await harness(t, f);
+  const result = await lookup();
+  assert.equal(result.body.data.source, "main_session");
+  assert.equal(attempts, 1);
+  assert.deepEqual(f.reads, [{ orderId: id, source: "main_session" }]);
+});
+
+test("a busy desktop closing its status tab retries the read once without switching sessions", async (t) => {
+  const f = readerFixture("ready");
+  let attempts = 0;
+  f.client.detail = async () => {
+    if (++attempts === 1) throw Object.assign(Error(), { code: "WORKER_BUSY" });
+    return { orderItemId: id, status: "completed" };
+  };
+  const { lookup } = await harness(t, f);
+  assert.equal((await lookup()).status, 200);
+  assert.equal(attempts, 2);
+  assert.deepEqual(f.reads, []);
+});
+
+test("a mismatched seller cannot expose order details, list files or stage proof", async (t) => {
+  const f = readerFixture();
+  f.mp.g2gSellerId = () => "777";
+  const { lookup, call, store } = await harness(t, f);
+  const form = new FormData();
+  form.append("media", new Blob([Buffer.alloc(16)]), "original.png");
+  for (const result of [await lookup(), await call("", "GET"), await call("", "POST", form)]) {
+    assert.equal(result.status, 409);
+    assert.equal(result.body.data, undefined);
+    assert.doesNotMatch(JSON.stringify(result.body), /777|Game item|201/);
+  }
+  assert.deepEqual(await store.pendingOrderIds(), []);
+});
+
+test("lookup and evidence reads block verification, unknown states and browser failures", async (t) => {
+  const f = readerFixture();
+  const { lookup, call } = await harness(t, f);
+  for (const state of ["wrong_seller", "unverified_seller", "verification_required", "unavailable", "unknown"]) {
+    f.client.status = async () => ({ state });
+    assert.ok([409, 502].includes((await lookup()).status));
+    assert.ok([409, 502].includes((await call("", "GET")).status));
+  }
+  f.client.status = async () => ({ state: "ready" });
+  for (const code of ["WORKER_OFFLINE", "WORKER_BUSY", "VERIFICATION_REQUIRED", "WRONG_SELLER"]) {
+    f.client.detail = async () => { throw Object.assign(Error(), { code }); };
+    assert.ok([409, 429, 503].includes((await lookup()).status));
+  }
+  assert.deepEqual(f.reads, []);
 });

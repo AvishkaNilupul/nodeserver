@@ -72,7 +72,7 @@ test("forwards only fixed reads, validates the response identity and projects th
   const detail = await hit("/order", { body: { orderItemId: id } });
   assert.deepEqual(detail.reply.data, { orderItemId: id, title: row.title, purchasedQty: 2, status: "Delivered", currency: "USD",
     offerId: "G123TEST", serviceId: null, sellerStatus: "Completed", deliveredQty: 2, refundedQty: 0, unitPrice: 6.75 });
-  assert.deepEqual(calls, ["status", "completed", id]);
+  assert.deepEqual(calls, ["status", "completed", "status", id]);
 });
 
 test("invalid IDs and arbitrary queue or URL values never reach the browser", async t => {

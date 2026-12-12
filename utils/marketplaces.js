@@ -4395,12 +4395,16 @@ async function g2gPendingOrders({ maxPages = 5, pageSize = 30, source } = {}) {
 
 async function g2gOrder(orderItemId, { source } = {}) {
   if (!orderItemId) throw new Error("G2G order_item_id is required");
+  const readMain = () =>
+    g2gRequest("get", "/order/item/" + encodeURIComponent(orderItemId), {
+      params: { seller_id: g2gSellerId() },
+      what: "G2G order",
+    });
+  // A signed-out desktop cannot recover a rejected saved session. Do not
+  // bounce a proof lookup back to the same browser that just signed out.
+  if (source === "main_session") return readMain();
   return g2gBrowserFallback(
-    () =>
-      g2gRequest("get", "/order/item/" + encodeURIComponent(orderItemId), {
-        params: { seller_id: g2gSellerId() },
-        what: "G2G order",
-      }),
+    readMain,
     async (browser, seller) => {
       const item = await browser.fulfillmentOrder(String(orderItemId), seller);
       if (
