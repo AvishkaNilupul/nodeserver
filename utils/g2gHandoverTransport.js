@@ -351,6 +351,8 @@ async function confirmOrderQuantity(
 }
 
 module.exports = {
+  orderIdentity,
+  intentKey,
   reprepareDomainRefusedMessage,
   dispatchOrderMessage,
   confirmOrderQuantity,

@@ -609,30 +609,27 @@ test("an uploaded proof is returned, and a real failure still throws", async () 
   await assert.rejects(broken.mp.g2gDeliveryProofs("x"), /500/);
 });
 
-test("the delivery verbs carry seller_id and cumulative delivery reads before its increment", async () => {
-  const { mp, calls } = loadG2G({ respond: c => okBody(c.method === "get" ? {purchased_qty: 3, delivered_qty: 2} : {}) });
+test("delivery transitions carry seller_id; quantity writes require their confirmed-handover order", async () => {
+  const { mp, calls } = loadG2G();
   const id = "1788804161980Y02Q-1";
   await mp.g2gStartDeliver(id);
   await mp.g2gMarkDelivering(id);
-  await mp.g2gSetDeliveredQty(id, 3);
-
+  await assert.rejects(
+    mp.g2gSetDeliveredQty(id, 3),
+    /confirmed handover order required/,
+  );
   assert.deepStrictEqual(
     calls.map((c) => c.method),
-    ["put", "put", "get", "put"],
+    ["put", "put"],
   );
   assert.deepStrictEqual(
     calls.map((c) => c.url.replace("https://sls.g2g.com/order/item/", "")),
-    [
-      id + "/start_deliver",
-      id + "/mark_as_delivering",
-      id,
-      id + "/delivered_qty",
-    ],
+    [id + "/start_deliver", id + "/mark_as_delivering"],
   );
-  for (const c of calls) assert.strictEqual(c.params.seller_id, SELLER);
-  assert.strictEqual(calls[0].body.seller_id, SELLER);
-  assert.strictEqual(calls[1].body.seller_id, SELLER);
-  assert.deepStrictEqual(calls[3].body, {qty: 1});
+  for (const c of calls) {
+    assert.strictEqual(c.params.seller_id, SELLER);
+    assert.strictEqual(c.body.seller_id, SELLER);
+  }
 });
 
 /* ------------------- 8. required vs optional credentials ---------------- */

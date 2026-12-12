@@ -4509,54 +4509,39 @@ async function g2gMarkDelivering(orderItemId, { source, order } = {}) {
 // what is still undelivered is sent — a retry after a success, or an order
 // partly delivered by hand, can never be over-counted. Nothing left to deliver
 // is a success with nothing sent.
-async function g2gSetDeliveredQty(orderItemId, qty, { source, order } = {}) {
-  const routing = require("./g2gHandoverTransport");
-  if (order && routing.serviceConfigured(order)) {
-    if (String(order.orderItemId) !== String(orderItemId))
-      throw new Error("G2G quantity confirmation order mismatch");
-    return routing.confirmOrderQuantity(
-      order,
-      qty,
-      String(g2gSellerId()),
-      require("./g2gBrowserClient"),
+async function g2gSetDeliveredQty(orderItemId, qty, { order } = {}) {
+  if (!order || String(order.orderItemId) !== String(orderItemId))
+    throw new Error(
+      "G2G confirmed handover order required for quantity confirmation",
     );
-  }
-  const want = Math.max(1, Math.floor(Number(qty) || 1));
-  const item = await g2gOrder(orderItemId, { source });
-  const purchased = Number(item && item.purchased_qty) || 0;
-  const delivered = Number(item && item.delivered_qty) || 0;
-  const target = purchased
-    ? Math.min(want, purchased - (Number(item?.refunded_qty) || 0))
-    : want;
-  const add = target - delivered;
-  if (add <= 0) {
-    return {
-      alreadyDelivered: true,
-      delivered_qty: delivered,
-      purchased_qty: purchased,
-    };
-  }
-  return g2gBrowserFallback(
-    () =>
-      g2gRequest(
-        "put",
-        "/order/item/" + encodeURIComponent(orderItemId) + "/delivered_qty",
-        {
-          params: { seller_id: g2gSellerId() },
+  const routing = require("./g2gHandoverTransport");
+  const seller = String(g2gSellerId());
+  const path = "/order/item/" + encodeURIComponent(orderItemId);
+  return require("./g2gDeliveredQuantity").confirmDeliveredQuantity(
+    order,
+    qty,
+    {
+      seller,
+      browser: routing.serviceConfigured(order)
+        ? require("./g2gBrowserClient")
+        : null,
+      // Deliberately bypass g2gBrowserFallback here: the coordinator chooses one
+      // writer before submission and never changes it after an uncertain result.
+      readMain: () =>
+        g2gRequest("get", path, {
+          params: { seller_id: seller },
+          what: "G2G quantity order read",
+        }),
+      writeMain: (add, onSend) =>
+        g2gRequest("put", path + "/delivered_qty", {
+          params: { seller_id: seller },
           body: { qty: add },
+          // An incremental PUT must not transparently replay on HTTP401.
+          __retried: true,
+          onSend,
           what: "G2G delivered qty",
-        },
-      ),
-    (browser, seller) =>
-      g2gAdvanceBrowser(
-        browser,
-        seller,
-        orderItemId,
-        "confirm",
-        item?.g2g_transport === "seller_browser" ? item : null,
-        target,
-      ),
-    source === "seller_browser" || item?.g2g_transport === "seller_browser",
+        }),
+    },
   );
 }
 
