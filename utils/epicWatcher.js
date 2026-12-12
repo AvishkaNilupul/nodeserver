@@ -3,6 +3,7 @@
 // alerts when a new giveaway is announced or an announced one goes live —
 // each freebie claimed onto stock Epic accounts raises the bundle's value.
 const axios = require("axios");
+const { applyCatalogCorrection } = require("./epicCatalogCorrections");
 
 const EpicFreebie = require("../models/EpicFreebie");
 const { sendTelegram } = require("./telegram");
@@ -61,7 +62,7 @@ function normalize(el) {
       (k) =>
         k && (k.type === "OfferImageWide" || k.type === "DieselStoreFrontWide"),
     ) || (el.keyImages || [])[0];
-  return {
+  return applyCatalogCorrection({
     offerId: el.id,
     namespace: el.namespace || "",
     title: el.title || "",
@@ -77,7 +78,7 @@ function normalize(el) {
     startDate: w.startDate ? new Date(w.startDate) : null,
     endDate: w.endDate ? new Date(w.endDate) : null,
     upcoming: w.startDate ? new Date(w.startDate).getTime() > Date.now() : !cur,
-  };
+  });
 }
 
 async function fetchFreebies() {
