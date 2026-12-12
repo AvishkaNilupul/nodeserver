@@ -16,12 +16,16 @@ function decision(snapshot,state,now=Date.now()) {
   return snapshot.worker?.ready?{action:'start'}:{action:'wait'};
  return {action:'attention',reason:b.reason||'Run stopped; inspect the phone before continuing'};
 }
-async function finishRun({state,status,start,cap,save,wait,now=Date.now}) {
+async function finishRun({state,status,start,cap,save,wait,verify=async()=>({complete:true}),now=Date.now}) {
  async function record(patch){Object.assign(state,patch);await save(state);}
  for(;;) {
   const snap=await status();const next=decision(snap,state,now());
   if(['complete','expired','attention'].includes(next.action)) {
-   await record({phase:next.action,reason:next.reason||'',finishedAt:new Date(now()).toISOString()});return state;
+   const proof=next.action==='complete'?await verify():{};
+   const phase=next.action==='complete'&&!proof.complete?'attention':next.action;
+   await record({phase,reason:phase==='attention'&&next.action==='complete'?
+    'Some unsold accounts have no verified ownership; inspect their login state':next.reason||'',
+    ...proof,finishedAt:new Date(now()).toISOString()});return state;
   }
   if(next.action==='wait') {
    const at=next.resumeAt||state.resumeAt;
@@ -72,7 +76,25 @@ async function main() {
   const child=spawn(process.execPath,[capRunner,lease,batchId],{cwd:process.cwd(),stdio:['ignore','inherit','inherit']});
   child.once('error',reject);child.once('exit',code=>code===0?resolve():reject(Error('Allowance supervisor needs recovery')));
  });
- const result=await finishRun({state,status:()=>request(),start:()=>request('/start'),cap,save,
+ const verify=async()=>{
+  if(!/^[a-f0-9]{32}$/.test(state.targetNamespace||'')||!/^[a-f0-9]{32}$/.test(state.targetOfferId||''))
+   throw Error('Verified target catalog IDs required');
+  const root=process.cwd(),mongoose=require(path.join(root,'node_modules/mongoose'));
+  try {
+   await mongoose.connect(process.env.MONGO_URI);
+   const Account=require(path.join(root,'models/EpicAccount'));
+   const region=require(path.join(root,'utils/epicRegion'));
+   const accounts=await Account.find({sold:{$ne:true}}).select('library accountDetails autoClaimLog status').lean();
+   const blocked=region.blockedCountries(accounts);let owned=0,regionBlocked=0,unverified=0;
+   for(const a of accounts) {
+    if(a.library?.some(g=>g.namespace===state.targetNamespace))owned++;
+    else if(region.regionBlock(a,{offerId:state.targetOfferId},blocked))regionBlocked++;
+    else unverified++;
+   }
+   return {complete:unverified===0,owned,regionBlocked,unverified};
+  }finally{await mongoose.disconnect();}
+ };
+ const result=await finishRun({state,status:()=>request(),start:()=>request('/start'),cap,save,verify,
   wait:ms=>new Promise(resolve=>setTimeout(resolve,ms))});
  console.log('Epic recovery run ended:',result.phase);
 }

@@ -28,3 +28,10 @@ test('recovery waits, starts once, supervises the new allowance and stops on ver
   wait:async ms=>{events.push('wait');clock+=ms}});
  assert.equal(state.phase,'complete');assert.deepEqual(events.filter(e=>['start','cap'].includes(e)),['start','cap']);assert.ok(events.indexOf('wait')<events.indexOf('start'));
 });
+
+test('an empty eligible plan cannot claim completion when an unsold account remains unverified',async()=>{
+ const state=base();await finishRun({state,now:()=>Date.parse('2026-12-13T00:00:00Z'),
+  status:async()=>({...paused(),pending:0}),verify:async()=>({complete:false,owned:44,regionBlocked:3,unverified:1}),
+  save:async()=>{},start:async()=>assert.fail('No new checkout'),cap:async()=>assert.fail('No cap change'),wait:async()=>{}});
+ assert.equal(state.phase,'attention');assert.equal(state.unverified,1);assert.equal(state.owned,44);
+});
