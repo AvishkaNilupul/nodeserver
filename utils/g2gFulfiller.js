@@ -337,11 +337,8 @@ async function markNoclaimSold(listing, order, units) {
 // Tell G2G how many units shipped, once the credential is verifiably in the
 // buyer's chat (every caller runs this only after messagedAt is stamped).
 //
-// delivered_qty still answers HTTP 500 to this client, and the owner confirms
-// those orders by hand on the G2G order page. So a refused count is NOT a
-// failed delivery and must never read as one: thrown as an error, it paged "the
-// bot cannot ship it — needs delivering by hand" about a buyer who already had
-// the account, which invites a second account going out.
+// The counter can be refused or require reconciliation after chat succeeded.
+// Keep the same accounts reserved and never ask for another handover.
 //
 // `n` is the ACCOUNTS this order was handed. What G2G is told — and what the
 // result reports — is in G2G's own units: the same number on an ordinary row,
@@ -372,6 +369,11 @@ async function confirmOnG2g(listing, orderId, accounts, source, order) {
   listing.markModified("units");
   await listing.save();
   await markSuppliedDelivered(listing, orderId);
+  // Do not rely solely on the pending-proof list catching up with a fresh
+  // delivery. The next sweep re-reads the order and checks the proof flags.
+  if (proofState.get(orderId)?.awaitingDelivery) proofState.delete(orderId);
+  if (!proofState.get(orderId)?.done && !proofCandidates.has(orderId))
+    proofCandidates.set(orderId, { orderItemId: orderId, source: order?.source });
   return { orderId, delivered: n, source };
 }
 
@@ -2322,10 +2324,8 @@ async function sweepConfirmedFarmOrders() {
   return farmService.closeConfirmedFarmOrders();
 }
 
-// DELIVERY PROOFS (2026-10-01). G2G holds a delivered order's income until a
-// original delivery screenshot or video is attached. The seller panel stages
-// order-specific originals in private storage. Discovery verifies ownership
-// and full local handover coverage before attempting a website upload.
+// DELIVERY PROOFS. Prefer original media. A verified chat handover can
+// supply a labelled seller receipt through the same private upload journal.
 const proofState = new Map(); // orderItemId -> { tries, nextAt, done, paged }
 const proofCandidates = new Map();
 const proofDiscovery = new Map(); // status -> continuation across bounded passes
@@ -2396,10 +2396,7 @@ async function sentByUs(orderItemId) {
       // physical account into evidence of two delivered accounts.
       return { listing, units, accounts: 0, sentAt: null };
     }
-    const sentAt = new Date(
-      Math.min(...units.map((u) => new Date(u.messagedAt).getTime())),
-    );
-    return { listing, units, accounts: distinctLogins(units).size, sentAt };
+    return { kind: "chat", listing, units, accounts: distinctLogins(units).size };
   }
   const FarmServiceOrder = require("../models/FarmServiceOrder");
   const row = await FarmServiceOrder.findOne(
@@ -2408,6 +2405,7 @@ async function sentByUs(orderItemId) {
   ).lean();
   if (row)
     return {
+      kind: "chat",
       listing: null,
       units: [],
       accounts: distinctLogins(row.accounts || []).size,
@@ -2590,7 +2588,9 @@ async function sweepDeliveryProofs({ now = Date.now() } = {}) {
       const existingProof = Number(item.total_uploaded_proofs) > 0;
       if (existingProof ? !stagedIds.has(id) : !needed) {
         out.already++;
-        proofState.set(id, { done: true });
+        // A new delivery may require proof only after it reaches Completed.
+        if (existingProof) proofState.set(id, { done: true });
+        else proofState.delete(id);
         proofCandidates.delete(id);
         continue;
       }
@@ -2662,11 +2662,14 @@ async function sweepDeliveryProofs({ now = Date.now() } = {}) {
       }
       // A missing worker socket isn't a signed-out session. Don't create a
       // durable sending claim for a file we already know cannot be dispatched.
-      if (proofClient === browser && stagedIds.has(id) && !browser.installed?.()) {
+      if (proofClient === browser && !browser.installed?.()) {
         out.deferred = "WORKER_OFFLINE";
         continue;
       }
-      const receipt = await evidenceStore.submitOriginals(item, proofClient, {maxUploads: PROOF_MAX_UPLOADS - out.uploaded - out.failed});
+      const receipt = await evidenceStore.submitOriginals(item, proofClient, {
+        maxUploads: PROOF_MAX_UPLOADS - out.uploaded - out.failed,
+        prepareReceipt: ref => require("./g2gSellerReceipt").planSellerReceipt(item, ours, mp, now, ref),
+      });
       if (receipt.missing) {
         out.evidenceNeeded.push(id);
         const media = receipt.requiresVideo ? "the original delivery video for this order over USD 500" : "its original delivery screenshot or video";
@@ -2730,7 +2733,7 @@ async function sweepDeliveryProofs({ now = Date.now() } = {}) {
               tries +
               " tries (" +
               String(e.message).slice(0, 200) +
-              "). Upload the original delivery screenshot on the order page.",
+              "). Check the order’s G2G proof gallery and View queued evidence before adding any files. Resolve uncertain uploads there.",
           );
           proofState.get(id).paged = true;
         } catch {

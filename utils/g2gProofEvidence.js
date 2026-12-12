@@ -9,6 +9,9 @@ const { ITEM_ID } = require("./g2gBrowserClient");
 
 const IMAGE_LIMIT = 25 * 1024 * 1024;
 const VIDEO_LIMIT = 100_000_000;
+// One immutable slot per order, independent of image bytes, fonts or restarts.
+// Legacy readers only recognize hash-named original media directories.
+const RECEIPT_DIR = "seller-receipt";
 const TYPES = {
   "image/png": "png",
   "image/jpeg": "jpg",
@@ -20,6 +23,11 @@ const TYPES = {
   "video/x-msvideo": "avi",
   "video/x-flv": "flv",
 };
+const mediaName = (record) =>
+  record.receiptFingerprint
+    ? "seller-receipt.png"
+    : "original." + TYPES[record.contentType];
+
 function failure(code) {
   return Object.assign(new Error(code), { code });
 }
@@ -83,14 +91,21 @@ function createStore(
     }
     const records = [];
     for (const entry of entries.filter(
-      (e) => e.isDirectory() && /^[a-f0-9]{64}$/.test(e.name),
+      (e) =>
+        e.isDirectory() &&
+        (e.name === RECEIPT_DIR || /^[a-f0-9]{64}$/.test(e.name)),
     )) {
       const dir = path.join(orderDir(ref), entry.name);
       const info = JSON.parse(
         await fs.readFile(path.join(dir, "metadata.json"), "utf8"),
       );
+      const generated = entry.name === RECEIPT_DIR;
       if (
-        info.sha256 !== entry.name ||
+        (generated
+          ? info.contentType !== "image/png" ||
+            !/^[a-f0-9]{64}$/.test(info.sha256) ||
+            !/^[a-f0-9]{64}$/.test(info.receiptFingerprint)
+          : info.sha256 !== entry.name || info.receiptFingerprint != null) ||
         !Object.hasOwn(TYPES, info.contentType) ||
         ["orderItemId", "sellerId", "buyerId", "offerId"].some(
           (k) => info[k] !== ref[k],
@@ -105,14 +120,27 @@ function createStore(
           ? "uploaded"
           : names.includes("sending")
             ? "review"
-            : "queued",
+            : generated && names.includes("superseded")
+              ? "superseded"
+              : "queued",
       });
     }
-    return records.sort(
-      (a, b) =>
-        a.createdAt.localeCompare(b.createdAt) ||
-        a.sha256.localeCompare(b.sha256),
-    );
+    // An operator may re-stage the downloaded receipt while a sweep is
+    // committing it. The receipt's claim always governs those exact bytes.
+    const receipt = records.find((r) => r.receiptFingerprint);
+    return records
+      .filter(
+        (r) =>
+          !receipt ||
+          r === receipt ||
+          r.sha256 !== receipt.sha256 ||
+          r.state !== "queued",
+      )
+      .sort(
+        (a, b) =>
+          a.createdAt.localeCompare(b.createdAt) ||
+          a.sha256.localeCompare(b.sha256),
+      );
   }
 
   async function stage(item, file) {
@@ -133,6 +161,17 @@ function createStore(
     const hash = createHash("sha256");
     for await (const part of createReadStream(file.path)) hash.update(part);
     const sha256 = hash.digest("hex");
+    const receipt = (await list(ref)).find(
+      (r) => r.receiptFingerprint && r.sha256 === sha256,
+    );
+    if (receipt) {
+      await fs.rm(file.path, { force: true });
+      return { state: receipt.state, sha256 };
+    }
+    return storeFile(ref, file, contentType, sha256);
+  }
+
+  async function storeFile(ref, file, contentType, sha256, receiptFingerprint) {
     const dir = await privateDir(orderDir(ref));
     const scratch = await fs.mkdtemp(path.join(dir, ".new-"));
     const info = {
@@ -141,20 +180,26 @@ function createStore(
       contentType,
       size: file.size,
       createdAt: new Date().toISOString(),
+      ...(receiptFingerprint ? { receiptFingerprint } : {}),
     };
     try {
-      await fs.chmod(file.path, 0o600);
-      await fs.rename(
-        file.path,
-        path.join(scratch, "original." + TYPES[contentType]),
-      );
+      const target = path.join(scratch, mediaName(info));
+      if (receiptFingerprint) {
+        await fs.writeFile(target, file.bytes, { mode: 0o600, flag: "wx" });
+      } else {
+        await fs.chmod(file.path, 0o600);
+        await fs.rename(file.path, target);
+      }
       await fs.writeFile(
         path.join(scratch, "metadata.json"),
         JSON.stringify(info),
         { mode: 0o600 },
       );
       try {
-        await fs.rename(scratch, path.join(dir, sha256));
+        await fs.rename(
+          scratch,
+          path.join(dir, receiptFingerprint ? RECEIPT_DIR : sha256),
+        );
       } catch (e) {
         if (!["EEXIST", "ENOTEMPTY"].includes(e.code)) throw e;
       }
@@ -165,6 +210,7 @@ function createStore(
     } finally {
       await fs.rm(scratch, { recursive: true, force: true });
     }
+    if (receiptFingerprint) return;
     const existing = (await list(ref)).find((r) => r.sha256 === sha256);
     return { state: existing.state, sha256 };
   }
@@ -179,9 +225,15 @@ function createStore(
     }
   }
 
-  async function submitOriginals(item, client, { maxUploads = 8 } = {}) {
+  async function submitOriginals(
+    item,
+    client,
+    { maxUploads = 8, prepareReceipt } = {},
+  ) {
     const ref = bind(item);
-    const records = await list(ref);
+    let records = await list(ref);
+    if (records.some((r) => r.state === "review"))
+      throw failure("PROOF_UPLOAD_UNCONFIRMED");
     const price =
       item.amount != null
         ? Number(item.amount)
@@ -208,6 +260,40 @@ function createStore(
       }
       return { missing: true, requiresVideo: true };
     }
+    let plan;
+    if (
+      prepareReceipt &&
+      maxUploads > 0 &&
+      !needsVideo &&
+      [0, "0"].includes(item.total_uploaded_proofs) &&
+      records.every((r) => r.receiptFingerprint && r.state === "queued")
+    ) {
+      // Refresh the handover evidence even for an existing, retryable file.
+      plan = await prepareReceipt(ref);
+      if (plan && !records.length) {
+        const bytes = await plan.render();
+        if (
+          !Buffer.isBuffer(bytes) ||
+          bytes.length < 16 ||
+          bytes.length > IMAGE_LIMIT ||
+          sniff(bytes) !== "image/png" ||
+          !/^[a-f0-9]{64}$/.test(plan.fingerprint)
+        )
+          throw failure("INVALID_EVIDENCE");
+        const sha256 = createHash("sha256").update(bytes).digest("hex");
+        await storeFile(
+          ref,
+          { bytes, size: bytes.length },
+          "image/png",
+          sha256,
+          plan.fingerprint,
+        );
+      }
+      // Another sweep may have won the slot, or an original may have arrived.
+      records = await list(ref);
+      if (records.some((r) => r.state === "review"))
+        throw failure("PROOF_UPLOAD_UNCONFIRMED");
+    }
     if (!records.length) return { missing: true };
     let proofCount = Number(item.total_uploaded_proofs);
     if (
@@ -218,7 +304,9 @@ function createStore(
     )
       throw failure("PROOF_REQUIRED_FIELDS");
     let uploaded = 0;
+    const hasOriginal = records.some((r) => !r.receiptFingerprint);
     for (const record of records) {
+      if (record.state === "superseded") continue;
       if (record.state === "uploaded") {
         const confirmed = Number(
           await fs.readFile(path.join(record.dir, "confirmed"), "utf8"),
@@ -229,17 +317,27 @@ function createStore(
           proofCount < confirmed
         )
           throw failure("PROOF_COUNT_CHANGED");
-        // Recover a crash after persisting the receipt and before removing the original.
-        await fs.rm(
-          path.join(record.dir, "original." + TYPES[record.contentType]),
-          { force: true },
-        );
+        // Recover a crash after saving the acknowledgement and before file cleanup.
+        await fs.rm(path.join(record.dir, mediaName(record)), { force: true });
         continue;
       }
       if (uploaded >= maxUploads) break;
-      // An unmatched send claim survives process/socket failure. The operator
-      // can inspect the native gallery before sending any further evidence.
-      if (record.state === "review") throw failure("PROOF_UPLOAD_UNCONFIRMED");
+      if (record.receiptFingerprint) {
+        // A new original, a gallery upload or changed delivery facts retire
+        // the queued image. Never regenerate a different receipt for this ID.
+        if (
+          proofCount > 0 ||
+          hasOriginal ||
+          record.receiptFingerprint !== plan?.fingerprint
+        ) {
+          await fs.writeFile(path.join(record.dir, "superseded"), "", {
+            mode: 0o600,
+          });
+          continue;
+        }
+      }
+      // An unmatched send claim survives process/socket failure until the
+      // operator checks the gallery. Never resubmit an uncertain attachment.
       const marker = path.join(record.dir, "sending");
       try {
         await fs.writeFile(marker, String(proofCount), {
@@ -253,7 +351,7 @@ function createStore(
       const data = {
         ...ref,
         proofCount,
-        path: path.join(record.dir, "original." + TYPES[record.contentType]),
+        path: path.join(record.dir, mediaName(record)),
         sha256: record.sha256,
         contentType: record.contentType,
         purchasedQty: Number(item.purchased_qty),
@@ -301,11 +399,14 @@ function createStore(
     // marker through reconciliation to avoid racing an intake.
     const pending = path.join(readyDir, ref.orderItemId);
     await fs.rm(pending, { force: true });
-    const remaining = (await list(ref)).some((r) => r.state !== "uploaded");
+    const remaining = (await list(ref)).some(
+      (r) => r.state === "queued" || r.state === "review",
+    );
     if (remaining) {
       await privateDir(readyDir);
       await fs.writeFile(pending, "", { mode: 0o600 });
     }
+    if (!remaining && !proofCount && !hasOriginal) return { missing: true };
     return { uploaded, proofCount, remaining };
   }
   async function originalForReview(item, sha256) {
@@ -315,7 +416,7 @@ function createStore(
     if (!record) throw failure("PROOF_REVIEW_CONFLICT");
     const ext = TYPES[record.contentType];
     return {
-      path: path.join(record.dir, "original." + ext),
+      path: path.join(record.dir, mediaName(record)),
       name: sha256.slice(0, 16) + "." + ext,
       contentType: record.contentType,
     };
@@ -364,10 +465,7 @@ function createStore(
           flag: "wx",
           mode: 0o600,
         });
-        await fs.rm(
-          path.join(record.dir, "original." + TYPES[record.contentType]),
-          { force: true },
-        );
+        await fs.rm(path.join(record.dir, mediaName(record)), { force: true });
       }
       await privateDir(readyDir);
       await fs.writeFile(path.join(readyDir, ref.orderItemId), "", {

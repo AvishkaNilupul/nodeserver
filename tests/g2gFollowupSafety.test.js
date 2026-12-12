@@ -12,6 +12,7 @@ async function harness(extra, fn) {
       getAccountListingSettings: () => ({ enabled: true, autoDeliver: true }),
     },
     "./marketplaces": {},
+    "./g2gBrowserClient": { ITEM_ID: require("../utils/g2gBrowserClient").ITEM_ID, installed: () => true },
     "./g2gChat": { MAX_MESSAGE_CHARS: 5000 },
     "./eldoradoFulfiller": {
       eldoradoDeliveryCode: (l, p) =>
@@ -1066,3 +1067,149 @@ test("an original staged before full delivery is picked up at the next signed-ou
     assert.equal(writes, 1);
   });
 });
+
+// Real proof journal, handover checks, renderer and main-session adapter.
+// Only the seller service, Mongo reads and notifications are fixtures.
+async function receiptSweep(t, { missingPart, dryRun = false, desktop = false, offline = false } = {}) {
+  const fs = require("node:fs/promises");
+  const path = require("node:path");
+  const evidence = require("../utils/g2gProofEvidence");
+  const render = t.mock.method(require("../utils/playerauctionsProof"), "renderProofPng");
+  const { intentKey, orderIdentity } = require("../utils/g2gHandoverTransport");
+  const dir = await fs.mkdtemp(path.join(require("node:os").tmpdir(), "g2g-sweep-receipt-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const store = evidence.createStore(dir);
+  const id = "1700000000000ABC2-1", seller = "301";
+  const service = "0765978e-3fdf-48b4-bed3-184823aa439e";
+  const delivered = 1700000060000;
+  const item = {
+    order_item_id: id, seller_id: seller, buyer_id: "201", offer_id: "G123",
+    offer_title: "Fixture game rewards", service_id: service,
+    order_item_status: "completed", seller_sub_status: "completed",
+    payment_status: "paid", delivery_speed: "manual",
+    purchased_qty: 2, delivered_qty: 2, refunded_qty: 0,
+    unit_price: 1, amount: 2, offer_currency: "USD",
+    require_delivery_proof_to_credit_income: true, total_uploaded_proofs: 0,
+    created_at: 1700000000000, order_delivered_at: delivered,
+  };
+  const summary = { orderItemId: id, buyerId: item.buyer_id, offerId: item.offer_id, title: item.offer_title };
+  const listing = row([1, 2].map(n => ({
+    orderId: id, accountId: "fixture-" + n, login: "fixture-login-" + n,
+    g2gHandoverOrdinal: n, g2gHandoverTotal: 2, g2gHandoverVersion: 2,
+    messagedAt: new Date(delivered - (3 - n) * 1000), deliveredAt: new Date(delivered),
+  })));
+  listing.externalId = item.offer_id;
+  listing.title = item.offer_title;
+  listing.g2gOrderProgress = [{ orderId: id, purchasedQty: 2, refundedQty: 0, initialDeliveredQty: 0 }];
+  const keys = [1, 2].map(n => intentKey(seller, summary, "unit-" + n)._id);
+  const checked = new Set(), uploads = [], unexpected = [];
+  const forbidden = name => async () => {
+    unexpected.push(name);
+    throw Error("Unexpected " + name);
+  };
+  await harness({
+    "./settings": { getAutoFarm: () => ({ g2gAutoDeliver: true, g2gDeliverDryRun: dryRun }) },
+    "../models/MarketplaceListing": {
+      findOne: async () => listing,
+      find: () => ({ lean: async () => [listing] }),
+    },
+    "../models/G2gHandoverIntent": {
+      exists: async query => {
+        checked.add(query._id);
+        return query.orderKey === orderIdentity(summary, seller) &&
+          query.confirmed === true && keys.includes(query._id) && query._id !== keys[missingPart - 1];
+      },
+    },
+    "./g2gChat": { sendToBuyer: forbidden("buyer message") },
+    "./g2gBrowserClient": {
+      installed: () => !offline,
+      status: async () => ({ state: desktop ? "ready" : "sign_in_required" }),
+      uploadEvidence: !desktop ? forbidden("desktop proof upload") : async (orderId, opts) => {
+        assert.equal(opts.proofCount, 0);
+        uploads.push({ orderId, bytes: await fs.readFile(opts.path), opts });
+        return { uploaded: true, orderItemId: orderId, proofCount: ++item.total_uploaded_proofs };
+      },
+      deliverMessage: forbidden("desktop message"),
+      advanceDelivery: forbidden("desktop delivery change"),
+    },
+    "./g2gProofEvidence": { ...evidence, ...store },
+    "./marketplaces": {
+      G2G_ITEMS_SERVICE: service,
+      g2gSellerId: () => seller,
+      // Keep returning the same item, like a lagging pending-proof list.
+      g2gOrders: async ({ status, source }) => {
+        assert.equal(source === "seller_browser", desktop);
+        return status === "completed" ? [{ ...summary, source }] : [];
+      },
+      g2gOrder: async (orderId, options) => {
+        assert.equal(orderId, id);
+        assert.equal(options?.source === "seller_browser", desktop);
+        return { ...item };
+      },
+      g2gUploadDeliveryProof: desktop ? forbidden("main session proof upload") : async (orderId, bytes, opts) => {
+        uploads.push({ orderId, bytes, opts });
+        item.total_uploaded_proofs++;
+      },
+      g2gSetDeliveredQty: forbidden("delivery increment"),
+    },
+  }, async g => {
+    if (offline) {
+      const deferred = await g.sweepDeliveryProofs({ now: delivered + 30_000 });
+      assert.equal(deferred.deferred, "WORKER_OFFLINE");
+      assert.deepEqual(deferred.evidenceNeeded, []);
+      assert.equal(render.mock.callCount(), 0);
+      assert.deepEqual(await store.pendingOrderIds(), []);
+      offline = false;
+    }
+    const first = await g.sweepDeliveryProofs({ now: delivered + 60_000 });
+    assert.equal(first.checked, 1);
+    assert.equal(first.failed, 0);
+    assert.equal(first.uploaded, dryRun || missingPart ? 0 : 1);
+    g._resetProofState();
+    const again = await g.sweepDeliveryProofs({ now: delivered + 660_000 });
+    assert.equal(again.uploaded, 0);
+    assert.equal(again.failed, 0);
+  });
+  assert.deepEqual(unexpected, []);
+  assert.equal(listing.saves, 0);
+  assert.deepEqual(await store.pendingOrderIds(), []);
+  if (!dryRun) assert.deepEqual(checked, new Set(keys));
+  if (dryRun || missingPart) {
+    assert.equal(render.mock.callCount(), 0);
+    assert.deepEqual(uploads, []);
+    assert.deepEqual(await store.list(evidence.bind(item)), []);
+    return;
+  }
+  assert.equal(render.mock.callCount(), 1);
+  // Exact arguments keep the buyer ID, account identities and handover text
+  // out of the image. The timestamp belongs to the final message, not the
+  // first one, the marketplace delivery stamp, or the later proof sweep.
+  assert.deepEqual(render.mock.calls[0].arguments, [{
+    market: "G2G · Seller-generated receipt",
+    sellerName: "G2G seller " + seller,
+    orderId: id,
+    offerTitle: item.offer_title,
+    accountCount: 2,
+    itemCount: 2,
+    when: new Date(delivered - 1000),
+    method: "G2G order chat",
+    banner: "Seller record of the final confirmed account handover in G2G chat.",
+  }]);
+  assert.equal(uploads.length, 1);
+  const [{ orderId, bytes, opts }] = uploads;
+  assert.equal(orderId, id);
+  assert.equal(opts.sellerId, seller);
+  assert.equal(opts.contentType, "image/png");
+  assert.equal((await require("sharp")(bytes).metadata()).format, "png");
+}
+
+test("signed-out proof sweep uploads a seller receipt once for two confirmed chat handovers, even after reset",
+  t => receiptSweep(t));
+test("an offline proof worker defers a seller receipt until the worker returns without asking for media",
+  t => receiptSweep(t, { offline: true }));
+test("signed-in proof sweep uploads a seller receipt through the desktop without a main-session write",
+  t => receiptSweep(t, { desktop: true }));
+test("seller receipt requires both confirmed chat intents even when every account is stamped",
+  t => receiptSweep(t, { missingPart: 2 }));
+test("dry run leaves no seller receipt or upload for a fully delivered order",
+  t => receiptSweep(t, { dryRun: true }));

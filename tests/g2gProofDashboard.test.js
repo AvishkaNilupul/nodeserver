@@ -19,7 +19,7 @@ function element(tag) {
   };
 }
 
-async function panel(state, source) {
+async function panel(state, source, records = []) {
   const nodes = {};
   const find = name => nodes[name] ||= element("div");
   for (const [name, field] of [["orders", "queue"], ["lookup", "orderItemId"], ["offer", "offerId"]]) {
@@ -47,6 +47,7 @@ async function panel(state, source) {
       return { data: { orderItemId: id, status: "delivering", purchasedQty: 1, deliveredQty: 0, refundedQty: 0, source } };
     }
     assert.equal(route, "/evidence/" + id);
+    if (!options) return { data: records };
     assert.equal(options.body.get("media").name, "original.png");
     return { data: { state: "queued" } };
   });
@@ -74,6 +75,25 @@ for (const state of ["sign_in_required", "ready"]) {
     assert.deepEqual(calls, ["/status", "/order", "/evidence/" + id]);
   });
 }
+
+test("review identifies generated receipts separately from original screenshots", async () => {
+  const file = { contentType: "image/png", size: 200, createdAt: "2026-12-12T10:00:00Z", state: "review" };
+  const { lookup, result } = await panel("sign_in_required", "main_session", [
+    { ...file, sha256: "a".repeat(64), kind: "seller_receipt" },
+    { ...file, sha256: "b".repeat(64) },
+  ]);
+  await lookup.fire("submit");
+  const [, , feedback, review] = result.children[0].children[0].children;
+  await review.fire("click");
+  const [receipt, original] = feedback.children;
+  assert.match(receipt.textContent, /^Seller-generated receipt · image\/png/);
+  assert.match(original.textContent, /^Original media · image\/png/);
+  const link = row => row.children.find(child => child.tag === "a");
+  assert.equal(link(receipt).textContent, "Download seller receipt for comparison");
+  assert.equal(link(original).textContent, "Download original for comparison");
+  assert.ok(link(receipt).href.endsWith("/" + "a".repeat(64) + "/original"));
+  assert.ok(link(original).href.endsWith("/" + "b".repeat(64) + "/original"));
+});
 
 test("desktop-only controls stay available for the verified browser", async () => {
   const { lookup, result, queue, offer } = await panel("ready");

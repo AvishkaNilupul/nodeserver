@@ -204,13 +204,15 @@ function mountG2gSellerBrowser(panel, api) {
           try {
             const {data:records} = await api(prefix + "/evidence/" + encodeURIComponent(data.orderItemId));
             feedback.replaceChildren();
-            if (!records.length) feedback.textContent = "No original files queued.";
+            if (!records.length) feedback.textContent = "No delivery evidence on file.";
             for (const record of records) {
+              const receipt = record.kind === "seller_receipt";
+              const kind = receipt ? "Seller-generated receipt" : "Original media";
               const line = document.createElement("div");
-              line.textContent = record.contentType + " · " + Math.ceil(record.size / 1024) + " KB · " + record.sha256.slice(0,12) + " · " + new Date(record.createdAt).toLocaleString() + " · " + record.state;
+              line.textContent = kind + " · " + record.contentType + " · " + Math.ceil(record.size / 1024) + " KB · " + record.sha256.slice(0,12) + " · " + new Date(record.createdAt).toLocaleString() + " · " + record.state;
               if (record.state === "review") {
                 const original = document.createElement("a");
-                original.textContent = "Download original for comparison";
+                original.textContent = receipt ? "Download seller receipt for comparison" : "Download original for comparison";
                 original.href = prefix + "/evidence/" + encodeURIComponent(data.orderItemId) + "/" + encodeURIComponent(record.sha256) + "/original";
                 line.append(" ",original);
                 for (const [value,text] of [["in_gallery","I verified this file in the gallery"],["absent","I verified it is missing. Retry upload"]]) {
@@ -221,7 +223,7 @@ function mountG2gSellerBrowser(panel, api) {
                     try {
                       const reply = await api(prefix + "/evidence/" + encodeURIComponent(data.orderItemId) + "/review",
                         {method:"POST",body:{sha256:record.sha256,disposition:value}});
-                      line.textContent = "Evidence " + reply.data.state;
+                      line.textContent = kind + " · " + reply.data.state;
                     } catch(error) {line.textContent = error.message;}
                   });
                   line.append(" ",button);

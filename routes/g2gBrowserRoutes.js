@@ -234,7 +234,10 @@ function createRouter(client = browser, store = evidence, mp) {
   router.get("/evidence/:id",async (req,res) => {
     const item = await orderForEvidence(req.params.id);
     const records = await store.list(evidence.bind(item));
-    res.json({success:true,data:records.map(({sha256,state,createdAt,contentType,size}) => ({sha256,state,createdAt,contentType,size}))});
+    res.json({success:true,data:records.map(({sha256,state,createdAt,contentType,size,receiptFingerprint}) => ({
+      sha256,state,createdAt,contentType,size,
+      ...(receiptFingerprint ? {kind:"seller_receipt"} : {}),
+    }))});
   });
   router.get("/evidence/:id/:sha256/original",async (req,res,next) => {
     if (!/^[a-f0-9]{64}$/.test(req.params.sha256)) return res.sendStatus(400);

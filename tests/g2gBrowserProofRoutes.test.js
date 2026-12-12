@@ -126,6 +126,22 @@ test("2FA and same-origin evidence intake verifies the canonical item and never 
   );
   assert.deepEqual(await fs.readdir(await store.temp()), []);
 });
+test("the evidence list labels a generated receipt without exposing its private metadata", async (t) => {
+  const { store, call } = await harness(t);
+  const png = Buffer.from("89504e470d0a1a0a0000000d4948445254657374", "hex");
+  await assert.rejects(store.submitOriginals(canonical, {
+    uploadEvidence: async () => { throw Object.assign(Error(), { code: "PROOF_UPLOAD_UNCONFIRMED" }); },
+  }, {
+    prepareReceipt: async () => ({ fingerprint: "a".repeat(64), render: async () => png }),
+  }), { code: "PROOF_UPLOAD_UNCONFIRMED" });
+  const listed = await call("", "GET");
+  assert.equal(listed.status, 200);
+  const [stored] = await store.list(bind(canonical));
+  assert.deepEqual(listed.body.data, [{
+    kind: "seller_receipt", state: "review", sha256: hash(png),
+    contentType: "image/png", size: png.length, createdAt: stored.createdAt,
+  }]);
+});
 test("a 26 MiB video crosses a 25 MiB ingress cap in bounded, resumable, order- and operator-bound pieces", async (t) => {
   const { store, call } = await harness(t);
   const media = Buffer.alloc(26 * 1024 * 1024);

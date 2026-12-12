@@ -55,6 +55,7 @@ async function harness(
     contexts = [],
     reads = [];
   const stocks = {
+    "../utils/g2gBrowserClient": { ITEM_ID: require("../utils/g2gBrowserClient").ITEM_ID, installed: () => true },
     "../models/MarketplaceListing": { findOne: async () => listing },
     "../models/BotAccount": {
       findById: () => ({ lean: async () => ({ credPassword: "synthetic" }) }),
@@ -765,7 +766,9 @@ test("browser intake runs reservation, buyer handover, quantity confirmation and
       assert.equal(id,order.orderItemId); assert.equal(qty,1); assert.deepEqual(steps,["buyer"]);
       item.delivered_qty = qty; item.order_item_status = "completed"; steps.push("confirmed");
     },
-    g2gOrders: async opts => opts.status === "completed" ? [order] : [],
+    // The proof list has not caught up yet. A just-confirmed delivery must
+    // still be checked on the next sweep.
+    g2gOrders: async () => [],
   };
   const extra = {
     "../utils/marketplaces":mp,
@@ -806,5 +809,90 @@ test("an open payment dispute in the browser order stops allocation and disclosu
     assert.match(result.results[0].error,/payment or case/);
     assert.ok(state.listing.units.every(unit => !unit.orderId));
     assert.equal(state.sent.length,0);
+  });
+});
+
+test("a new paid order sends each account once, verifies the delivered count, then attaches one automatic receipt", async t => {
+  const fs = require("node:fs/promises");
+  const path = require("node:path");
+  const evidence = require("../utils/g2gProofEvidence");
+  const { intentKey, orderIdentity } = require("../utils/g2gHandoverTransport");
+  const { confirmDeliveredQuantity } = require("../utils/g2gDeliveredQuantity");
+  const dir = await fs.mkdtemp(path.join(require("node:os").tmpdir(), "g2g-full-order-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const store = evidence.createStore(dir);
+  const seller = "301", id = "1700000000000ABC3-1";
+  const listing = fixture();
+  const order = { ...baseOrder, orderItemId: id, buyerId: "201", title: "Test game rewards" };
+  const item = raw({
+    order_item_id: id, seller_id: seller, buyer_id: order.buyerId, offer_title: order.title,
+    service_id: "0765978e-3fdf-48b4-bed3-184823aa439e", payment_status: "paid",
+    delivery_speed: "manual", offer_currency: "USD", amount: "2.00",
+    require_delivery_proof: true, total_uploaded_proofs: 0,
+  });
+  const steps = [], confirmed = new Set();
+  const readMain = async () => ({ ...item });
+  const mp = {
+    G2G_ITEMS_SERVICE: item.service_id,
+    g2gSellerId: () => seller,
+    g2gOrderCounts: async () => ({ preparing: item.delivered_qty ? 0 : 1 }),
+    g2gPendingOrders: async () => [order],
+    g2gOrders: async () => [], // The pending-proof page is one sweep behind.
+    g2gOrder: async orderId => { assert.equal(orderId, id); return readMain(); },
+    g2gStartDeliver: async () => {},
+    g2gMarkDelivering: async () => { item.order_item_status = item.seller_sub_status = "delivering"; },
+    g2gSetDeliveredQty: async (orderId, qty, context) => {
+      assert.equal(orderId, id);
+      return confirmDeliveredQuantity(context.order, qty, {
+        seller, readMain,
+        attempts: { create: async row => row, updateOne: async () => ({ modifiedCount: 1 }) },
+        writeMain: async (add, onSend) => {
+          assert.equal(add, 2);
+          assert.deepEqual(steps, ["unit-1", "unit-2"]);
+          onSend();
+          item.delivered_qty += add;
+          steps.push("delivered");
+        },
+      });
+    },
+    g2gUploadDeliveryProof: async (orderId, bytes, options) => {
+      assert.equal(orderId, id);
+      assert.equal(item.delivered_qty, 2);
+      assert.equal(options.fileName, "seller-receipt.png");
+      assert.equal((await require("sharp")(bytes).metadata()).format, "png");
+      steps.push("receipt");
+      item.total_uploaded_proofs++;
+    },
+  };
+  await harness({ listing, extra: {
+    "../utils/marketplaces": mp,
+    "../models/MarketplaceListing": {
+      findOne: async () => listing,
+      find: () => ({ lean: async () => [listing] }),
+    },
+    "../models/G2gHandoverIntent": {
+      exists: async q => q.confirmed && q.orderKey === orderIdentity(order, seller) && confirmed.has(q._id),
+    },
+    "../utils/g2gBrowserClient": { installed: () => true, status: async () => ({ state: "sign_in_required" }) },
+    "../utils/g2gProofEvidence": { ...evidence, ...store },
+    "../utils/g2gChat": {
+      MAX_MESSAGE_CHARS: 5000, canSend: () => true,
+      sendToBuyer: async (buyer, text, { beforeSend, handover }) => {
+        assert.equal(buyer, order.buyerId);
+        await beforeSend();
+        assert.ok(text.includes("Login: " + listing.units[steps.length].login));
+        steps.push(handover.part);
+        confirmed.add(intentKey(seller, handover.order, handover.part)._id);
+        return { confirmed: true };
+      },
+    },
+  }}, async g => {
+    const result = await g.deliverPendingOrders();
+    assert.equal(result.results[0].delivered, 2, result.results[0].error || result.results[0].detail);
+    assert.equal((await g.sweepDeliveryProofs()).uploaded, 1);
+    assert.equal((await g.deliverPendingOrders()).checked, 0);
+    assert.equal((await g.sweepDeliveryProofs()).uploaded, 0);
+    assert.deepEqual(steps, ["unit-1", "unit-2", "delivered", "receipt"]);
+    assert.equal((await store.list(evidence.bind(item)))[0].state, "uploaded");
   });
 });
