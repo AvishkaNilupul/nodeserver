@@ -7,7 +7,7 @@ const { accountsForUnits } = require("./bulkPacks/packMath");
 
 // Only a verified Game Items chat can produce this seller record. Account
 // forms, instant delivery and custom orders have different evidence.
-async function planSellerReceipt(item, handover, mp, now, ref) {
+function receiptFacts(item, handover, mp, now, ref) {
   if (
     !mp.G2G_ITEMS_SERVICE ||
     item.service_id !== mp.G2G_ITEMS_SERVICE ||
@@ -62,15 +62,6 @@ async function planSellerReceipt(item, handover, mp, now, ref) {
   )
     return null;
 
-  // Full distinct local coverage is checked by the sweep. Also verify every
-  // order/offer/buyer-bound send, including retries after a process restart.
-  try {
-    await assertConfirmedHandover(order, ref.sellerId, order.deliveredQty);
-  } catch (error) {
-    if (error.code === "DELIVERY_RESULT_UNKNOWN") return null;
-    throw error;
-  }
-
   // Never spread the order, listing, accounts or chat into the renderer.
   const fields = {
     market: "G2G · Seller-generated receipt",
@@ -85,9 +76,33 @@ async function planSellerReceipt(item, handover, mp, now, ref) {
       "Seller record of the final confirmed account handover in G2G chat.",
   };
   return {
+    order,
+    fields,
     fingerprint: createHash("sha256")
       .update(JSON.stringify({ fields, price }))
       .digest("hex"),
+  };
+}
+
+async function planSellerReceipt(item, handover, mp, now, ref) {
+  const facts = receiptFacts(item, handover, mp, now, ref);
+  if (!facts) return null;
+  const { order, fields, fingerprint } = facts;
+  // Full distinct local coverage is checked by the sweep. Also verify every
+  // order/offer/buyer-bound send, including retries after a process restart.
+  try {
+    await assertConfirmedHandover(order, ref.sellerId, order.deliveredQty);
+  } catch (error) {
+    if (error.code === "DELIVERY_RESULT_UNKNOWN") return null;
+    throw error;
+  }
+
+  return {
+    fingerprint,
+    // A new dispute, refund, video requirement, or price/title change can
+    // invalidate this specific image between discovery and dispatch.
+    matches: (fresh) =>
+      receiptFacts(fresh, handover, mp, now, ref)?.fingerprint === fingerprint,
     render: () => require("./playerauctionsProof").renderProofPng(fields),
   };
 }

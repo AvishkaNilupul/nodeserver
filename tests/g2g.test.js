@@ -770,17 +770,14 @@ test("a missing REQUIRED credential still stops the call", async () => {
 // nothing but a test keeps them honest — and when this exact contract drifted
 // on PlayerAuctions, six live offers resolved to no game at all and would have
 // taken money and provisioned nothing.
-test("a rent-farm title round-trips back to its game and term", async () => {
-  const farm = require("../utils/g2gFarmService");
+test("a rent-farm title round-trips back to its game and term", async (t) => {
+  // The parser itself loads the catalogue. Stub that read before parsing
+  // so the offline suite never queues disconnected MongoDB operations.
   const known = ["Rust", "Sea of Thieves", "Pokémon GO"];
-
-  const parse = async (t) => {
-    const p = await farm.parseFarmOrder({ title: t });
-    if (!p) return null;
-    // Resolve against a fixed catalogue so the test does not need the DB.
-    const pa = require("../utils/playerauctionsFarmService");
-    return { ...p, game: await pa.canonicalGame(p.rawGame, known) };
-  };
+  t.mock.method(require("../models/AutoFarmTask"), "distinct", async () => known);
+  t.mock.method(require("../models/CampaignDrops"), "distinct", async () => []);
+  const farm = require("../utils/g2gFarmService");
+  const parse = title => farm.parseFarmOrder({ title });
 
   const a = await parse("Rust Twitch Drops Automatic Farming 120 Days");
   assert.strictEqual(a.game, "Rust");

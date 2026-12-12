@@ -10,7 +10,7 @@ const fail = code => Object.assign(new Error(code), { code });
 
 function createClient(mp) {
   return {
-    async uploadEvidence(id, input) {
+    async uploadEvidence(id, input, matchesReceipt) {
       let submitted = false;
       try {
         const before = await mp.g2gOrder(id, { source: "main_session" });
@@ -19,7 +19,8 @@ function createClient(mp) {
         // Apply the same seller, buyer, offer, proof requirement, quantities
         // and gallery checks as the browser, including after the attachment.
         if (String(mp.g2gSellerId()) !== ref.sellerId ||
-            eligible(before, expected) !== input.proofCount || input.proofCount >= 150)
+            eligible(before, expected) !== input.proofCount || input.proofCount >= 150 ||
+            (matchesReceipt && !matchesReceipt(before)))
           throw fail("PROOF_BEFORE_SUBMIT");
         const file = await fs.open(input.path, constants.O_RDONLY | constants.O_NOFOLLOW);
         let bytes;
@@ -54,4 +55,23 @@ function createClient(mp) {
     },
   };
 }
-module.exports = { createClient };
+// The native worker receives only projected fields. Verify receipt-specific
+// conditions against the full order on the app before handing it any bytes.
+// Keep the native upload outside the catch: a lost reply may follow a POST.
+function createDesktopClient(mp, browser) {
+  return {
+    async uploadEvidence(id, input, matchesReceipt) {
+      if (matchesReceipt) {
+        try {
+          const before = await mp.g2gOrder(id, { source: "main_session" });
+          if (eligible(before, { ...input, orderItemId: id }) !== input.proofCount ||
+              !matchesReceipt(before)) throw fail("PROOF_BEFORE_SUBMIT");
+        } catch {
+          throw fail("PROOF_BEFORE_SUBMIT");
+        }
+      }
+      return browser.uploadEvidence(id, input);
+    },
+  };
+}
+module.exports = { createClient, createDesktopClient };

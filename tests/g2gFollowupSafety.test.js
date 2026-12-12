@@ -1,4 +1,6 @@
 const test = require("node:test");
+// Resolve shared validators before installing per-sweep proof store fixtures.
+require("../utils/g2gProofSessionClient");
 const assert = require("node:assert/strict");
 const Module = require("module");
 const actualOrderGuard = require("../utils/g2gOrderGuard");
@@ -1075,7 +1077,7 @@ test("an original staged before full delivery is picked up at the next signed-ou
 
 // Real proof journal, handover checks, renderer and main-session adapter.
 // Only the seller service, Mongo reads and notifications are fixtures.
-async function receiptSweep(t, { missingPart, dryRun = false, desktop = false, offline = false } = {}) {
+async function receiptSweep(t, { missingPart, dryRun = false, desktop = false, offline = false, changed } = {}) {
   const fs = require("node:fs/promises");
   const path = require("node:path");
   const evidence = require("../utils/g2gProofEvidence");
@@ -1148,6 +1150,7 @@ async function receiptSweep(t, { missingPart, dryRun = false, desktop = false, o
       },
       g2gOrder: async (orderId, options) => {
         assert.equal(orderId, id);
+        if (options?.source === "main_session") return { ...item, ...changed };
         assert.equal(options?.source === "seller_browser", desktop);
         return { ...item };
       },
@@ -1168,6 +1171,11 @@ async function receiptSweep(t, { missingPart, dryRun = false, desktop = false, o
     }
     const first = await g.sweepDeliveryProofs({ now: delivered + 60_000 });
     assert.equal(first.checked, 1);
+    if (changed) {
+      assert.equal(first.failed, 1);
+      assert.equal(first.uploaded, 0);
+      return;
+    }
     assert.equal(first.failed, 0);
     assert.equal(first.uploaded, dryRun || missingPart ? 0 : 1);
     g._resetProofState();
@@ -1177,6 +1185,13 @@ async function receiptSweep(t, { missingPart, dryRun = false, desktop = false, o
   });
   assert.deepEqual(unexpected, []);
   assert.equal(listing.saves, 0);
+  if (changed) {
+    assert.equal(render.mock.callCount(), 1);
+    assert.deepEqual(uploads, []);
+    assert.deepEqual(await store.pendingOrderIds(), [id]);
+    assert.equal((await store.list(evidence.bind(item)))[0].state, "queued");
+    return;
+  }
   assert.deepEqual(await store.pendingOrderIds(), []);
   if (!dryRun) assert.deepEqual(checked, new Set(keys));
   if (dryRun || missingPart) {
@@ -1218,3 +1233,14 @@ test("seller receipt requires both confirmed chat intents even when every accoun
   t => receiptSweep(t, { missingPart: 2 }));
 test("dry run leaves no seller receipt or upload for a fully delivered order",
   t => receiptSweep(t, { dryRun: true }));
+
+for (const desktop of [false, true]) {
+  for (const changed of [
+    { payment_dispute: "open" }, { is_seller_refund: true }, { amount: "501" },
+    { amount: "3" }, { service_id: "other" }, { session_qty: 1 }, { vod_review: true },
+    { payment_status: "cancelled" }, { report_case: true }, { offer_title: "Different offer" },
+  ]) {
+    test((desktop ? "desktop" : "main") + " cancels receipt dispatch on fresh " + JSON.stringify(changed),
+      t => receiptSweep(t, { desktop, changed }));
+  }
+}

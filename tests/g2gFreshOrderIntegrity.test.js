@@ -1,4 +1,6 @@
 const test = require("node:test");
+// Resolve shared validators before installing per-sweep proof store fixtures.
+require("../utils/g2gProofSessionClient");
 const assert = require("node:assert/strict");
 const Module = require("node:module");
 const baseOrder = {

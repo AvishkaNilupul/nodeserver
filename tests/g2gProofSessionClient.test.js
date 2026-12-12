@@ -46,3 +46,36 @@ test("staging failure is retryable, but the same error from readback requires re
   s.mp.g2gUploadDeliveryProof = async () => { s.mp.g2gOrder = interrupted; };
   await assert.rejects(s.client.uploadEvidence(id, s.input), {code: "PROOF_UPLOAD_UNCONFIRMED"});
 });
+
+test("a raw order read is mandatory for desktop receipts and never required for originals", async t => {
+  const s = await setup(t);
+  let reads = 0, submissions = 0;
+  s.mp.g2gOrder = async (got, opts) => {
+    reads++;
+    assert.equal(got, id);
+    assert.equal(opts.source, "main_session");
+    throw Error("seller session unavailable");
+  };
+  const desktop = require("../utils/g2gProofSessionClient").createDesktopClient(s.mp, {
+    uploadEvidence: async () => { submissions++; return {uploaded: true}; },
+  });
+  await assert.rejects(desktop.uploadEvidence(id, s.input, () => true), {code: "PROOF_BEFORE_SUBMIT"});
+  assert.equal(submissions, 0);
+  assert.equal((await desktop.uploadEvidence(id, s.input)).uploaded, true);
+  assert.equal(submissions, 1);
+  assert.equal(reads, 1);
+});
+
+test("a lost native receipt response stays uncertain after a successful preflight", async t => {
+  const s = await setup(t);
+  let submissions = 0;
+  const desktop = require("../utils/g2gProofSessionClient").createDesktopClient(s.mp, {
+    uploadEvidence: async () => {
+      submissions++;
+      throw Object.assign(Error("missing acknowledgement"), { code: "PROOF_UPLOAD_UNCONFIRMED" });
+    },
+  });
+  await assert.rejects(desktop.uploadEvidence(id, s.input, () => true), {code: "PROOF_UPLOAD_UNCONFIRMED"});
+  assert.equal(submissions, 1);
+  assert.equal(s.writes(), 0);
+});

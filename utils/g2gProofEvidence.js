@@ -220,7 +220,7 @@ function createStore(
   async function heldOrderIds() {
     try {
       const names = await fs.readdir(path.join(base, "holds"));
-      return new Set(names.map(name => name.toUpperCase()));
+      return new Set(names.map((name) => name.toUpperCase()));
     } catch (e) {
       if (e.code === "ENOENT") return new Set();
       throw e;
@@ -372,7 +372,11 @@ function createStore(
       };
       let receipt;
       try {
-        receipt = await client.uploadEvidence(ref.orderItemId, data);
+        receipt = await client.uploadEvidence(
+          ref.orderItemId,
+          data,
+          record.receiptFingerprint ? plan.matches : undefined,
+        );
       } catch (error) {
         if (
           [

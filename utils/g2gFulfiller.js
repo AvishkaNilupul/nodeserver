@@ -92,7 +92,7 @@ const alerted = new Set();
 // for real the moment dry run goes off.
 const shouted = new Set();
 
-// Orders we have already asked the owner to confirm on G2G after a verified
+// Orders we have already asked the owner to review on G2G after a verified
 // chat send (see alertSentAwaitingConfirm).
 const confirmAsked = new Set();
 
@@ -355,11 +355,8 @@ async function confirmOnG2g(listing, orderId, accounts, source, order) {
       sent: n,
       awaitingConfirm: true,
       source,
-      detail:
-        "the account IS in the buyer's chat, but G2G refused the delivered " +
-        "count (" +
-        e.message +
-        ")",
+      detail: "Chat delivery verified. The G2G delivered count is unconfirmed (" +
+        e.message + ").",
     };
   }
   const now = new Date();
@@ -1755,7 +1752,7 @@ async function deliverPendingOrders() {
           "g2g deliver " +
             shoutId +
             (r.awaitingConfirm || r.sent
-              ? " SENT in chat, confirm it on G2G: "
+              ? " SENT in chat, check the delivered count on G2G: "
               : " NOT delivered: ") +
             why,
         );
@@ -1838,12 +1835,8 @@ async function alertUnshippable(order, why, { pending = false } = {}) {
   alerted.add(id);
 }
 
-// The account reached the buyer's chat and only G2G's delivered count is
-// missing — the owner marks those delivered by hand. Deduped on its own set, not
-// `alerted`: an order that failed first and was sent later must still get THIS
-// page, because it is the one saying the buyer is served and nothing more
-// should go out. Under `alerted` the earlier "cannot ship" page was the last
-// word, which invites hand-delivering a second account.
+// A timeout can hide a successful increment. Ask for a read-only check and
+// keep this notice separate from earlier failures to send the account.
 async function alertSentAwaitingConfirm(order, why) {
   const id = String(order.orderItemId || "");
   if (!id || confirmAsked.has(id)) return;
@@ -1861,8 +1854,9 @@ async function alertSentAwaitingConfirm(order, why) {
       " " +
       order.amount +
       "\n\n" +
-      "Mark it Delivered on the G2G order page — G2G would not take the " +
-      "automatic count. Do NOT send another account; this buyer has theirs.\n\n" +
+      "Check the delivered quantity on the G2G order page. An earlier " +
+      "update may still go through. Leave the count unchanged until all " +
+      "pending attempts are resolved. Do NOT send another account.\n\n" +
       "Detail: " +
       why,
   );
@@ -2672,7 +2666,10 @@ async function sweepDeliveryProofs({ now = Date.now() } = {}) {
         out.deferred = "WORKER_OFFLINE";
         continue;
       }
-      const receipt = await evidenceStore.submitOriginals(item, proofClient, {
+      const uploader = proofClient === browser
+        ? require("./g2gProofSessionClient").createDesktopClient(mp, browser)
+        : proofClient;
+      const receipt = await evidenceStore.submitOriginals(item, uploader, {
         maxUploads: PROOF_MAX_UPLOADS - out.uploaded - out.failed,
         prepareReceipt: ref => require("./g2gSellerReceipt").planSellerReceipt(item, ours, mp, now, ref),
       });
