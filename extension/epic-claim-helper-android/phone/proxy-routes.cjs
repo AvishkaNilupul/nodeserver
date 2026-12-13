@@ -13,7 +13,7 @@ function lookupExit() {
   {timeout: 10000, maxBuffer: 16384}, (error, stdout) => {
     try {
       const d = JSON.parse(stdout);
-      if (error || !d.success || !net.isIP(d.ip) || d.country_code !== 'JP') throw Error();
+      if (error || !d.success || !net.isIP(d.ip) || !/^[A-Z]{2}$/.test(d.country_code || '')) throw Error();
       resolve({ip: d.ip, country: d.country_code});
     } catch { reject(Error('Could not verify the assigned Japanese proxy exit')); }
   }));
@@ -46,12 +46,26 @@ function createRouteController({config, file, setConfig, lookup = lookupExit, no
     if (waiting) return waiting;
     busy = true;
     try {
-      await setConfig({...config, username: base + '-country-jp-session-' + id + '-lifetime-120'});
-      const location = await lookup();
-      if (!net.isIP(location.ip) || location.country !== 'JP') throw Error('Proxy exit country mismatch');
-      const exitHash = fingerprint(location.ip);
-      state.routes[id] = {exitHash, lastUsedAt: now()}; save();
-      return cooling(id, exitHash) || {ok: true, proxyRoute: id, proxyExitHash: exitHash};
+      // Only an account that has never received a verified route may try
+      // alternatives for a provider country mismatch. Pin the first JP route.
+      // A blocked exit returns immediately; it never triggers this fallback.
+      const variants = known ? [known.variant || 0] : [0, 1, 2];
+      for (const variant of variants) {
+        const session = id + (variant ? '0' + variant : '');
+        await setConfig({...config, username: base + '-country-jp-session-' + session + '-lifetime-120'});
+        const location = await lookup();
+        if (!net.isIP(location.ip)) throw Error('Invalid proxy exit');
+        const exitHash = fingerprint(location.ip);
+        const waitingExit = cooling(id, exitHash);
+        if (waitingExit) {
+          state.routes[id] = {exitHash, variant, lastUsedAt: now()}; save();
+          return waitingExit;
+        }
+        if (location.country !== 'JP') continue;
+        state.routes[id] = {exitHash, variant, lastUsedAt: now()}; save();
+        return {ok: true, proxyRoute: id, proxyExitHash: exitHash};
+      }
+      throw Error('Proxy exit country mismatch');
     } finally { busy = false; }
   }
   function report(id, result) {
@@ -93,7 +107,7 @@ function createRouteClient(socketPath = path.join(__dirname, 'proxy-control.sock
   function request(endpoint, data) {
     return new Promise((resolve, reject) => {
       const req = http.request({socketPath, method: 'POST', path: endpoint,
-        headers: {'Content-Type': 'application/json'}, timeout: 12000}, res => {
+        headers: {'Content-Type': 'application/json'}, timeout: 35000}, res => {
         let body = '';
         res.on('data', d => { body += d; if (body.length > 16384) res.destroy(); });
         res.on('error', reject);

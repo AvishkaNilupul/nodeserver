@@ -18,6 +18,12 @@ A 429 blocks the affected exit, including another session that resolves to that
 same IP. Known blocked routes do not reach Epic. The controller does not replace
 their session IDs. Unverified routes and failed state writes stop claims.
 
+Before an account's first verified route, a provider country mismatch can try
+at most two deterministic alternatives. The first Japanese assignment is saved
+and reused after restarts. Existing verified sessions never use this fallback,
+and a blocked exit ends selection immediately, including on an alternative.
+Transport failures still stop selection.
+
 Server backoffs live in private `_epic_claim_routes/` files. The legacy fleet
 cooldown file remains untouched. The queue defers route-limited jobs and works
 through other accounts; when only cooling routes remain it pauses until the
