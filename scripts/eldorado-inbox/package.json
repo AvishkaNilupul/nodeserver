@@ -1,0 +1,7 @@
+{
+  "name": "nodeserver-eldorado-inbox",
+  "private": true,
+  "dependencies": {
+    "@talkjs/core": "1.13.0"
+  }
+}

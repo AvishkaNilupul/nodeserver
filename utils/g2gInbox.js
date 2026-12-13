@@ -187,13 +187,9 @@ function toMessage(m, sellerId) {
 
 const stale = (detail) => ({ status: "stale", detail, threads: [] });
 
-// Returns { status: "ok" | "stale", detail, threads: [{ channelUrl, buyerId,
-// buyer, unread, messages: [{ id, who: buyer|seller|system, at, text }] }] }.
-// Throws only on an unexpected failure; the sweep records it as an error.
-async function readG2gInbox(opts = {}) {
-  const lookbackDays = opts.lookbackDays || 14;
-  const maxChannels = opts.maxChannels || 50;
-  const perChannel = opts.perChannel || 15;
+// The admin inbox uses the same read-only login for a single private DM.
+// The caller owns the connection and disconnects it in a finally block.
+async function openG2gInbox(opts = {}) {
   const waitMs = opts.waitMs == null ? 90 * 1000 : opts.waitMs;
   const deps = opts.deps || {};
   const loadSettings = deps.loadSettings || require("./settings").loadSettings;
@@ -249,6 +245,20 @@ async function readG2gInbox(opts = {}) {
   // 3. Our DM channels, newest first, and the tail of each recent one.
   const sb = (deps.sendbird || defaultSendbird)();
   await sb.connect(creds.sellerId, sessionToken);
+  return { status: "ok", sb, sellerId: creds.sellerId };
+}
+
+// Returns { status: "ok" | "stale", detail, threads: [{ channelUrl, buyerId,
+// buyer, unread, messages: [{ id, who: buyer|seller|system, at, text }] }] }.
+// Throws only on an unexpected failure; the sweep records it as an error.
+async function readG2gInbox(opts = {}) {
+  const lookbackDays = opts.lookbackDays || 14;
+  const maxChannels = opts.maxChannels || 50;
+  const perChannel = opts.perChannel || 15;
+  const connection = await openG2gInbox(opts);
+  if (connection.status !== "ok") return connection;
+  const { sb } = connection;
+  const clock = opts.deps?.clock || Date.now;
   try {
     const query = sb.groupChannel.createMyGroupChannelListQuery({
       includeEmpty: false,
@@ -260,17 +270,17 @@ async function readG2gInbox(opts = {}) {
     const since = clock() - lookbackDays * 864e5;
     const threads = [];
     for (const c of channels) {
-      if (!isPrivateDm(c, creds.sellerId)) continue;
+      if (!isPrivateDm(c, connection.sellerId)) continue;
       const last = c.lastMessage;
       if (!last || !(Number(last.createdAt) >= since)) continue;
-      const other = (c.members || []).find((m) => String(m.userId) !== String(creds.sellerId)) || {};
+      const other = (c.members || []).find((m) => String(m.userId) !== String(connection.sellerId)) || {};
       const loaded = (await c.createPreviousMessageListQuery({ limit: perChannel }).load()) || [];
       threads.push({
         channelUrl: c.url,
         buyerId: String(other.userId || ""),
         buyer: other.nickname || "",
         unread: Number(c.unreadMessageCount) || 0,
-        messages: loaded.map((m) => toMessage(m, creds.sellerId)),
+        messages: loaded.map((m) => toMessage(m, connection.sellerId)),
       });
     }
     return {
@@ -287,4 +297,4 @@ async function readG2gInbox(opts = {}) {
   }
 }
 
-module.exports = { readG2gInbox, threadItem, maskSecrets, weAreBuyer, isPrivateDm };
+module.exports = { openG2gInbox, toMessage, readG2gInbox, threadItem, maskSecrets, weAreBuyer, isPrivateDm };

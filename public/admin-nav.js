@@ -235,6 +235,12 @@
           superOnly: true,
         },
         {
+          href: "/market-inbox.html",
+          label: "Buyer inbox",
+          icon: '<path d="M4 4h16a1 1 0 0 1 1 1v12H8l-5 4V5a1 1 0 0 1 1-1Z"/><path d="M8 9h8M8 13h5"/>',
+          superOnly: true,
+        },
+        {
           href: "/listings.html",
           label: "Listings",
           icon: ICONS.listings,

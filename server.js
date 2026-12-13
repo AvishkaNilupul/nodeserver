@@ -760,6 +760,7 @@ app.get("/discord-farm.html", requireSuperadmin, enforce2fa, (req, res) => {
 });
 
 app.use(require("./routes/tiktokFarmRoutes"));
+app.use(require("./routes/marketInboxRoutes").createRouter());
 app.use(express.static(path.join(__dirname, "public")));
 
 // =========================
