@@ -3,8 +3,48 @@
 const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
+const crypto = require('node:crypto');
 
-function createProxy(config) {
+// Upstream TCP stream bytes, including TLS and proxy headers. No URL, payload,
+// account identifier or credential is recorded. Provider billing may differ
+// from this transport measurement; compare snapshots with the same runId.
+function createTrafficMeter({file, now = Date.now} = {}) {
+  const runId = crypto.randomUUID(), startedAt = new Date(now()).toISOString();
+  const seen = new WeakSet(), active = new Set();
+  let sent = 0, received = 0, connections = 0;
+  const bytes = value => Number.isFinite(value) && value >= 0 ? value : 0;
+  function track(socket) {
+    if (seen.has(socket)) return;
+    seen.add(socket); active.add(socket); connections++;
+    socket.once('close', () => {
+      if (!active.delete(socket)) return;
+      sent += bytes(socket.bytesWritten); received += bytes(socket.bytesRead);
+    });
+  }
+  function snapshot() {
+    let sentBytes = sent, receivedBytes = received;
+    for (const socket of active) {
+      sentBytes += bytes(socket.bytesWritten); receivedBytes += bytes(socket.bytesRead);
+    }
+    return {runId, startedAt, measuredAt: new Date(now()).toISOString(),
+      sentBytes, receivedBytes, totalBytes: sentBytes + receivedBytes,
+      connections, activeConnections: active.size};
+  }
+  function flush() {
+    if (!file) return false;
+    const temporary = file + '.' + runId + '.tmp';
+    try {
+      fs.writeFileSync(temporary, JSON.stringify(snapshot()) + '\n', {mode: 0o600});
+      fs.renameSync(temporary, file); return true;
+    } catch {
+      try { fs.unlinkSync(temporary); } catch {}
+      return false;
+    }
+  }
+  return {track, snapshot, flush};
+}
+
+function createProxy(config, {meter = createTrafficMeter()} = {}) {
   if (!config.host || !Number.isInteger(config.port) || !config.username || !config.password) {
     throw Error('Residential proxy configuration is incomplete');
   }
@@ -26,6 +66,7 @@ function createProxy(config) {
       reply.pipe(res);
       reply.on('error', () => res.destroy());
     });
+    upstream.on('socket', meter.track);
     upstream.on('timeout', () => upstream.destroy());
     upstream.on('error', () => {
       if (!res.headersSent) res.writeHead(502);
@@ -40,6 +81,7 @@ function createProxy(config) {
       client.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n'); return;
     }
     const upstream = http.request(options('CONNECT', req.url, { host: req.url }));
+    upstream.on('socket', meter.track);
     let tunnel;
     const failed = () => {
       if (!client.destroyed) client.end('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n');
@@ -61,12 +103,19 @@ function createProxy(config) {
     upstream.end();
   });
   server.on('clientError', (_err, socket) => socket.destroy());
+  server.trafficSnapshot = meter.snapshot;
   return server;
 }
 
 if (require.main === module) {
   const filename = process.env.EPIC_PHONE_PROXY_CONFIG || path.join(__dirname, 'residential-proxy.json');
   const config = JSON.parse(fs.readFileSync(filename, 'utf8'));
-  createProxy(config).listen(8124, '127.0.0.1', () => console.log('Firefox residential proxy listening on loopback:8124'));
+  const meter = createTrafficMeter({file: process.env.EPIC_PHONE_PROXY_METER_FILE || path.join(__dirname, 'proxy-traffic.json')});
+  const server = createProxy(config, {meter});
+  meter.flush();
+  const timer = setInterval(() => meter.flush(), 1000); timer.unref();
+  server.on('close', () => { clearInterval(timer); meter.flush(); });
+  for (const signal of ['SIGTERM', 'SIGINT']) process.once(signal, () => { meter.flush(); process.exit(0); });
+  server.listen(8124, '127.0.0.1', () => console.log('Firefox residential proxy listening on loopback:8124'));
 }
-module.exports = { createProxy };
+module.exports = { createProxy, createTrafficMeter };
