@@ -17,7 +17,7 @@ const fs = require('fs');
 const path = require('path');
 const { execFileSync } = require('child_process');
 
-const ANDROID_REV = 6;
+const ANDROID_REV = 7;
 const here = __dirname;
 const src = path.resolve(process.argv[2] || path.join(here, '..', 'epic-claim-helper'));
 const dist = path.join(here, 'dist');
@@ -34,6 +34,12 @@ for (const file of scripts) {
   // Firefox's background page can poll promptly while the phone is awake.
   // The shared in-flight guard still guarantees one poll/job at a time.
   if (file === manifest.background.service_worker) {
+    // Some residential routes load checkout after the desktop's two-minute
+    // deadline. The phone bridge allows 210 s after pickup, and the server
+    // allows 300 s including pickup. Keep every lease bounded and ordered.
+    const budgets = 'CHECKOUT_MS=120000,STUCK_MS=130000';
+    if (!out.includes(budgets)) throw Error('Android checkout budget patch no longer matches source');
+    out = out.replace(budgets, 'CHECKOUT_MS=180000,STUCK_MS=190000');
     out += '\nsetInterval(pollBrowserClaims, 5000);\n';
     // Once a lease is accepted, setup errors must answer it instead of
     // leaving the bridge waiting for three minutes with no assigned tab.
