@@ -37,7 +37,7 @@ function createPhoneControl({secret, plan, batch, claimerStatus, workerReady, si
     const status = claimerStatus();
     const raw = batch.status();
     return {success: true, ...summary, worker,
-      rateLimitedUntil: status.rateLimitedUntil,
+      rateLimitedUntil: raw.state === 'paused' && raw.retryAt ? raw.retryAt : status.rateLimitedUntil,
       nextCheckoutAt: status.nextCheckoutAt, checkoutGapMin: status.checkoutGapMin,
       batch: {id: raw.id, state: raw.state, total: raw.total, completed: raw.completed,
         reason: raw.reason || '', current: (raw.jobs || []).find(j => ['running','waiting','needs_captcha'].includes(j.state))?.game || ''}};
@@ -50,8 +50,10 @@ function createPhoneControl({secret, plan, batch, claimerStatus, workerReady, si
     try {
       if (singleRunning()) return res.status(409).json({success: false, message: 'A single claim is still finishing'});
       const status = claimerStatus();
-      if (!batch.isActive() && status.rateLimitedUntil) return res.status(409).json({success: false,
-        rateLimitedUntil: status.rateLimitedUntil, message: 'Epic has paused checkouts. Wait until the cooldown ends.'});
+      const raw = batch.status();
+      const pauseUntil = status.rateLimitedUntil || (raw.state === 'paused' && Date.parse(raw.retryAt) > Date.now() ? raw.retryAt : null);
+      if (!batch.isActive() && pauseUntil) return res.status(409).json({success: false,
+        rateLimitedUntil: pauseUntil, message: 'Epic has paused checkouts. Wait until the cooldown ends.'});
       if (!batch.isActive()) {
         const worker = await workerReady();
         if (!worker.ready) return res.status(503).json({success: false, message: worker.reason || 'Open Firefox and keep the phone unlocked'});

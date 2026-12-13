@@ -10,7 +10,7 @@ const equal=(a,b)=>{const x=Buffer.from(a||''),y=Buffer.from(b||'');return x.len
 // so its own answer, with the reason, lands before resultMs.
 const PICKUP_MS=60000,RESULT_MS=180000,SEEN_MS=90000;
 const short=s=>String(s||'').slice(0,8);
-function createBridge({express,token,now=Date.now,pickupMs=PICKUP_MS,resultMs=RESULT_MS,screenLocked=()=>false,log=()=>{},setTimer=setTimeout,clearTimer=clearTimeout}) {
+function createBridge({express,token,now=Date.now,pickupMs=PICKUP_MS,resultMs=RESULT_MS,screenLocked=()=>false,log=()=>{},setTimer=setTimeout,clearTimer=clearTimeout,selectRoute=null,reportRoute=null}) {
  if(!token)throw Error('Worker token required');
  const extensionToken=crypto.createHmac('sha256',token).update('epic-claim-extension-v1').digest('hex');
  const app=express();let current=null,lastSeen=0;
@@ -46,7 +46,7 @@ function createBridge({express,token,now=Date.now,pickupMs=PICKUP_MS,resultMs=RE
    if(current?.job.id!==job.id)return;
    current=null;clearTimer(timer);remember(job);
    log(label(job)+' '+note+' after '+Math.round((now()-started)/1000)+' s: '+outcome.status+(outcome.error?' - '+outcome.error:''));
-   if(!res.destroyed)res.json(outcome);
+   if(!res.destroyed)res.json({...outcome,...(job.proxyRoute?{proxyRoute:job.proxyRoute,proxyExitHash:job.proxyExitHash||null}:{})});
   };
   const timedOut=()=>end({status:'error',error:timeoutError},'timed out');
   timer=total?setTimer(timedOut,total):setTimer(()=>end({status:'worker_unavailable',error:'Chrome claim helper did not pick up the job within '+Math.round(pickup/1000)+' s; check that Chrome is open and the Mac screen is unlocked'},'not picked up'),pickup);
@@ -63,12 +63,31 @@ function createBridge({express,token,now=Date.now,pickupMs=PICKUP_MS,resultMs=RE
  });
  app.get('/health',auth(token),(_req,res)=>{
   const why=unavailable(),busy=!!current;
-  res.json({ok:true,mode:'extension',connected:connected(),busy,screenLocked:!!screenLocked(),ready:!why&&!busy,lastSeenSecondsAgo:seenAgo(),...(why?{reason:why}:busy?{reason:'Mac is running another claim'}:{})});
+  res.json({ok:true,mode:'extension',supportsProxyRoutes:typeof selectRoute==='function',connected:connected(),busy,screenLocked:!!screenLocked(),ready:!why&&!busy,lastSeenSecondsAgo:seenAgo(),...(why?{reason:why}:busy?{reason:'Mac is running another claim'}:{})});
  });
  app.get('/extension/status',auth(extensionToken),(_req,res)=>{lastSeen=now();res.json({ok:true});});
  app.get('/extension/next',auth(extensionToken),(_req,res)=>{
   lastSeen=now();if(!current||current.assigned)return res.json({job:null});
   current.assigned=true;current.assign();res.json({job:current.job});
+ });
+ // Called only after the helper has cleared the previous account's cookies.
+ app.post('/extension/route',auth(extensionToken),async(req,res)=>{
+  const b=req.body||{};
+  if(!current||!current.assigned||b.id!==current.job.id||b.lease!==current.job.lease||!current.job.proxyRoute||current.routePreparing)return res.sendStatus(409);
+  const job=current.job;
+  if(job.proxyExitHash)return res.json({ok:true});
+  current.routePreparing=true;
+  try{
+   const proof=await selectRoute(job.proxyRoute);
+   if(current?.job.id!==job.id)return res.sendStatus(409);
+   if(proof.proxyRoute!==job.proxyRoute||!/^[a-f0-9]{64}$/.test(proof.proxyExitHash||''))throw Error('Invalid proxy route proof');
+   job.proxyExitHash=proof.proxyExitHash;
+   if(!proof.ok){current.finish({status:'rate_limited',fromRouteCache:true,retryAfterSeconds:proof.retryAfterSeconds,error:'HTTP 429; this proxy exit is cooling down'});return res.json({ok:false,finished:true});}
+   current.routePreparing=false;res.json({ok:true});
+  }catch{
+   if(current?.job.id===job.id)current.finish({status:'worker_unavailable',error:'Could not verify this account’s phone proxy route'});
+   res.json({ok:false,finished:true});
+  }
  });
  app.post('/extension/otp',auth(extensionToken),async(req,res)=>{
   const b=req.body;
@@ -76,7 +95,7 @@ function createBridge({express,token,now=Date.now,pickupMs=PICKUP_MS,resultMs=RE
   const email=current.job.email,since=current.job.startedAt;
   try{const r=await fetch('http://127.0.0.1:3999/api/accounts/'+encodeURIComponent(email)+'/otp?for=epic&since='+encodeURIComponent(since)+'&via=graph',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}',signal:AbortSignal.timeout(23000)});const data=await r.json();res.json({ok:true,...(data.ok&&/^\d{6}$/.test(data.code||'')?{code:data.code}:{waiting:true})});}catch{res.json({ok:true,waiting:true});}
  });
- app.post('/extension/result',auth(extensionToken),(req,res)=>{
+ app.post('/extension/result',auth(extensionToken),async(req,res)=>{
   lastSeen=now();const b=req.body||{};
   if(!current||b.id!==current.job.id||b.lease!==current.job.lease){
    // Usually the helper's own answer after the bridge already gave up: it is
@@ -86,7 +105,16 @@ function createBridge({express,token,now=Date.now,pickupMs=PICKUP_MS,resultMs=RE
   }
   if(!['submitted','already_owned','needs_captcha','session_failed','reauthorized','region_unavailable','not_free','rate_limited','error'].includes(b.status))return res.sendStatus(400);
   if(b.status==='reauthorized'&&(current.job.mode!=='recover'||!(/^[a-f\d]{32}$/i).test(b.code||'')))return res.sendStatus(400);
-  current.finish({status:b.status,error:String(b.error||'').slice(0,300),...(b.status==='rate_limited'?{retryAfterSeconds:Number(b.retryAfterSeconds)||0}:{}),...(b.status==='reauthorized'?{code:b.code}:{})});res.json({ok:true});
+  if(current.job.proxyRoute&&!current.job.proxyExitHash)return res.sendStatus(409);
+  if(current.finishing)return res.sendStatus(409);
+  current.finishing=true;
+  let routeStateError=false;
+  if(current.job.proxyRoute&&b.status==='rate_limited'){
+   try{await reportRoute(current.job.proxyRoute,{status:b.status,retryAfterSeconds:Number(b.retryAfterSeconds)||0});}
+   catch{routeStateError=true;}
+   if(!current||b.id!==current.job.id||b.lease!==current.job.lease)return res.sendStatus(409);
+  }
+  current.finish({status:b.status,error:routeStateError?'Phone proxy cooldown storage needs inspection':String(b.error||'').slice(0,300),...(routeStateError?{pause:true}:{}),...(b.status==='rate_limited'?{retryAfterSeconds:Number(b.retryAfterSeconds)||0}:{}),...(b.status==='reauthorized'?{code:b.code}:{})});res.json({ok:true});
  });
  app.post('/recover',auth(token),(req,res)=>{
   const b=req.body;
@@ -100,10 +128,11 @@ function createBridge({express,token,now=Date.now,pickupMs=PICKUP_MS,resultMs=RE
  app.post('/claim',auth(token),(req,res)=>{
   const b=req.body;
   if(!validJob(b)||!b.displayName||String(b.displayName).length>100)return res.status(400).json({status:'error',error:'Invalid claim job'});
+  if(b.proxyRoute&&(!/^[a-f0-9]{24}$/.test(b.proxyRoute)||typeof selectRoute!=='function'))return res.status(503).json({status:'worker_unavailable',error:'Account proxy routes are not supported by this worker'});
   if(current)return res.status(409).json({status:'busy',error:'Browser claim already in progress'});
   const why=unavailable();
   if(why){log('claim for '+String(b.displayName).slice(0,100)+' offer '+short(b.offerId)+' refused: '+why);return res.status(503).json({status:'worker_unavailable',error:why});}
-  const job={id:crypto.randomUUID(),lease:crypto.randomBytes(24).toString('hex'),exchangeCode:b.exchangeCode,namespace:b.namespace,offerId:b.offerId,accountKey:b.accountKey,displayName:b.displayName};
+  const job={id:crypto.randomUUID(),lease:crypto.randomBytes(24).toString('hex'),exchangeCode:b.exchangeCode,namespace:b.namespace,offerId:b.offerId,accountKey:b.accountKey,displayName:b.displayName,...(b.proxyRoute?{proxyRoute:b.proxyRoute}:{})};
   hold(job,res,{pickup:pickupMs,result:resultMs,timeoutError:'Browser checkout timed out; verify library'});
  });
  return {app,extensionToken};

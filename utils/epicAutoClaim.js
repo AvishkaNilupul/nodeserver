@@ -14,6 +14,7 @@
 // how you get the whole account pool suspended in one wave).
 const axios = require("axios");
 const rateBackoff = require("./epicClaimBackoff");
+const claimRoutes = require("./epicClaimRoutes");
 const claimMetrics = require("./epicClaimMetrics");
 const {checkoutGapMs} = require("./epicCheckoutPacing");
 const {offerState} = require("./epicOfferWindow");
@@ -35,7 +36,7 @@ const { decrypt } = require("./secretBox");
 const WORKER_URL = process.env.EPIC_CLAIM_WORKER_URL || "";
 const WORKER_TOKEN = process.env.EPIC_CLAIM_WORKER_TOKEN || "";
 
-async function callWorker({ accessToken, namespace, offerId, capSolverKey, jobId, accountKey, displayName }) {
+async function callWorker({ accessToken, namespace, offerId, capSolverKey, jobId, accountKey, displayName, proxyRoute }) {
   const code = await epic.exchangeCode(accessToken);
   const res = await axios.post(
     WORKER_URL.replace(/\/$/, "") + "/claim",
@@ -47,6 +48,7 @@ async function callWorker({ accessToken, namespace, offerId, capSolverKey, jobId
       jobId,
       accountKey,
       displayName,
+      ...(proxyRoute ? {proxyRoute} : {}),
     },
     {
       headers: { Authorization: "Bearer " + WORKER_TOKEN },
@@ -63,6 +65,9 @@ async function callWorker({ accessToken, namespace, offerId, capSolverKey, jobId
       error: why ? why.slice(0, 300) : "worker HTTP " + res.status + ": " + JSON.stringify(res.data).slice(0, 200),
     };
   }
+  if (proxyRoute && res.data?.proxyRoute !== proxyRoute) {
+    return {status: "error", pause: true, error: "Phone proxy route proof did not match the assigned account"};
+  }
   return res.data;
 }
 
@@ -78,6 +83,7 @@ async function workerReady() {
     });
     const h = res.status === 200 && res.data && typeof res.data === "object" ? res.data : null;
     if (!h) return { ready: false, reason: "Mac claim bridge answered HTTP " + res.status };
+    if (claimRoutes.enabled && !h.supportsProxyRoutes) return {ready: false, reason: "Phone proxy route support is not ready"};
     // A bridge from before 2026-11-01 has no `ready` field.
     const ready = typeof h.ready === "boolean" ? h.ready : !!h.connected && !h.busy;
     if (ready) return { ready: true };
@@ -215,8 +221,11 @@ async function runClaim(acc, freebie, accessToken, opts) {
   if (lock) {
     return { attempted: false, status: "region_blocked", country: lock.country, reason: lock.reason, error: regionMessage(lock) };
   }
-  const retryAt = rateBackoff.until();
-  if (retryAt) return {attempted:false,status:"rate_limited",retryAt:new Date(retryAt).toISOString(),error:"Epic is limiting checkouts (HTTP 429), so claims are paused"};
+  const route = claimRoutes.forAccount(acc.accountId);
+  if (route && (!WORKER_URL || !WORKER_TOKEN)) return {attempted: false, status: 'worker_unavailable', error: 'Account routes require the phone worker'};
+  const backoff = route ? route.backoff : rateBackoff;
+  const retryAt = backoff.until();
+  if (retryAt) return {attempted:false,status:"rate_limited",...(route?{routeLimited:true,proxyRoute:route.id}:{}),retryAt:new Date(retryAt).toISOString(),error:"Epic is limiting checkouts (HTTP 429), so this route is paused"};
   const cfg = settings.getEpicAutoClaim();
   if (!cfg.enabled && !opts.manual) {
     return { attempted: false, status: "disabled" };
@@ -297,6 +306,7 @@ async function runClaim(acc, freebie, accessToken, opts) {
         jobId: acc.accountId.slice(0, 6) + "-" + Date.now(),
         accountKey: acc.accountId,
         displayName: acc.displayName,
+        ...(route ? {proxyRoute: route.id} : {}),
       });
     } else {
       result = await epic.autoClaimFreebie(
@@ -313,20 +323,24 @@ async function runClaim(acc, freebie, accessToken, opts) {
   const workerStatus = result.status;
   const retryAfterSeconds = Number(result.retryAfterSeconds);
   // A busy or unreachable worker never opened Epic's checkout.
-  if (!["busy", "worker_unavailable"].includes(result.status)) {
+  if (!["busy", "worker_unavailable"].includes(result.status) && !result.fromRouteCache) {
     state.nextCheckoutAt = Date.now() + checkoutGapMs();
   }
   if (EPIC_ANSWERED.has(result.status)) {
-    try { rateBackoff.settle(); } catch {}
+    try { backoff.settle(); } catch {}
   }
   if (result.status === "rate_limited") {
-    try { result.retryAt = new Date(rateBackoff.block(result.retryAfterSeconds)).toISOString(); }
+    try {
+      result.retryAt = new Date(backoff.block(result.retryAfterSeconds,
+        result.fromRouteCache ? {source: 'route_cache'} : {})).toISOString();
+      if (route) Object.assign(result, {routeLimited: true, proxyRoute: route.id});
+    }
     catch { result.error = "Epic rate limited claims; could not persist cooldown, check server storage"; }
   }
   // The Mac never opened a checkout, so there is no order to look for in the
   // library (that check is six reads over ~12 s per refused account).
   const verificationStarted = Date.now();
-  if (!["busy", "worker_unavailable"].includes(result.status)) {
+  if (!["busy", "worker_unavailable"].includes(result.status) && !result.fromRouteCache) {
     result = await verifyClaimResult(result, freebie.namespace, () => epic.getLibraryRecords(accessToken));
   }
   claimMetrics.record({workerStatus, status: result.status, workerMs,
@@ -380,8 +394,8 @@ function getStatus() {
     dailyCap: cfg.dailyCap,
     ...retryPolicy(cfg),
     todayCount: todayCount(),
-    rateLimitedUntil: rateBackoff.until() ? new Date(rateBackoff.until()).toISOString() : null,
-    rateLimit: rateBackoff.describe(),
+    rateLimitedUntil: !claimRoutes.enabled && rateBackoff.until() ? new Date(rateBackoff.until()).toISOString() : null,
+    rateLimit: claimRoutes.enabled ? {source: 'per_account_route'} : rateBackoff.describe(),
     checkoutGapMin: checkoutGapMs() / 60000,
     nextCheckoutAt: state.nextCheckoutAt > Date.now() ? new Date(state.nextCheckoutAt).toISOString() : null,
     recent: state.recent.slice(0, 20),

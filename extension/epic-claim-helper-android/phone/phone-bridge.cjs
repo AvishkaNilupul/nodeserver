@@ -12,6 +12,7 @@ const path = require('path');
 const crypto = require('crypto');
 const express = require('express');
 const { createBridge } = require(path.join(__dirname, 'extension-worker.cjs'));
+const {createRouteClient} = require('./proxy-routes.cjs');
 
 const VISIBLE_MS = 20000;
 const phoneWords = s => String(s)
@@ -27,10 +28,12 @@ const equal = (a, b) => {
 function createPhoneBridge({ token, serverUrl, now = Date.now, visibleMs = VISIBLE_MS, log = () => {} } = {}) {
   let visibleAt = 0;
   const hidden = () => now() - visibleAt > visibleMs;
+  const routes = createRouteClient();
   // Helper checkout deadline 180 s, stuck-tab check 190-195 s, bridge 210 s.
   // With the bridge's 60 s pickup budget this fits the server's 300 s request.
   const { app: bridge, extensionToken } = createBridge({ express, token, now,
-    resultMs: 210000, screenLocked: hidden, log });
+    resultMs: 210000, screenLocked: hidden, log,
+    selectRoute: routes.select, reportRoute: routes.report });
   // Added after the bridge's own routes, so its host check and JSON parser run first.
   bridge.post('/phone/visible', (req, res) => {
     if (!equal(req.get('authorization'), 'Bearer ' + extensionToken)) return res.sendStatus(401);

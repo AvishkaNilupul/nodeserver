@@ -1,3 +1,10 @@
 residential-proxy.json
 *.pid
 *.log
+proxy-control.sock
+proxy-routes.json*
+proxy-traffic.json*
+free-proxy*.json
+residential-proxy-new.json
+residential-new-exit.json
+_deploy_backup_*/

@@ -66,6 +66,11 @@ function createClaimBatch({plan, execute, schedule = setImmediate, wait = sleep}
         // Epic refusing this account's region is an answer, not a failure.
         if (job.state === 'region_unavailable') job.state = 'region_blocked';
         if (result.tokenNeedsLogin) job.message = 'Account needs reconnection';
+        if (result.pause) { batch.state = 'paused'; batch.reason = job.message || 'Inspect the phone before continuing'; break; }
+        if (job.state === 'rate_limited' && result.routeLimited) {
+          job.state = 'waiting_route'; job.retryAt = result.retryAt;
+          continue;
+        }
         if (['needs_captcha', 'worker_unavailable', 'busy', 'daily_cap', 'rate_limited'].includes(job.state)) {
           batch.state = 'paused'; batch.reason = job.message || job.state; break;
         }
@@ -73,7 +78,14 @@ function createClaimBatch({plan, execute, schedule = setImmediate, wait = sleep}
           job.message = job.message || job.state; job.state = 'error';
         }
       }
-      if (batch.state === 'running') batch.state = stopRequested ? 'stopped' : 'complete';
+      if (batch.state === 'running') {
+        const waiting = batch.jobs.filter(j => j.state === 'waiting_route');
+        if (waiting.length && !stopRequested) {
+          batch.state = 'paused'; batch.reason = 'HTTP 429; waiting for the affected proxy routes';
+          const times = waiting.map(j => Date.parse(j.retryAt)).filter(Number.isFinite);
+          batch.retryAt = new Date(times.length ? Math.min(...times) : Date.now() + 21600000).toISOString();
+        } else batch.state = stopRequested ? 'stopped' : 'complete';
+      }
     } catch {
       batch.state = 'error'; batch.reason = 'Batch interrupted; start again to recheck remaining games';
     } finally { active = false; batch.finishedAt = new Date().toISOString(); }

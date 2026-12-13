@@ -18,7 +18,7 @@ function createBackoff({file,now=Date.now}) {
   catch(e){if(e.code!=='ENOENT'&&!memoryUntil)memoryUntil=now()+DEFAULT_SECONDS*1000;}
   return memoryUntil>now()?memoryUntil:0;
  }
- function block(seconds) {
+ function block(seconds,{source}={}) {
   const n=Number(seconds),prev=read(),prevUntil=Number(prev.until)||0;
   // Files written before `seconds` was stored always held the 6-hour default.
   const prevSeconds=prev.seconds==null?(prevUntil?DEFAULT_SECONDS:0):Number(prev.seconds)||0;
@@ -31,8 +31,8 @@ function createBackoff({file,now=Date.now}) {
   const previousActiveUntil=until();
   memoryUntil=Math.max(previousActiveUntil,now()+duration*1000);
   write({until:memoryUntil,seconds:duration,reason:'Epic checkout HTTP 429',
-    observedAt:now(),source:Number.isFinite(n)&&n>0?'retry_after':'fallback',
-    retryAfterSeconds:Number.isFinite(n)&&n>0?n:null,
+    observedAt:now(),source:source==='route_cache'?'route_cache':Number.isFinite(n)&&n>0?'retry_after':'fallback',
+    retryAfterSeconds:source!=='route_cache'&&Number.isFinite(n)&&n>0?n:null,
     previousPausePreserved:previousActiveUntil>now()+duration*1000});
   return memoryUntil;
  }
@@ -46,7 +46,7 @@ function createBackoff({file,now=Date.now}) {
  function describe() {
   const activeUntil=until(),data=read();
   return {until:activeUntil?new Date(activeUntil).toISOString():null,
-    source:['retry_after','fallback'].includes(data.source)?data.source:'legacy_unknown',
+    source:['retry_after','fallback','route_cache'].includes(data.source)?data.source:'legacy_unknown',
     observedAt:Number.isFinite(data.observedAt)?new Date(data.observedAt).toISOString():null,
     seconds:Number.isFinite(data.seconds)?data.seconds:null,
     retryAfterSeconds:Number.isFinite(data.retryAfterSeconds)&&data.retryAfterSeconds>0?data.retryAfterSeconds:null};

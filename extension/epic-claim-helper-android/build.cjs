@@ -17,7 +17,7 @@ const fs = require('fs');
 const path = require('path');
 const { execFileSync } = require('child_process');
 
-const ANDROID_REV = 7;
+const ANDROID_REV = 8;
 const here = __dirname;
 const src = path.resolve(process.argv[2] || path.join(here, '..', 'epic-claim-helper'));
 const dist = path.join(here, 'dist');
@@ -40,6 +40,17 @@ for (const file of scripts) {
     const budgets = 'CHECKOUT_MS=120000,STUCK_MS=130000';
     if (!out.includes(budgets)) throw Error('Android checkout budget patch no longer matches source');
     out = out.replace(budgets, 'CHECKOUT_MS=180000,STUCK_MS=190000');
+    const cookies = "await ext.browsingData.removeCookies({origins:['https://www.epicgames.com']});";
+    if (!out.includes(cookies)) throw Error('Android cookie/route ordering patch no longer matches source');
+    out = out.replace(cookies, cookies + `
+  if(job.proxyRoute){
+   const route=await claimFetch(c,'/extension/route',{id:job.id,lease:job.lease});
+   if(!route.ok){if(route.finished)return;throw Error('Account proxy route was not verified');}
+  }`);
+    out = out.replace("path==='/extension/otp'?26000:8000", "path==='/extension/otp'?26000:path==='/extension/route'?15000:8000");
+    const clearJob = 'finally{await ext.storage.session.remove(CLAIM_JOB);}';
+    if (!out.includes(clearJob)) throw Error('Android completed-route patch no longer matches source');
+    out = out.replace(clearJob, clearJob + "\n   if(msg.status==='rate_limited')await ext.tabs.update(active.tabId,{url:c.origin+'/connect'}).catch(()=>{});");
     out += '\nsetInterval(pollBrowserClaims, 5000);\n';
     // Once a lease is accepted, setup errors must answer it instead of
     // leaving the bridge waiting for three minutes with no assigned tab.

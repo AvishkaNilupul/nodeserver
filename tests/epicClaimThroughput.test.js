@@ -17,6 +17,7 @@ function fixture(t){
  module,exports:module.exports,process:{env},Date:Clock,Set,Buffer,require:name=>{
   if(name==='axios')return {};
   if(name==='./epicClaimBackoff')return backoff;
+  if(name==='./epicClaimRoutes')return {enabled:false,forAccount:()=>null};
   if(name==='./epicClaimMetrics')return metrics;
   if(name==='./epicCheckoutPacing')return {checkoutGapMs:()=>checkoutGapMs(env,clock)};
   if(name==='./epicOfferWindow')return {offerState:o=>require('../utils/epicOfferWindow').offerState(o,clock)};

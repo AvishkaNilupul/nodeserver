@@ -1,5 +1,6 @@
 node_modules
 _epic_claim_metrics.json
+_epic_claim_routes/
 .env
 .env.local
 scripts/news-store.json

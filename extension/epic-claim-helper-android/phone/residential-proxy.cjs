@@ -45,15 +45,17 @@ function createTrafficMeter({file, now = Date.now} = {}) {
 }
 
 function createProxy(config, {meter = createTrafficMeter()} = {}) {
+  const getConfig = typeof config === 'function' ? config : () => config;
+  config = getConfig();
   if (!config.host || !Number.isInteger(config.port) || !config.username || !config.password) {
     throw Error('Residential proxy configuration is incomplete');
   }
-  const auth = 'Basic ' + Buffer.from(config.username + ':' + config.password).toString('base64');
-  const options = (method, target, headers = {}) => ({
-    host: config.host, port: config.port, method, path: target,
-    headers: { ...headers, 'proxy-authorization': auth },
-    timeout: 30000, agent: false,
-  });
+  const options = (method, target, headers = {}) => {
+    const current = getConfig();
+    const auth = 'Basic ' + Buffer.from(current.username + ':' + current.password).toString('base64');
+    return {host: current.host, port: current.port, method, path: target,
+      headers: {...headers, 'proxy-authorization': auth}, timeout: 30000, agent: false};
+  };
   const server = http.createServer((req, res) => {
     let target;
     try { target = new URL(req.url); } catch { res.writeHead(400).end(); return; }
@@ -73,6 +75,7 @@ function createProxy(config, {meter = createTrafficMeter()} = {}) {
       res.end('Residential proxy unavailable');
     });
     req.on('aborted', () => upstream.destroy());
+    res.on('close', () => upstream.destroy());
     req.pipe(upstream);
   });
   server.on('connect', (req, client, head) => {
@@ -103,6 +106,9 @@ function createProxy(config, {meter = createTrafficMeter()} = {}) {
     upstream.end();
   });
   server.on('clientError', (_err, socket) => socket.destroy());
+  const clients = new Set();
+  server.on('connection', socket => { clients.add(socket); socket.once('close', () => clients.delete(socket)); });
+  server.disconnectClients = () => { for (const socket of clients) socket.destroy(); };
   server.trafficSnapshot = meter.snapshot;
   return server;
 }
@@ -111,11 +117,18 @@ if (require.main === module) {
   const filename = process.env.EPIC_PHONE_PROXY_CONFIG || path.join(__dirname, 'residential-proxy.json');
   const config = JSON.parse(fs.readFileSync(filename, 'utf8'));
   const meter = createTrafficMeter({file: process.env.EPIC_PHONE_PROXY_METER_FILE || path.join(__dirname, 'proxy-traffic.json')});
-  const server = createProxy(config, {meter});
-  meter.flush();
+  let selectedConfig = config;
+  const server = createProxy(() => selectedConfig, {meter});
   const timer = setInterval(() => meter.flush(), 1000); timer.unref();
   server.on('close', () => { clearInterval(timer); meter.flush(); });
   for (const signal of ['SIGTERM', 'SIGINT']) process.once(signal, () => { meter.flush(); process.exit(0); });
-  server.listen(8124, '127.0.0.1', () => console.log('Firefox residential proxy listening on loopback:8124'));
+  server.listen(8124, '127.0.0.1', () => {
+    meter.flush();
+    const {createRouteController, startControl} = require('./proxy-routes.cjs');
+    const controller = createRouteController({config, file: path.join(__dirname, 'proxy-routes.json'),
+      setConfig: next => { server.disconnectClients(); selectedConfig = next; }});
+    startControl({socketPath: path.join(__dirname, 'proxy-control.sock'), controller});
+    console.log('Firefox residential proxy listening on loopback:8124');
+  });
 }
 module.exports = { createProxy, createTrafficMeter };
