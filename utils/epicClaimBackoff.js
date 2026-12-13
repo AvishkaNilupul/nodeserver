@@ -23,11 +23,17 @@ function createBackoff({file,now=Date.now}) {
   // Files written before `seconds` was stored always held the 6-hour default.
   const prevSeconds=prev.seconds==null?(prevUntil?DEFAULT_SECONDS:0):Number(prev.seconds)||0;
   let duration;
-  if(Number.isFinite(n)&&n>0)duration=Math.max(60,Math.min(MAX_SECONDS,n));
+  // A server-provided wait is authoritative, even when longer than our
+  // maximum fallback. Never shorten Epic's Retry-After to the local cap.
+  if(Number.isFinite(n)&&n>0)duration=Math.max(60,n);
   else if(prevSeconds>0&&prevUntil&&now()-prevUntil<REPEAT_WINDOW_MS)duration=Math.min(MAX_SECONDS,prevSeconds*2);
   else duration=DEFAULT_SECONDS;
-  memoryUntil=Math.max(until(),now()+duration*1000);
-  write({until:memoryUntil,seconds:duration,reason:'Epic checkout HTTP 429'});
+  const previousActiveUntil=until();
+  memoryUntil=Math.max(previousActiveUntil,now()+duration*1000);
+  write({until:memoryUntil,seconds:duration,reason:'Epic checkout HTTP 429',
+    observedAt:now(),source:Number.isFinite(n)&&n>0?'retry_after':'fallback',
+    retryAfterSeconds:Number.isFinite(n)&&n>0?n:null,
+    previousPausePreserved:previousActiveUntil>now()+duration*1000});
   return memoryUntil;
  }
  // Epic answered a checkout normally: its limit has cleared, so the next 429
@@ -37,6 +43,14 @@ function createBackoff({file,now=Date.now}) {
   if(!prev.until||prev.seconds===0||Number(prev.until)>now())return;
   try { write({...prev,seconds:0}); } catch {}
  }
- return {until,block,settle};
+ function describe() {
+  const activeUntil=until(),data=read();
+  return {until:activeUntil?new Date(activeUntil).toISOString():null,
+    source:['retry_after','fallback'].includes(data.source)?data.source:'legacy_unknown',
+    observedAt:Number.isFinite(data.observedAt)?new Date(data.observedAt).toISOString():null,
+    seconds:Number.isFinite(data.seconds)?data.seconds:null,
+    retryAfterSeconds:Number.isFinite(data.retryAfterSeconds)&&data.retryAfterSeconds>0?data.retryAfterSeconds:null};
+ }
+ return {until,block,settle,describe};
 }
 module.exports={createBackoff,...createBackoff({file:path.join(__dirname,'../_epic_claim_backoff.json')})};

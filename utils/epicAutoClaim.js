@@ -14,6 +14,8 @@
 // how you get the whole account pool suspended in one wave).
 const axios = require("axios");
 const rateBackoff = require("./epicClaimBackoff");
+const claimMetrics = require("./epicClaimMetrics");
+const {checkoutGapMs} = require("./epicCheckoutPacing");
 const {offerState} = require("./epicOfferWindow");
 const region = require("./epicRegion");
 let claimRunning = false;
@@ -98,12 +100,6 @@ const state = {
 // Minimum gap between two checkouts that reach Epic. 2026-10-29: 17
 // checkouts in 27 minutes got Epic's HTTP 429 on confirm-order, and the
 // limit still held 13 h later. EPIC_CHECKOUT_GAP_MIN overrides (0 = off).
-const DEFAULT_CHECKOUT_GAP_MIN = 5;
-function checkoutGapMs() {
-  const raw = process.env.EPIC_CHECKOUT_GAP_MIN;
-  const min = raw == null || raw === "" || !Number.isFinite(Number(raw)) ? DEFAULT_CHECKOUT_GAP_MIN : Number(raw);
-  return Math.max(0, min) * 60000;
-}
 // Statuses that prove Epic's checkout answered normally (no 429).
 const EPIC_ANSWERED = new Set(["claimed", "already_owned", region.REFUSED, "not_free"]);
 
@@ -290,6 +286,7 @@ async function runClaim(acc, freebie, accessToken, opts) {
   const attemptDay = todayKey();
   bumpDayCount();
   let result;
+  const workerStarted = Date.now();
   try {
     if (WORKER_URL && WORKER_TOKEN) {
       result = await callWorker({
@@ -312,6 +309,9 @@ async function runClaim(acc, freebie, accessToken, opts) {
   } catch (err) {
     result = { status: WORKER_URL && ["ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "ECONNABORTED", "EHOSTUNREACH", "ENOTFOUND", "EPIPE"].includes(err.code) ? "worker_unavailable" : "error", error: err.message || String(err) };
   }
+  const workerMs = Date.now() - workerStarted;
+  const workerStatus = result.status;
+  const retryAfterSeconds = Number(result.retryAfterSeconds);
   // A busy or unreachable worker never opened Epic's checkout.
   if (!["busy", "worker_unavailable"].includes(result.status)) {
     state.nextCheckoutAt = Date.now() + checkoutGapMs();
@@ -325,9 +325,13 @@ async function runClaim(acc, freebie, accessToken, opts) {
   }
   // The Mac never opened a checkout, so there is no order to look for in the
   // library (that check is six reads over ~12 s per refused account).
+  const verificationStarted = Date.now();
   if (!["busy", "worker_unavailable"].includes(result.status)) {
     result = await verifyClaimResult(result, freebie.namespace, () => epic.getLibraryRecords(accessToken));
   }
+  claimMetrics.record({workerStatus, status: result.status, workerMs,
+    verificationMs: Date.now() - verificationStarted, retryAfterSeconds,
+    verified: result.verified});
   if (["busy", "worker_unavailable", "rate_limited"].includes(result.status)) {
     state.dayCounts[attemptDay] = Math.max(0, (state.dayCounts[attemptDay] || 0) - 1);
     return { attempted: false, ...result };
@@ -377,6 +381,7 @@ function getStatus() {
     ...retryPolicy(cfg),
     todayCount: todayCount(),
     rateLimitedUntil: rateBackoff.until() ? new Date(rateBackoff.until()).toISOString() : null,
+    rateLimit: rateBackoff.describe(),
     checkoutGapMin: checkoutGapMs() / 60000,
     nextCheckoutAt: state.nextCheckoutAt > Date.now() ? new Date(state.nextCheckoutAt).toISOString() : null,
     recent: state.recent.slice(0, 20),
