@@ -48,6 +48,9 @@ for (const file of scripts) {
    if(!route.ok){if(route.finished)return;throw Error('Account proxy route was not verified');}
   }`);
     out = out.replace("path==='/extension/otp'?26000:8000", "path==='/extension/otp'?26000:path==='/extension/route'?15000:8000");
+    const authorization = "headers:{Authorization:'Bearer '+connection.token,";
+    if (!out.includes(authorization)) throw Error('Android route capability patch no longer matches source');
+    out = out.replace(authorization, authorization + "'X-Epic-Proxy-Routes':'1',");
     const clearJob = 'finally{await ext.storage.session.remove(CLAIM_JOB);}';
     if (!out.includes(clearJob)) throw Error('Android completed-route patch no longer matches source');
     out = out.replace(clearJob, clearJob + "\n   if(msg.status==='rate_limited')await ext.tabs.update(active.tabId,{url:c.origin+'/connect'}).catch(()=>{});");

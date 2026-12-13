@@ -13,7 +13,9 @@ const short=s=>String(s||'').slice(0,8);
 function createBridge({express,token,now=Date.now,pickupMs=PICKUP_MS,resultMs=RESULT_MS,screenLocked=()=>false,log=()=>{},setTimer=setTimeout,clearTimer=clearTimeout,selectRoute=null,reportRoute=null}) {
  if(!token)throw Error('Worker token required');
  const extensionToken=crypto.createHmac('sha256',token).update('epic-claim-extension-v1').digest('hex');
- const app=express();let current=null,lastSeen=0;
+ const app=express();let current=null,lastSeen=0,routeHelperSeen=0;
+ const markExtension=req=>{lastSeen=now();if(req.get('x-epic-proxy-routes')==='1')routeHelperSeen=now();};
+ const routeHelperReady=()=>typeof selectRoute==='function'&&routeHelperSeen>0&&now()-routeHelperSeen<SEEN_MS;
  const label=job=>'job '+short(job.id)+' '+(job.mode==='recover'?'recover ':'')+job.displayName+(job.offerId?' offer '+short(job.offerId):'');
  // Labels of finished jobs (never the job: a recovery job holds a login), so
  // a result that arrives too late can still be logged by name.
@@ -63,15 +65,16 @@ function createBridge({express,token,now=Date.now,pickupMs=PICKUP_MS,resultMs=RE
  });
  app.get('/health',auth(token),(_req,res)=>{
   const why=unavailable(),busy=!!current;
-  res.json({ok:true,mode:'extension',supportsProxyRoutes:typeof selectRoute==='function',connected:connected(),busy,screenLocked:!!screenLocked(),ready:!why&&!busy,lastSeenSecondsAgo:seenAgo(),...(why?{reason:why}:busy?{reason:'Mac is running another claim'}:{})});
+  res.json({ok:true,mode:'extension',supportsProxyRoutes:routeHelperReady(),connected:connected(),busy,screenLocked:!!screenLocked(),ready:!why&&!busy,lastSeenSecondsAgo:seenAgo(),...(why?{reason:why}:busy?{reason:'Mac is running another claim'}:{})});
  });
- app.get('/extension/status',auth(extensionToken),(_req,res)=>{lastSeen=now();res.json({ok:true});});
- app.get('/extension/next',auth(extensionToken),(_req,res)=>{
-  lastSeen=now();if(!current||current.assigned)return res.json({job:null});
+ app.get('/extension/status',auth(extensionToken),(req,res)=>{markExtension(req);res.json({ok:true});});
+ app.get('/extension/next',auth(extensionToken),(req,res)=>{
+  markExtension(req);if(!current||current.assigned||(current.job.proxyRoute&&req.get('x-epic-proxy-routes')!=='1'))return res.json({job:null});
   current.assigned=true;current.assign();res.json({job:current.job});
  });
  // Called only after the helper has cleared the previous account's cookies.
  app.post('/extension/route',auth(extensionToken),async(req,res)=>{
+  markExtension(req);
   const b=req.body||{};
   if(!current||!current.assigned||b.id!==current.job.id||b.lease!==current.job.lease||!current.job.proxyRoute||current.routePreparing)return res.sendStatus(409);
   const job=current.job;
@@ -96,7 +99,7 @@ function createBridge({express,token,now=Date.now,pickupMs=PICKUP_MS,resultMs=RE
   try{const r=await fetch('http://127.0.0.1:3999/api/accounts/'+encodeURIComponent(email)+'/otp?for=epic&since='+encodeURIComponent(since)+'&via=graph',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}',signal:AbortSignal.timeout(23000)});const data=await r.json();res.json({ok:true,...(data.ok&&/^\d{6}$/.test(data.code||'')?{code:data.code}:{waiting:true})});}catch{res.json({ok:true,waiting:true});}
  });
  app.post('/extension/result',auth(extensionToken),async(req,res)=>{
-  lastSeen=now();const b=req.body||{};
+  markExtension(req);const b=req.body||{};
   if(!current||b.id!==current.job.id||b.lease!==current.job.lease){
    // Usually the helper's own answer after the bridge already gave up: it is
    // the only record of what the claim tab actually saw.
@@ -128,7 +131,7 @@ function createBridge({express,token,now=Date.now,pickupMs=PICKUP_MS,resultMs=RE
  app.post('/claim',auth(token),(req,res)=>{
   const b=req.body;
   if(!validJob(b)||!b.displayName||String(b.displayName).length>100)return res.status(400).json({status:'error',error:'Invalid claim job'});
-  if(b.proxyRoute&&(!/^[a-f0-9]{24}$/.test(b.proxyRoute)||typeof selectRoute!=='function'))return res.status(503).json({status:'worker_unavailable',error:'Account proxy routes are not supported by this worker'});
+  if(b.proxyRoute&&(!/^[a-f0-9]{24}$/.test(b.proxyRoute)||!routeHelperReady()))return res.status(503).json({status:'worker_unavailable',error:'Account proxy routes are not supported by this worker/helper'});
   if(current)return res.status(409).json({status:'busy',error:'Browser claim already in progress'});
   const why=unavailable();
   if(why){log('claim for '+String(b.displayName).slice(0,100)+' offer '+short(b.offerId)+' refused: '+why);return res.status(503).json({status:'worker_unavailable',error:why});}
