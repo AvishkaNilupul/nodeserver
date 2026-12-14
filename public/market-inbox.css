@@ -535,6 +535,11 @@ p {
   color: #9a3412;
   background: #ffedd5;
 }
+.badge.gameflip,
+.avtr.gameflip {
+  color: #5b21b6;
+  background: #ede9fe;
+}
 .tag.waiting {
   color: var(--deep);
   font-weight: 550;
@@ -580,7 +585,8 @@ p {
 #order {
   user-select: all;
 }
-#paReadNote {
+#paReadNote,
+#gfReadNote {
   margin: 0;
   padding: 6px 12px;
   text-align: center;

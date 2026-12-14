@@ -1,5 +1,6 @@
 const { spawn } = require("node:child_process");
 const { createHash, randomBytes } = require("node:crypto");
+const { setTimeout: delay } = require("node:timers/promises");
 const path = require("node:path");
 const root = path.resolve(__dirname, "..");
 const digest = (parts) => createHash("sha256").update(JSON.stringify(parts)).digest("hex");
@@ -8,6 +9,7 @@ const patterns = {
   eldorado: /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/,
   ggsel: /^[1-9]\d{0,14}$/,
   playerauctions: /^[1-9]\d{0,14}$/,
+  gameflip: /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/,
 };
 const errors = {
   invalid: "Check the conversation and reply text.",
@@ -99,7 +101,7 @@ function queryFor(market, action, input) {
     ensure(input.unread === undefined || typeof input.unread === "boolean");
     if (input.unread) {
       q.unread = true;
-      q.days = pageLimit ? null : 90;
+      q.days = pageLimit ? null : market === "gameflip" ? 14 : 90;
     }
     if (input.cursor !== undefined) {
       ensure(Number.isSafeInteger(input.cursor) && input.cursor > 0);
@@ -116,7 +118,7 @@ function queryFor(market, action, input) {
   else if (market === "playerauctions") q.thread = Number(input.thread);
   else q.thread = input.thread;
   if (action !== "thread") {
-    if (market === "playerauctions" && typeof input.reply === "string")
+    if ((market === "playerauctions" || market === "gameflip") && typeof input.reply === "string")
       ensure(input.reply.trim().length <= 1000, "too_long");
     ensure(
       typeof input.reply === "string" &&
@@ -151,7 +153,7 @@ function publicThread(t, market) {
       ? {
           messages: t.messages,
           limited: !!t.historyLimitReached,
-          ...(market === "playerauctions" ? { replyLimit: t.replyLimit } : {}),
+          ...(market === "playerauctions" || market === "gameflip" ? { replyLimit: t.replyLimit } : {}),
           revision: digest([
             market,
             thread,
@@ -166,7 +168,7 @@ function publicThread(t, market) {
   };
 }
 
-function createInbox({ worker = invoke, clock = Date.now } = {}) {
+function createInbox({ worker = invoke, clock = Date.now, pause = delay } = {}) {
   const cache = new Map(),
     pending = new Map(),
     tickets = new Map(),
@@ -177,16 +179,30 @@ function createInbox({ worker = invoke, clock = Date.now } = {}) {
   function invalidate(market) {
     for (const [k, v] of cache) if (v.market === market) cache.delete(k);
   }
-  function execute(market, query) {
+  function execute(market, query, expires) {
     const queue = queues.get(market) || { tail: Promise.resolve(), count: 0 };
     ensure(queue.count < (query.send ? 1 : 4), "busy");
     queues.set(market, queue);
     queue.count++;
     const queuedAt = clock();
     const result = queue.tail
-      .then(() => {
+      .then(async () => {
         ensure(clock() - queuedAt < 10000, "busy");
-        return worker(market, query);
+        if (market !== "gameflip") return worker(market, query);
+        // A throttle also stops the fulfiller. Refuse queued work and
+        // fresh requests for a minute instead of retrying a failed call.
+        ensure(!queue.throttledUntil || clock() >= queue.throttledUntil, "rate_limited");
+        const remaining = (queue.nextRun || 0) - clock();
+        if (remaining > 0) await pause(remaining);
+        ensure(clock() >= (queue.nextRun || 0), "busy");
+        if (query.send) ensure(clock() < expires, "changed");
+        try {
+          const result = await worker(market, query);
+          if (result.status === "rate_limited") queue.throttledUntil = clock() + 60000;
+          return result;
+        } finally {
+          queue.nextRun = clock() + 10000;
+        }
       })
       .finally(() => {
         queue.count--;
@@ -197,6 +213,12 @@ function createInbox({ worker = invoke, clock = Date.now } = {}) {
     return result;
   }
   async function list(market, query) {
+    // Both Gameflip filters cover the same capped set. Switching tabs must
+    // not spend a second set of calls against the fulfiller's key.
+    if (market === "gameflip" && query.unread) {
+      const recent = await list(market, { days: 14 });
+      return { ...recent, threads: recent.threads.filter((t) => t.unread) };
+    }
     const key = JSON.stringify([market, query]);
     if (cache.get(key)?.until > clock()) return cache.get(key).data;
     if (pending.has(key)) return pending.get(key);
@@ -214,7 +236,7 @@ function createInbox({ worker = invoke, clock = Date.now } = {}) {
         };
         for (const [k, v] of cache) if (v.until <= clock()) cache.delete(k);
         if (cache.size >= 24) cache.delete(cache.keys().next().value);
-        cache.set(key, { data, market, until: clock() + 25000 });
+        cache.set(key, { data, market, until: clock() + (market === "gameflip" ? 60000 : 25000) });
         return data;
       })
       .finally(() => pending.delete(key));
@@ -235,8 +257,15 @@ function createInbox({ worker = invoke, clock = Date.now } = {}) {
       sending.add(channel);
       try {
         q.send = grant.preview;
-        const r = await execute(market, q);
+        if (market === "gameflip") q.exchange = grant.exchange;
+        const r = await execute(market, q, grant.until);
         ensure(r.status === "sent", r.status);
+        if (market === "gameflip") {
+          ensure(r.thread, "unconfirmed");
+          const thread = publicThread(r.thread, market);
+          ensure(thread.thread === input.thread && thread.messages, "unconfirmed");
+          return { sent: true, at: r.at, thread };
+        }
         return { sent: true, at: r.at };
       } finally {
         sending.delete(channel);
@@ -252,8 +281,12 @@ function createInbox({ worker = invoke, clock = Date.now } = {}) {
     ensure(thread.revision === input.revision && /^[a-f0-9]{20}$/.test(r.preview), "changed");
     ensure(tickets.size < 100, "busy");
     const ticket = randomBytes(24).toString("hex");
-    tickets.set(ticket, { key, channel, preview: r.preview, until: clock() + 120000 });
+    // Only the trusted preview can supply the exchange participants. Reuse
+    // them for send so the worker can afford both reads around the POST.
+    const grant = { key, channel, preview: r.preview, until: clock() + 120000 };
+    if (market === "gameflip") grant.exchange = r.exchange;
+    tickets.set(ticket, grant);
     return { ticket, market, thread: thread.thread, name: thread.name, order: thread.order };
   };
 }
-module.exports = { createInbox, InboxError, queryFor, publicThread };
+module.exports = { createInbox, InboxError, queryFor, publicThread, gameflipId: patterns.gameflip };

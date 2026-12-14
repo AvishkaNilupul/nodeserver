@@ -369,3 +369,98 @@ test("a slow seller session does not block another marketplace or allow overlapp
   await Promise.all([initial, unread]);
   assert.deepEqual(calls, ["g2g", "ggsel", "g2g"]);
 });
+
+const gameflipThread = "e1f01234-4678-4abc-9831-123456789abc";
+test("Gameflip accepts only exchange UUIDs and rejects cursors and client-supplied participants", () => {
+  const thread = gameflipThread;
+  assert.deepEqual(queryFor("gameflip", "thread", { thread }), { thread, days: 14 });
+  assert.deepEqual(queryFor("gameflip", "list", { unread: true }), { unread: true, days: 14 });
+  for (const value of [
+    "123",
+    thread + "/message",
+    thread.replace("-4abc", "-3abc"),
+    thread.replace("-9831", "-7831"),
+  ])
+    assert.throws(() => queryFor("gameflip", "thread", { thread: value }), { code: "invalid" });
+  assert.throws(() => queryFor("gameflip", "list", { cursor: 1 }), { code: "invalid" });
+  assert.throws(
+    () => queryFor("gameflip", "send", { thread, reply, ticket: "f".repeat(48), exchange: {} }),
+    { code: "invalid" },
+  );
+  assert.throws(
+    () =>
+      queryFor("gameflip", "preview", {
+        thread,
+        reply: "x".repeat(1001),
+        revision: "a".repeat(64),
+      }),
+    { code: "too_long" },
+  );
+});
+
+test("Gameflip shares a 60 s list cache across filters and spaces workers 10 s after completion", async () => {
+  let now = 0;
+  const calls = [];
+  const handle = createInbox({
+    clock: () => now,
+    pause: async (ms) => {
+      now += ms;
+    },
+    worker: async (market, q) => {
+      calls.push([market, now]);
+      now += 200;
+      if (market !== "gameflip") return { status: "ok", threads: [] };
+      const t = { thread: gameflipThread, unread: true };
+      if (q.thread) t.messages = [];
+      return {
+        status: "ok",
+        threads: q.thread ? [t] : [t, { thread: gameflipThread.replace("e1f0", "f1f0"), unread: false }],
+        limited: true,
+      };
+    },
+  });
+  const list = (unread = false) => handle("gameflip", "list", { unread }, "one");
+  const open = () => handle("gameflip", "thread", { thread: gameflipThread }, "one");
+  const [recent, unread] = await Promise.all([list(), list(true)]);
+  assert.equal(recent.threads.length, 2);
+  assert.equal(unread.threads.length, 1);
+  assert.equal(unread.limited, true);
+  assert.equal(recent.cursor, null);
+  await handle("ggsel", "list", {}, "one");
+  await open();
+  await open();
+  assert.deepEqual(calls, [
+    ["gameflip", 0],
+    ["ggsel", 200],
+    ["gameflip", 10200],
+    ["gameflip", 20400],
+  ]);
+  now = 60199;
+  await list();
+  assert.equal(calls.length, 4);
+  now++;
+  await list(true);
+  assert.deepEqual(calls.at(-1), ["gameflip", 60200]);
+});
+
+test("Gameflip 429 stops queued work immediately without blocking other markets", async () => {
+  const calls = [];
+  let now = 0;
+  const handle = createInbox({
+    clock: () => now,
+    pause: async () => assert.fail("must not sleep and retry"),
+    worker: async (market) => {
+      calls.push(market);
+      return market === "gameflip" ? { status: "rate_limited" } : { status: "ok", threads: [] };
+    },
+  });
+  const read = () => handle("gameflip", "thread", { thread: gameflipThread }, "one");
+  await Promise.all([read(), read()].map((p) => assert.rejects(p, { code: "rate_limited" })));
+  now = 59999;
+  await assert.rejects(read(), { code: "rate_limited" });
+  await handle("ggsel", "list", {}, "one");
+  assert.deepEqual(calls, ["gameflip", "ggsel"]);
+  now++;
+  await assert.rejects(read(), { code: "rate_limited" });
+  assert.deepEqual(calls, ["gameflip", "ggsel", "gameflip"]);
+});

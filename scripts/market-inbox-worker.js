@@ -130,6 +130,7 @@ async function main() {
     }
     if (market === "ggsel") return await require("./ggsel-inbox").main(query);
     if (market === "playerauctions") return finish(await require("./playerauctions-inbox").main(query));
+    if (market === "gameflip") return finish(await require("./gameflip-inbox").main(query));
     if (market !== "g2g") return finish(problem("invalid"));
     require("dotenv").config({ quiet: true });
     finish(await g2g(query));

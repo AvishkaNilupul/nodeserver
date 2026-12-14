@@ -7,6 +7,7 @@
     eldorado: "Eldorado",
     ggsel: "GGSel",
     playerauctions: "PlayerAuctions",
+    gameflip: "Gameflip",
   };
   const sources = Object.keys(markets);
   const entries = new Map(),
@@ -111,7 +112,7 @@
       loading = sources.some((m) => states[m]?.loading);
     $("scope").textContent =
       (mode === "unread"
-        ? "Unread · G2G and Eldorado up to 90 days · GGSel all dates · PlayerAuctions latest 250"
+        ? "Unread · G2G and Eldorado up to 90 days · GGSel all dates · PlayerAuctions latest 250 · Gameflip only when flagged"
         : "Last 14 days") +
       " · " +
       threads.length +
@@ -150,7 +151,12 @@
         $("more").append(button("More " + markets[m], () => load(m, s.cursor)));
       const pa = m === "playerauctions";
       if (s.limited) {
-        const scope = pa ? "Latest 250 inbox entries" : "Latest 100 private chats";
+        const scope =
+          m === "gameflip"
+            ? "Checked up to 3 recent orders on the first sales page"
+            : pa
+              ? "Latest 250 inbox entries"
+              : "Latest 100 private chats";
         $("more").append(node("div", "", markets[m] + " · " + scope));
       }
       if (s.unreadNonOrder) {
@@ -221,6 +227,7 @@
   }
   function peer(t) {
     $("paReadNote").hidden = t.market !== "playerauctions";
+    $("gfReadNote").hidden = t.market !== "gameflip";
     $("buyer").textContent = label(t);
     $("source").replaceChildren(marketBadge(t));
     $("order").textContent =
@@ -338,7 +345,17 @@
       drafts.delete(selected);
       busy = false;
       review = null;
-      await open(active, "Sent and verified on " + markets[market] + ".");
+      const success = "Sent and verified on " + markets[market] + ".";
+      if (market === "gameflip") {
+        // The worker already fetched the verified chat. Avoid two more API calls.
+        active = data.thread;
+        entries.set(selected, active);
+        $("reply").value = "";
+        peer(active);
+        showMessages(active);
+        notice(success, true);
+        render();
+      } else await open(active, success);
     } catch (e) {
       notice(e.message + " Check the conversation before sending again.");
       active = null;
@@ -369,8 +386,8 @@
   };
   $("search").oninput = render;
   $("refresh").onclick = () => {
-    // PA detail marks read. Only reload it from the conversation itself.
-    if (active && active.market !== "playerauctions") open(active);
+    // PA detail marks read and Gameflip shares a tight budget with fulfillment.
+    if (active && !["playerauctions", "gameflip"].includes(active.market)) open(active);
     refresh();
   };
   for (const b of $("tabs").children)
