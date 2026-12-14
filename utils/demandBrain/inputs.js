@@ -14,7 +14,11 @@
 //     probeGate (two task reads), researchForGame + internalSalesForGame (database reads),
 //     demandAllocation and marketStockFloor (pure). Never freshResearchForGame: that re-scans a
 //     marketplace;
-//   * the no-claim feeder's demand snapshot and sale evidence (utils/farmDemand, database reads).
+//   * the auto-farm's probe tasks (model v2's cold-start rule), two projected, indexed finds: the
+//     rows its probe gate counts as a cooldown (live games only, only while probeColdStart is on),
+//     and the probes in flight its probe budget counts (when any game is live);
+//   * the no-claim feeder's demand snapshot — twice, once per burst-guard setting, so v2 and v2g
+//     come from the same evidence — and its sale evidence (utils/farmDemand, database reads).
 //     Never unclaimedAllocator.plan(): it reads the Pi and overwrites the allocator's plan.
 // Nothing here writes, calls a marketplace, opens SSH or touches a setting.
 const model = require("./model");
@@ -26,6 +30,8 @@ const ENGINE_CONCURRENCY = 3;
 const MAX_CLAIM_GAMES = 250;
 // Grouped connection rows (one per sold account per game): ~1,100 over 135 days on 2026-10-02.
 const CONNECTED_GROUP_CAP = 50000;
+// Failed probes read per run (17 of 20 finished probes had failed by 2026-10-02): a runaway bound.
+const PROBE_HISTORY_CAP = 5000;
 
 function realDeps() {
   return {
@@ -38,6 +44,7 @@ function realDeps() {
     farmDemand: require("../farmDemand"),
     TwitchCampaign: require("../../models/TwitchCampaign"),
     SaleSignal: require("../../models/SaleSignal"),
+    AutoFarmTask: require("../../models/AutoFarmTask"),
     normGame: require("../priceTracker/setIdentity").normGame,
   };
 }
@@ -152,13 +159,16 @@ const noclaimKeysOf = (af, normGame) => [...new Set((af.noClaimGames || []).map(
 
 /**
  * Live drop campaigns, as the lane engine sees them (active, status ACTIVE, not ended).
- * @returns {{ claim: Map<key,{label,n,endAt,hoursLeft}>, noclaim: Set<string>, read: number }} —
- *          `noclaim` holds the raw labels of live no-claim campaigns (bucketed by the caller).
+ * @returns {{ claim: Map<key,{label,labels,n,endAt,hoursLeft,startAt}>, noclaim: Set<string>, read: number }} —
+ *          `labels` holds every raw label the game's live campaigns carry (the engine keys its
+ *          tasks by the raw label); `startAt` the oldest live campaign's start (the cold-probe
+ *          budget's queue order); `noclaim` the raw labels of live no-claim campaigns (bucketed by
+ *          the caller).
  */
 async function liveCampaigns(d, now, rules) {
   const rows = await d.TwitchCampaign.find(
     { active: true, status: "ACTIVE", $or: [{ endAt: null }, { endAt: { $gt: new Date(now) } }] },
-    { game: 1, endAt: 1 },
+    { game: 1, endAt: 1, startAt: 1 },
   )
     .limit(5000)
     .lean();
@@ -173,16 +183,65 @@ async function liveCampaigns(d, now, rules) {
     const key = d.normGame(c.game);
     if (!key) continue;
     const end = c.endAt ? new Date(c.endAt).getTime() : null;
+    const start = c.startAt ? new Date(c.startAt).getTime() : NaN;
     const cur = claim.get(key);
-    if (!cur) claim.set(key, { label: c.game, n: 1, endAt: end });
+    if (!cur) claim.set(key, { label: c.game, labels: [c.game], n: 1, endAt: end, startAt: Number.isFinite(start) ? start : null });
     else {
       cur.n++;
+      if (!cur.labels.includes(c.game)) cur.labels.push(c.game);
       // The campaign that runs longest is the one a farm decision is about.
       if (end == null || (cur.endAt != null && end > cur.endAt)) cur.endAt = end;
+      if (Number.isFinite(start) && (cur.startAt == null || start < cur.startAt)) cur.startAt = start;
     }
   }
   for (const v of claim.values()) v.hoursLeft = v.endAt == null ? null : (v.endAt - now) / 3600000;
   return { claim, noclaim, read: rows.length };
+}
+
+/**
+ * Games the auto-farm already probed and gave up on (model v2's cold-start rule): a task stamped
+ * probeOutcome "expired" — its campaign ended, or the stop-loss fired, with 0 sales — and completed
+ * inside the re-probe cooldown. The predicate is the engine's own probe gate (decide.probeGate:
+ * game, probeOutcome, completedAt ≥ now − probeCooldownDays), asked once for every label of the
+ * live games instead of once per game: one projected read on the indexed `game` field.
+ * @returns {Promise<{ duds: Map<string, number>, truncated: boolean }>} game key -> the newest such
+ *          completedAt (epoch ms); `truncated` when the read hit PROBE_HISTORY_CAP
+ */
+async function expiredProbes(d, labels, now, cooldownDays) {
+  const duds = new Map();
+  if (!labels.length) return { duds, truncated: false };
+  const rows = await d.AutoFarmTask.find(
+    { game: { $in: labels }, probeOutcome: "expired", completedAt: { $gte: new Date(now - cooldownDays * DAY) } },
+    { game: 1, completedAt: 1 },
+  )
+    .limit(PROBE_HISTORY_CAP)
+    .lean();
+  for (const r of rows) {
+    const key = d.normGame(r.game);
+    const at = r.completedAt ? new Date(r.completedAt).getTime() : NaN;
+    if (!key || !Number.isFinite(at)) continue;
+    if (!(duds.get(key) >= at)) duds.set(key, at);
+  }
+  return { duds, truncated: rows.length >= PROBE_HISTORY_CAP };
+}
+
+/**
+ * The auto-farm's probes in flight, as its probe budget counts them (decide.probeGate's second
+ * query: decision "probe", status active or planned — a planned task holds its slot too): one
+ * projected read on the { decision, decidedAt } index. `byKey` is per game key, for the brain's
+ * budget pass (a game's own probe never counts against it).
+ * @returns {Promise<{ total: number, byKey: Map<string, number>, truncated: boolean }>}
+ */
+async function inFlightProbes(d) {
+  const rows = await d.AutoFarmTask.find({ decision: "probe", status: { $in: ["active", "planned"] } }, { game: 1 })
+    .limit(PROBE_HISTORY_CAP)
+    .lean();
+  const byKey = new Map();
+  for (const r of rows) {
+    const key = d.normGame(r.game);
+    if (key) byKey.set(key, (byKey.get(key) || 0) + 1);
+  }
+  return { total: rows.length, byKey, truncated: rows.length >= PROBE_HISTORY_CAP };
 }
 
 /**
@@ -219,16 +278,24 @@ async function oldVerdicts(d, games, af) {
 }
 
 // The no-claim feeder's sale evidence (every source, first-evidence dated) as entries per bucket,
-// or null when this build of utils/farmDemand does not export it.
+// or null when this build of utils/farmDemand does not export it. An entry is { t, m, p }, plus
+// `pack: true` for a unit the feeder marks as sold in a bulk pack: the burst guard (v2g) counts it
+// raw, and its market alone cannot say so. A failed bulk-pack lookup (`packError`) would let packs
+// read as ordinary sales and inflate v2g, so the evidence is unreadable for that run — the feeder
+// withholds its own guarded snapshot on the same error.
 async function noclaimEvidence(FD) {
   if (!FD || typeof FD.saleEvidenceByBucket !== "function") return null;
   const ev = await FD.saleEvidenceByBucket({ days: model.HISTORY_DAYS });
+  if (ev && ev.packError) throw new Error("its bulk-pack lookup failed: " + ev.packError);
   const map = new Map();
   for (const [bucket, units] of (ev && ev.units) || new Map()) {
     const arr = [];
     for (const u of units.values()) {
       const t = u && u.firstAt ? new Date(u.firstAt).getTime() : NaN;
-      if (Number.isFinite(t)) arr.push({ t, m: lower(u.market) || "unknown", p: num(u.priceUsd) });
+      if (!Number.isFinite(t)) continue;
+      const entry = { t, m: lower(u.market) || "unknown", p: num(u.priceUsd) };
+      if (u.pack === true) entry.pack = true;
+      arr.push(entry);
     }
     arr.sort((a, b) => a.t - b.t);
     map.set(bucket, arr);
@@ -240,18 +307,35 @@ async function noclaimEvidence(FD) {
  * The no-claim feeder's snapshot (its own target and rates) and its dated sale evidence. A failure
  * here is the no-claim half's failure only: the run carries on with a note.
  */
-async function noclaimInputs(d) {
+async function noclaimInputs(d, { guardLive = false } = {}) {
   const FD = d.farmDemand;
-  const out = { snap: [], evidence: null, demandRates: null, notes: [] };
+  const out = { snap: [], alt: null, evidence: null, demandRates: null, notes: [] };
   if (!FD || typeof FD.unclaimedDemandSnapshot !== "function") {
     out.notes.push("The no-claim feeder's demand snapshot is unavailable.");
     return out;
   }
+  // The feeder's own snapshot under the rule it runs live (the owner's burst-guard switch, as this
+  // run read it), then the same snapshot under the other setting, so v2 and v2g differ by the guard
+  // alone (review, 2026-10-03). Both are built from ONE read set — the feeder's evidence, stock and
+  // time-to-sale, read once (farmDemand.snapshotInputs) — so a sale written between two reads can
+  // never land in one rule only, and the database is read once, not twice (review 2, e4). A
+  // farmDemand without that option is asked twice, as before.
+  let shared = null;
   try {
-    out.snap = (await FD.unclaimedDemandSnapshot({ days: 30 })) || [];
+    if (typeof FD.snapshotInputs === "function") shared = await FD.snapshotInputs({ days: 30 });
+    out.snap = (await FD.unclaimedDemandSnapshot({ days: 30, burstGuard: guardLive, ...(shared ? { inputs: shared } : {}) })) || [];
   } catch (e) {
     out.notes.push("The no-claim feeder's snapshot failed this run (" + (e && e.message ? e.message : e) + "): no-claim rows skipped.");
     return out;
+  }
+  try {
+    out.alt = (await FD.unclaimedDemandSnapshot({ days: 30, burstGuard: !guardLive, ...(shared ? { inputs: shared } : {}) })) || [];
+  } catch (e) {
+    out.alt = null;
+    out.notes.push(
+      "The no-claim feeder's snapshot with the burst guard " + (guardLive ? "off" : "on") + " failed this run (" + (e && e.message ? e.message : e) + "): " +
+        (guardLive ? "v2" : "v2g") + " is not logged.",
+    );
   }
   if (typeof FD.demandRates === "function") out.demandRates = FD.demandRates;
   try {
@@ -354,6 +438,39 @@ async function load({ now = Date.now(), deps = null } = {}) {
   }
   const old = await oldVerdicts(d, claimGames.map((g) => ({ key: g.key, label: g.label })), af);
 
+  // Known duds for the cold-start rule (model v2), read for the live games only — the rule needs a
+  // live campaign — and only while the engine's own probeColdStart is on: its probe gate ignores the
+  // cooldown otherwise, and so does the brain. Unreadable = no game is cleared for a cold probe
+  // (each stays "unknown"): the brain never suggests probing a game it could not check.
+  const probeCooldownDays = model.probeCooldownDaysOf(af);
+  let duds = null;
+  if (af.probeColdStart) {
+    try {
+      if (!d.AutoFarmTask || typeof d.AutoFarmTask.find !== "function") throw new Error("no task model");
+      const labels = [...new Set(claimGames.filter((g) => g.campaign).flatMap((g) => g.campaign.labels || [g.label]))];
+      const read = await expiredProbes(d, labels, now, probeCooldownDays);
+      duds = read.duds;
+      if (read.truncated) notes.push("The probe-history read hit its cap of " + PROBE_HISTORY_CAP + " rows: a failed probe may be missing, so a known dud could read as a new drop.");
+    } catch (e) {
+      duds = null;
+      notes.push("The auto-farm's probe history was unreadable this run (" + (e && e.message ? e.message : e) + "): no cold probes, new drops stay 'unknown'.");
+    }
+  }
+  // The engine's probes in flight, for the brain's probe budget (model v2, 2026-10-03): read when a
+  // game is live. Unreadable = the budget is unknown, and every new cold probe is held.
+  let probing = null;
+  if (claimGames.some((g) => g.campaign)) {
+    try {
+      if (!d.AutoFarmTask || typeof d.AutoFarmTask.find !== "function") throw new Error("no task model");
+      probing = await inFlightProbes(d);
+      if (probing.truncated) notes.push("The in-flight probe read hit its cap of " + PROBE_HISTORY_CAP + " rows: the probe budget reads as full.");
+    } catch (e) {
+      probing = null;
+      notes.push("The auto-farm's probe tasks were unreadable this run (" + (e && e.message ? e.message : e) + "): the probe budget is unknown, so no new cold probe.");
+    }
+  }
+  engine.probes = probing ? probing.total : null;
+
   const claim = claimGames.map(({ key, label, campaign, game, radarRow }) => {
     let value = game && game.price ? num(game.price.valuePerAccount) : 0;
     let valueBasis = value > 0 ? "our sales" : "";
@@ -383,12 +500,20 @@ async function load({ now = Date.now(), deps = null } = {}) {
       gameCap,
       stock: game && game.farm ? { onHand: game.farm.onHand, inFlight: game.farm.inFlight } : null,
       act: stance ? { d: stance.decision, at: stance.decidedAt || null, t: num(stance.target) } : null,
+      // false = checked, no failed probe; { at, days } = a known dud; null = not checked (not live,
+      // probeColdStart off, or the read failed)
+      dud: !campaign || !duds ? null : duds.has(key) ? { at: duds.get(key), days: probeCooldownDays } : false,
+      // the engine's probe tasks on this game, and its oldest live campaign's start (budget queue)
+      probing: probing ? probing.byKey.get(key) || 0 : 0,
+      campaignStartAt: campaign ? campaign.startAt : null,
       old: old.get(key) || { error: "no verdict" },
     };
   });
 
-  const nc = await noclaimInputs(d);
+  const burstGuardLive = af.noclaimBurstGuard === true;
+  const nc = await noclaimInputs(d, { guardLive: burstGuardLive });
   notes.push(...nc.notes);
+  const altByKey = new Map((nc.alt || []).filter((r) => r && r.key).map((r) => [r.key, r]));
   const liveBuckets = new Set();
   for (const label of camps.noclaim) {
     const b = model.bucketOfKey(d.normGame(label), ncKeys);
@@ -403,6 +528,7 @@ async function load({ now = Date.now(), deps = null } = {}) {
   }
   const noclaim = nc.snap.map((row) => ({
     snapRow: row,
+    altRow: altByKey.get(row.key) || null,
     entries: nc.evidence ? nc.evidence.get(row.key) || [] : null,
     spans: bucketSpans.get(row.key) || [],
     radarRows,
@@ -414,10 +540,14 @@ async function load({ now = Date.now(), deps = null } = {}) {
     now,
     sizing,
     probeSize,
+    probeCooldownDays,
     engine,
     claim,
     noclaim,
     demandRates: nc.demandRates,
+    // The owner's switch for the feeder's burst guard (docs/LIVE-FIXES-1003.md §1, dark): while on,
+    // the feeder's live snapshot is the guarded rule v2g, not v2.
+    burstGuardLive,
     notes,
     // What the scorer needs later, without another load.
     evidence: {
@@ -477,6 +607,8 @@ module.exports = {
   connectedHistory,
   saleLogFrom,
   liveCampaigns,
+  expiredProbes,
+  inFlightProbes,
   oldVerdicts,
   noclaimInputs,
   noclaimEvidence,
@@ -488,4 +620,5 @@ module.exports = {
   ENGINE_CONCURRENCY,
   MAX_CLAIM_GAMES,
   CONNECTED_GROUP_CAP,
+  PROBE_HISTORY_CAP,
 };

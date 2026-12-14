@@ -55,15 +55,147 @@ const gk = (g) => normGame(g);
 
 /* ------------------------------ engine replay ------------------------------ */
 
+// QUANTITY UNITS, as the engine counts them since 2026-10-03 (utils/autoFarmer.js
+// QUANTITY_POOL_RE / quantityUnitSales / pairQuantityUnits — a PORT; requiring the engine
+// here would load all of it and its models into this pure module).
+// tests/priceTrackerReviewFixes.test.js pins it to the engine's own pairQuantityUnits and to
+// internalSalesForGame run on a real mongod. A GGSel / Digiseller listing_sold row cannot
+// name the account: its `login` is the listing's whole delivery pool ("a, b, c"), and it
+// is ONE anonymous unit. It is the sale behind the first connection, from a login of its
+// pool, seen at or after it (a day of slack), that no named sale and no earlier unit
+// already took — then the pair is one sale; otherwise the unit is its own sale. This is
+// soldUnion's rule 3 below, so the engine and this board count one sale the same way.
+const QUANTITY_POOL_RE = /[^\s,;][\s,;]+[^\s,;]/;
+const QUANTITY_CONNECT_SLACK_MS = DAY;
+
+function loginPool(login) {
+  return String(login || "")
+    .split(/[\s,;]+/)
+    .map((x) => x.trim().toLowerCase())
+    .filter(Boolean);
+}
+
+// The engine's own key for a row's login in its pairing read (quantityUnitSales):
+// { $trim: { input: { $toLower: { $ifNull: ["$login", ""] } }, chars: " ,;\t\n\r" } }.
+const ENGINE_TRIM = " ,;\t\n\r";
+function engineLogin(v) {
+  const s = (v == null ? "" : String(v)).toLowerCase();
+  let a = 0;
+  let b = s.length;
+  while (a < b && ENGINE_TRIM.includes(s[a])) a += 1;
+  while (b > a && ENGINE_TRIM.includes(s[b - 1])) b -= 1;
+  return s.slice(a, b);
+}
+
+// `units`: pool rows {login, at, priceUsd, dedupeKey}; `connected`: one row per
+// connected login {_id: login, at: earliest, accounts}; `named`: the other listing_sold
+// rows {login, account}. Returns what the units ADD to the account-grouped count: a
+// paired unit adds no sale (its connection is one already) but brings its price.
+function pairQuantityUnits(units, connected, named) {
+  const connAt = new Map(); // login -> earliest connection (ms)
+  const acctLogin = new Map(); // account id -> login
+  for (const c of connected || []) {
+    const login = String((c && c._id) || "").trim().toLowerCase();
+    if (!login) continue;
+    const at = new Date(c.at).getTime();
+    if (Number.isFinite(at) && (!connAt.has(login) || at < connAt.get(login))) {
+      connAt.set(login, at);
+    }
+    for (const a of c.accounts || []) {
+      if (a) acctLogin.set(String(a).toLowerCase(), login);
+    }
+  }
+  for (const s of named || []) {
+    const ls = loginPool(s && s.login);
+    if (s && s.account && ls.length === 1) {
+      acctLogin.set(String(s.account).toLowerCase(), ls[0]);
+    }
+  }
+  const taken = new Set();
+  for (const s of named || []) {
+    const ls = loginPool(s && s.login);
+    const login =
+      ls.length === 1
+        ? ls[0]
+        : s && s.account
+          ? acctLogin.get(String(s.account).toLowerCase()) || ""
+          : "";
+    if (login) taken.add(login);
+  }
+  const out = { count: 0, revenue: 0, priced: 0, paired: 0 };
+  const sorted = (units || []).slice().sort(
+    (a, b) =>
+      new Date(a.at) - new Date(b.at) ||
+      String(a.dedupeKey || "").localeCompare(String(b.dedupeKey || "")),
+  );
+  for (const u of sorted) {
+    const t = new Date(u.at).getTime();
+    let best = null;
+    for (const l of loginPool(u.login)) {
+      const ct = connAt.get(l);
+      if (ct == null || taken.has(l)) continue;
+      if (ct < t - QUANTITY_CONNECT_SLACK_MS) continue; // connected before it sold
+      if (!best || ct < best.at) best = { login: l, at: ct };
+    }
+    if (best) {
+      taken.add(best.login);
+      out.paired += 1;
+    } else {
+      out.count += 1;
+    }
+    const price = Math.max(0, Number(u.priceUsd) || 0);
+    out.revenue += price;
+    if (price > 0) out.priced += 1;
+  }
+  return out;
+}
+
+// What the engine's pairing read (autoFarmer.js quantityUnitSales) returns for one game,
+// from that game's in-window rows. It reads only rows that can pair with the units' pool
+// logins, each keyed by engineLogin():
+//   connected      connected rows whose login is a pool login: by login, earliest `at`,
+//                  their accounts;
+//   namedLogins    the other listing_sold rows whose login is a pool login: the logins;
+//   namedAccounts  listing_sold rows with an account and an empty login: the accounts (one
+//                  may map to a pool login through a connection).
+function pairingRead(units, sold, conns) {
+  const poolLogins = new Set(units.flatMap((u) => loginPool(u.login)));
+  const connected = new Map();
+  for (const c of conns) {
+    const login = engineLogin(c.login);
+    if (!poolLogins.has(login)) continue;
+    const at = ts(c.at);
+    const cur = connected.get(login) || { _id: login, at, accounts: [] };
+    if (at < cur.at) cur.at = at;
+    if (c.account != null && !cur.accounts.some((a) => String(a) === String(c.account))) cur.accounts.push(c.account);
+    connected.set(login, cur);
+  }
+  const namedLogins = new Set();
+  const namedAccounts = new Map();
+  for (const s of sold) {
+    const login = engineLogin(s.login);
+    if (poolLogins.has(login)) namedLogins.add(login);
+    else if (!login && s.account != null) namedAccounts.set(String(s.account), s.account);
+  }
+  return {
+    connected: [...connected.values()].map((c) => ({ ...c, at: new Date(c.at) })),
+    named: [...namedLogins].map((login) => ({ login })).concat([...namedAccounts.values()].map((account) => ({ login: "", account }))),
+  };
+}
+
 // utils/autoFarmer.js `internalSalesForGame`, run for every game at once:
-//   rows with source in {connected, listing_sold}, `at` in the last 45 days,
-//   grouped by `account` (or the dedupeKey when a unit has no account) so one sold
-//   account is one sale, price = the best any row of that sale carries.
+//   rows with source in {connected, listing_sold}, `at` in the last 45 days, per
+//   lower-cased gameKey (the engine's own query key). A listing_sold row carrying a
+//   login POOL is a quantity unit (above); every other row is grouped by `account`
+//   (or the dedupeKey when it has none) so one sold account is one sale, price = the
+//   best any row of that sale carries. The units then add what pairing says, paired
+//   against exactly the rows the engine's pairing read returns (pairingRead).
 // `dropKeys` removes the rows of sales the ledger set aside; passing it gives the
 // count the engine WOULD see if it ignored mass-close and burst signals.
 function engineCounts({ signals = [], connected = [], now, dropSaleKeys = null }) {
   const cutoff = now - ENGINE_WINDOW_DAYS * DAY;
-  const per = new Map(); // rawGameKey -> Map(group -> maxPrice)
+  // rawGameKey -> { groups: Map(group -> maxPrice), units, sold (other listing_sold rows), conns }
+  const per = new Map();
   const add = (row, isSold) => {
     const at = ts(row.at);
     if (at == null || at < cutoff) return;
@@ -73,23 +205,35 @@ function engineCounts({ signals = [], connected = [], now, dropSaleKeys = null }
       const m = /^sold:([0-9a-f]{24}):.*:(\d+)$/i.exec(String(row.dedupeKey || ""));
       if (m && dropSaleKeys.has(m[1].toLowerCase() + ":" + m[2])) return;
     }
+    if (!per.has(g)) per.set(g, { groups: new Map(), units: [], sold: [], conns: [] });
+    const b = per.get(g);
+    if (isSold && typeof row.login === "string" && QUANTITY_POOL_RE.test(row.login)) {
+      b.units.push({ login: row.login, at: row.at, priceUsd: row.priceUsd, dedupeKey: row.dedupeKey });
+      return;
+    }
+    (isSold ? b.sold : b.conns).push(row);
     const group = row.account ? "a:" + idStr(row.account) : "d:" + String(row.dedupeKey || "");
-    if (!per.has(g)) per.set(g, new Map());
-    const m = per.get(g);
     const price = Number(row.priceUsd) || 0;
-    m.set(group, Math.max(m.get(group) || 0, price));
+    b.groups.set(group, Math.max(b.groups.get(group) || 0, price));
   };
   for (const s of signals) if (!s.source || s.source === "listing_sold") add(s, true);
   for (const s of connected) add(s, false);
   const out = new Map();
-  for (const [raw, groups] of per) {
+  for (const [raw, b] of per) {
     let count = 0;
     let revenue = 0;
     let priced = 0;
-    for (const p of groups.values()) {
+    for (const p of b.groups.values()) {
       count += 1;
       revenue += p;
       if (p > 0) priced += 1;
+    }
+    if (b.units.length) {
+      const read = pairingRead(b.units, b.sold, b.conns);
+      const q = pairQuantityUnits(b.units, read.connected, read.named);
+      count += q.count;
+      revenue += q.revenue;
+      priced += q.priced;
     }
     const key = gk(raw);
     const prev = out.get(key) || { count: 0, revenue: 0, priced: 0 };
@@ -939,6 +1083,9 @@ module.exports = {
   ENGINE_WINDOW_DAYS,
   DEFAULT_SIZING,
   engineCounts,
+  // the engine's quantity-unit pairing, ported (pinned to autoFarmer.pairQuantityUnits by a test)
+  pairQuantityUnits,
+  QUANTITY_POOL_RE,
   soldUnion,
   windowCounts,
   listedUnits,

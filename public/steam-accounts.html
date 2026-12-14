@@ -13,7 +13,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Steam Accounts</title>
     <!-- Contract: docs/STEAM-ACCOUNTS.md. ?v= keeps a reload from mixing old and new files. -->
-    <link rel="stylesheet" href="/steam-accounts.css?v=20261101c" />
+    <link rel="stylesheet" href="/steam-accounts.css?v=20261103r2" />
     <link rel="stylesheet" href="/admin-nav.css" />
   </head>
   <body>
@@ -164,7 +164,7 @@
       <header class="st-head">
         <div>
           <h1>Steam accounts</h1>
-          <p>Accounts made by the Steam generator on your Mac. Load games onto them, check each store region, then list them for sale.</p>
+          <p>Incoming Steam accounts are allocated to Eldorado regional sales, game preparation or hour boosting. Track stock, verified games and farm progress here.</p>
         </div>
         <div class="st-head-actions">
           <button type="button" class="btn btn-sm" id="btnRefresh">Refresh</button>
@@ -173,9 +173,17 @@
 
       <div class="st-stats" id="stats" aria-live="polite"></div>
 
-      <section class="st-card" aria-labelledby="sellTitle">
+      <div class="st-toolbar" role="tablist" aria-label="Steam account workflow">
+        <button type="button" class="btn" data-steam-tab="sales" role="tab" aria-selected="true">Eldorado sales</button>
+        <button type="button" class="btn" data-steam-tab="boost" role="tab" aria-selected="false">Game preparation &amp; hour boost</button>
+      </div>
+      <section class="st-card" id="steamBoostSection" hidden aria-labelledby="boostTitle">
+        <div class="st-card-hd"><h2 class="st-card-title" id="boostTitle">Game preparation &amp; hour boost</h2></div>
+        <div class="st-card-bd" id="steamBoostBody">Loading…</div>
+      </section>
+      <section class="st-card" id="steamSalesSection" aria-labelledby="sellTitle">
         <div class="st-card-hd">
-          <h2 class="st-card-title" id="sellTitle">Selling on Eldorado + G2G</h2>
+          <h2 class="st-card-title" id="sellTitle">Selling on Eldorado</h2>
           <span class="st-card-meta" id="sellMeta">Loading…</span>
           <div class="sell-hd-actions">
             <button type="button" class="btn btn-sm" id="sellSync" title="Read the Eldorado offers and orders now">Check now</button>
@@ -242,7 +250,8 @@
 
     <script src="/theme.js"></script>
     <script src="/admin-nav.js"></script>
-    <script src="/steam-accounts.js?v=20261101b"></script>
-    <script src="/steam-sales.js?v=20261101c"></script>
+    <script src="/steam-accounts.js?v=20261103r3"></script>
+    <script src="/steam-sales.js?v=20261103-r4"></script>
+    <script src="/steam-boost-panel.js?v=20261103r2"></script>
   </body>
 </html>

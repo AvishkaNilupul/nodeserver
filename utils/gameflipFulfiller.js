@@ -34,6 +34,7 @@ const gfFarm = require("./gameflipFarmService");
 const { decrypt } = require("./secretBox");
 const { buildSetGridImage, buildPromoCoverImage } = require("./setImage");
 const { recordListingSale } = require("./saleLearning");
+const { gameflipGone } = require("./gameflipGone");
 const { sendTelegram } = require("./telegram");
 const {
   reserveSetOnAccount,
@@ -109,8 +110,11 @@ async function codeLoginsOfShareRows(shareRows) {
 }
 
 // Logins whose code a Gameflip listing of ours still holds. A failed read holds
-// nothing back: the claim then behaves exactly as it did before this check.
-async function gameflipCodeHeldLogins() {
+// nothing back: the claim then behaves exactly as it did before this check —
+// unless the caller asks `strict`, for which a failed read THROWS (a caller
+// about to put an auto-farm account's login on Gameflip under a differently
+// worded code: for it, "not known" must be "no").
+async function gameflipCodeHeldLogins({ strict = false } = {}) {
   const held = new Set();
   const now = Date.now();
   for (const [l, at] of codeRefusedAt) {
@@ -131,6 +135,7 @@ async function gameflipCodeHeldLogins() {
     for (const l of await codeLoginsOfShareRows(shareRows)) held.add(l);
   } catch (e) {
     console.error("gameflip: sold-listing read for the code check failed:", e.message);
+    if (strict) throw e;
   }
   return held;
 }
@@ -267,7 +272,13 @@ async function releaseBufferedRow(row, reason, opts = {}) {
   }
 }
 
-function gameflipDeliveryCode(login, password) {
+// `opts.unclaimed`: an auto-farm account sold for its UNCLAIMED drops — the
+// buyer connects first, then claims (utils/farmHandover.UNCLAIMED_CODE_STEPS,
+// never longer than the steps below). Without it the code is, byte for byte,
+// what it always was: Gameflip refusing a code it has already seen is the
+// last guard against listing one login twice, and that guard is the text.
+function gameflipDeliveryCode(login, password, opts = {}) {
+  const steps = require("./farmHandover");
   return (
     "TWITCH DROP ACCOUNT\n\n" +
     "Login: " +
@@ -275,13 +286,7 @@ function gameflipDeliveryCode(login, password) {
     "\nPassword: " +
     password +
     "\n\n" +
-    "1. Log in to the received Twitch account, then go to " +
-    "https://www.twitch.tv/drops/inventory and scroll to the bottom of the " +
-    'page, to the "Received" section.\n\n' +
-    '2. Click on the purple "Connect" button, which is located below the ' +
-    "item you want to add to your account.\n\n" +
-    "3. Connect the account by following the instructions shown on the site " +
-    "where the connection is made.\n\n" +
+    (opts && opts.unclaimed ? steps.UNCLAIMED_CODE_STEPS : steps.CLAIMED_CODE_STEPS) +
     "If you have any issue please message me here on Gameflip."
   );
 }
@@ -308,7 +313,14 @@ async function accountListingText(
     const setItems = (set.items || []).filter((i) => i.itemKey);
     const primaryGame = (setItems.find((i) => i.game) || {}).game || "";
     const rows = await DropLog.aggregate([
-      { $match: { account: accountId, connected: { $ne: true } } },
+      {
+        $match: {
+          account: accountId,
+          connected: { $ne: true },
+          // An expired drop can't be connected, so never advertise it.
+          ...require("./dropReservation").notExpiredMatch(),
+        },
+      },
       {
         $group: {
           _id: { key: "$itemKey", name: "$name", game: "$game" },
@@ -731,7 +743,8 @@ async function publishNoclaimAutoDelivery({
   // this is the last line before the credentials go on sale: a listing
   // published with a blank password is a paid buyer holding half a login.
   if (!acc.password) {
-    await releaseNoclaimClaim(acc, "no readable password");
+    // Nothing has been sent to Gameflip yet: no listing can carry this login.
+    await releaseNoclaimClaim(acc, "no readable password", { listingGone: true });
     throw new Error(
       "Account " + (login || "(no login)") + " has no readable password — " +
         "cannot auto-deliver",
@@ -749,13 +762,57 @@ async function publishNoclaimAutoDelivery({
       description,
       priceUsd,
       imagePath,
-      autoDeliverCode: gameflipDeliveryCode(login, acc.password),
+      // An auto-farm account's drops are unclaimed: its buyer connects, then
+      // claims. A no-claim account's code is what it always was.
+      autoDeliverCode: gameflipDeliveryCode(login, acc.password, { unclaimed: acc.farm === "autofarm" }),
     });
   } catch (e) {
+    // An account Gameflip refuses is remembered, as on every other lane, so
+    // the next attempt tries someone else.
+    noteIfCodeRefused(login, e);
+    // An AUTO-FARM account is sold whole, on any market, the moment it is
+    // free again — so it goes back only when the listing this publish built
+    // is provably gone. gameflipPublish bins a half-built listing best-effort,
+    // and under Gameflip's limiter that delete fails like everything else.
+    // Kept, the account stays held — and the listing it may still be in is
+    // put on the books (trackFailedListing), so the maintenance pass keeps
+    // asking Gameflip about it and hands the account back, or books its sale,
+    // by itself. Only when even that row cannot be written is it left for the
+    // owner: the pass then pins the claim.
+    const remains = acc.farm === "autofarm" ? await failedPublishRemains(e) : "";
+    if (remains === "there") {
+      const what = String((e && e.message) || e);
+      const tracked = await trackFailedListing({ acc, set, fields, title, description, priceUsd, origin, error: what });
+      console.error(
+        "gameflip no-claim: " + (login || "the account") + " stays HELD — the listing its failed publish " +
+          "built may still exist on Gameflip with its login" + (tracked ? " (tracked as " + tracked.externalId + ")" : "") +
+          ": " + what,
+      );
+      sendTelegram(
+        "⚠️ Gameflip: a publish of an auto-farm unclaimed account failed, and the listing it had " +
+          "built could not be confirmed deleted.\n" + what.slice(0, 300) +
+          "\nThe account (" + (login || "?") + ") stays held so it cannot be sold elsewhere. " +
+          (tracked
+            ? "That listing is on the books now: it is taken down automatically and the account comes back " +
+              "by itself once Gameflip confirms it is gone (or its sale is booked, should it have sold). " +
+              "Nothing to do unless this repeats."
+            : "Check Gameflip for that draft/listing and delete it, then release the account: " +
+              'POST /noclaim-stock/ledgers/' + String(acc.ledgerId) + '/release with { "confirmGone": true }'),
+      ).catch(() => {});
+      // Said in the error too, so a caller that lists by itself (utils/
+      // autofarmOffers) does not simply try again with another account — and
+      // whether the listing is on the books: tracked, nothing of it is "live
+      // with no row", so that caller need not hold the whole set for a human.
+      e.message = what + HELD_MARK + (tracked ? TRACKED_MARK : "");
+      throw e;
+    }
     // Matching release, exactly as the other lanes release theirs: a publish
     // that threw must not leave the account committed to a listing that does
-    // not exist.
-    await releaseNoclaimClaim(acc, "gameflip publish failed");
+    // not exist. For an auto-farm account that is now KNOWN — the publish
+    // built no listing, or Gameflip answered 404 for the one it built — and
+    // said so: its claim is attached to no row, and such a claim is otherwise
+    // never handed back (nobody could say which listing holds its login).
+    await releaseNoclaimClaim(acc, "gameflip publish failed", { listingGone: remains === "none" || remains === "gone" });
     throw e;
   }
   const doc = await MarketplaceListing.create({
@@ -788,7 +845,14 @@ async function publishNoclaimAutoDelivery({
         " stays claimed on purpose:",
       e.message,
     );
-    throw e;
+    // The words every "live without a row" failure uses (noclaimListings
+    // .orphanedPublish), so whoever asked for the listing knows it exists.
+    const live = new Error(
+      "published on Gameflip but the row could not be saved — delist it by hand: " +
+        r.externalId + " (" + ((e && e.message) || e) + ")",
+    );
+    live.cause = e;
+    throw live;
   });
   // Best-effort and AFTER the row exists, like the account-listing lane's
   // markFed: throwing here would report a failed publish for a listing that
@@ -808,13 +872,58 @@ async function publishNoclaimAutoDelivery({
   return doc;
 }
 
+// A failed publish left a listing on Gameflip that could not be confirmed
+// deleted, and its (auto-farm) account stays held. Put that listing on the
+// books — a row that was never on sale ("removed"), naming the listing and the
+// account, with the claim attached to it. From then on it is an ordinary held
+// unit whose row is off sale: the lifecycle pass (utils/noclaimListings, its
+// limbo step) asks Gameflip about it every pass, finishes the take-down,
+// hands the account back on Gameflip's own 404, or books the sale should the
+// "failed" listing have gone live and sold. Without the row nobody could ever
+// ask, and the account waited for a human. Returns the row, or null when it
+// could not be written (the caller then says so). Never throws.
+async function trackFailedListing({ acc, set, fields, title, description, priceUsd, origin, error }) {
+  const m = FAILED_LISTING_RE.exec(String(error || ""));
+  const id = m && (m[1] || m[2]);
+  if (!id || !fields) return null;
+  try {
+    const doc = await MarketplaceListing.create({
+      set: set._id,
+      marketplace: "gameflip",
+      externalId: id,
+      url: "",
+      title,
+      description: String(description || ""),
+      price: priceUsd,
+      origin: origin === "auto" ? "auto" : "manual",
+      note: "no-claim auto-delivery — " + (acc.login || "account") + " — publish failed",
+      autoDeliver: true,
+      ...fields,
+      // After `fields`: this unit never went on sale and owes nothing.
+      status: "removed",
+      qtyRemaining: 0,
+      lastError: ("publish failed — its listing may still exist on Gameflip, being taken down: " + String(error || "")).slice(0, 400),
+    });
+    // Attached, or it is not tracked: a row the claim does not point at is
+    // one the pass never connects to this account.
+    const n = Number(await noclaimStock().attachListing([acc.ledgerId], doc._id)) || 0;
+    return n ? doc : null;
+  } catch (err) {
+    console.error(
+      "gameflip no-claim: the listing a failed publish left behind (" + id + ") could not be put on the books:",
+      err && err.message,
+    );
+    return null;
+  }
+}
+
 // Hand a claimed-but-never-published no-claim account back. A release that
 // fails leaves the account committed ("manual") to a listing that does not
 // exist, so it is loud — and it is never allowed to mask the error that made
 // the publish fail in the first place.
-async function releaseNoclaimClaim(acc, reason) {
+async function releaseNoclaimClaim(acc, reason, { listingGone = false } = {}) {
   try {
-    await noclaimStock().releaseClaim([acc.ledgerId], { reason });
+    await noclaimStock().releaseClaim([acc.ledgerId], listingGone ? { reason, listingGone: true } : { reason });
   } catch (e) {
     console.error(
       "gameflip no-claim: could not hand " +
@@ -827,6 +936,55 @@ async function releaseNoclaimClaim(acc, reason) {
   }
 }
 
+// A failed publish names the listing it had built: "… (draft <id> discarded)"
+// when the code would not attach, "Gameflip created <id> but could not put it
+// on sale (draft discarded)" when it would not go on sale. "Discarded" is what
+// gameflipPublish TRIED. What Gameflip really holds now:
+//   "none"   the publish failed before any listing existed
+//   "gone"   Gameflip no longer has it
+//   "there"  it still exists, or Gameflip would not say
+// A listing found still there is ended once more before the second look —
+// from the status just read (mp.gameflipEndListing): a draft is deleted
+// outright, with no off-sale patch for it to refuse first, and one a buyer has
+// or is paying for is never touched. The verdict is always the second look,
+// never the end call's own report.
+// On the error of a failed publish whose auto-farm account was NOT handed back.
+const HELD_MARK = " [account kept held]";
+// …and, after it, when the listing that publish left behind was put on the
+// books (trackFailedListing): the pass finishes it without anybody.
+const TRACKED_MARK = " [listing tracked]";
+const FAILED_LISTING_RE = /\(draft ([0-9a-f][0-9a-f-]{7,}) discarded\)|Gameflip created ([0-9a-f][0-9a-f-]{7,}) but/i;
+const FAILED_LISTING_SAID_RE = /\(draft \S* ?discarded\)|Gameflip created \S+ but/i;
+async function failedPublishRemains(err) {
+  const text = String((err && err.message) || err || "");
+  const m = FAILED_LISTING_RE.exec(text);
+  const id = m && (m[1] || m[2]);
+  // "None" is the ABSENCE of the two forms that say a listing was built — not
+  // a failure to read its id out of one of them: a listing that was created
+  // and cannot be named cannot be asked about, which is "there", not "none".
+  if (!id) return FAILED_LISTING_SAID_RE.test(text) ? "there" : "none";
+  for (let look = 0; look < 2; look++) {
+    let status = "";
+    try {
+      status = await mp.gameflipListingStatus(id);
+    } catch (e) {
+      // Gone is Gameflip's own 404 (utils/gameflipGone), never an error's
+      // words or somebody else's 404: an unreadable answer proves nothing.
+      return gameflipGone(e) ? "gone" : "there";
+    }
+    if (look === 0) {
+      try {
+        // `confirmed`: its own read-back was Gameflip's 404 for the listing.
+        const ended = await mp.gameflipEndListing(id, { status });
+        if (ended && ended.confirmed === true) return "gone";
+      } catch {
+        /* whatever it threw, the second look is the verdict */
+      }
+    }
+  }
+  return "there";
+}
+
 // The no-claim sibling of the retire-path releases above (archive reservation,
 // rent-farm buffer, supplied units). A no-claim row carries accountId "" by
 // design — its account is a no-claim ledger, not an archive reservation — so
@@ -834,9 +992,12 @@ async function releaseNoclaimClaim(acc, reason) {
 // committed behind a listing that no longer exists. onGameflipRetired releases
 // only a still-"manual" ledger, so a unit a buyer paid for is never handed
 // back. Best-effort like its siblings: the row is already terminal.
-async function retireNoclaimUnit(row, reason) {
+// `gone`: Gameflip itself answered 404 for the listing — the one thing an
+// auto-farm account held for it is handed back on (utils/autofarmStock
+// .releaseBlocked); retired as "expired" or "cancelled" it still exists there.
+async function retireNoclaimUnit(row, reason, { gone = false, burned = false } = {}) {
   try {
-    await noclaimListings().onGameflipRetired(row, { reason });
+    await noclaimListings().onGameflipRetired(row, { reason, gone: gone === true, burned: burned === true });
   } catch (e) {
     console.error(
       "gameflip no-claim listing " +
@@ -921,9 +1082,31 @@ let renewalStuckAlertAt = 0;
 // Record a failed relist: keep the reason, count the attempt and push the next
 // one out by the backoff. Called from both relist paths so a chain can never be
 // left with a stale deadline.
+// A publish that kept an auto-farm account HELD (the listing it built could
+// not be confirmed deleted), or went live without a row. Trying again would put
+// ANOTHER account out there next to a listing nobody is tracking — three in
+// half an hour at these lanes' pace. Whichever lane asked for it stops there:
+// the chain owes nothing more, and the publish itself has told the owner.
+function relistMustStop(message) {
+  const m = String(message || "");
+  return m.includes(HELD_MARK) || /row could not be saved/i.test(m);
+}
+// Returns true when it stopped the chain. Every lane that republishes a unit
+// (the sold lane, its retry, the renewal of a lapsed listing) asks it first.
+async function stopRelistChain(row, message) {
+  if (!relistMustStop(message)) return false;
+  await MarketplaceListing.updateOne(
+    { _id: row._id },
+    { $set: { lastError: ("auto-relist stopped: " + message).slice(0, 400), qtyRemaining: 0, relistRetryAt: null } },
+  ).catch(() => {});
+  console.error("gameflip relist STOPPED for " + (row.externalId || row._id) + ":", message);
+  return true;
+}
+
 async function noteRelistFailure(row, err) {
   const attempts = (Number(row.relistAttempts) || 0) + 1;
   const message = (err && err.message) || String(err);
+  if (await stopRelistChain(row, message)) return;
   await MarketplaceListing.updateOne(
     { _id: row._id },
     {
@@ -1090,6 +1273,10 @@ let unplacedCursor = 0;
 // gap between ends because Gameflip's limiter counts writes too.
 const LAPSED_END_LIMIT = 3;
 const LAPSED_END_GAP_MS = 2000;
+// How long a lapsed listing whose end just failed stands aside for the others
+// (in memory: a restart simply tries it again).
+const LAPSED_END_RETRY_MS = 60 * 60 * 1000;
+const lapsedEndFailedAt = new Map(); // row id -> ms of its last failed end
 
 // RENEWAL. An auto-delivery listing that expired UNSOLD has not used up its
 // unit: retiring it ended the chain, and on 2026-10-01 that would have dropped
@@ -1136,6 +1323,32 @@ async function setReleased(accountId, setId) {
   }
 }
 
+// A 404 for a listing that is NOT in Gameflip's own voice (utils/gameflipGone)
+// retires nothing — the safe side. But should Gameflip ever change the body of
+// its 404, EVERY deleted or expired listing would read that way: rows would
+// stay active, read again every tick, with retirement and renewal stopped for
+// the whole Gameflip fleet and not a word about it. So it is said: one log
+// line and one message, at most every six hours.
+const FOREIGN_404_EVERY_MS = 6 * 60 * 60 * 1000;
+let foreign404At = 0;
+function noteForeign404(row, e) {
+  if (Date.now() - foreign404At < FOREIGN_404_EVERY_MS) return;
+  foreign404At = Date.now();
+  const body = String((e && e.message) || e).slice(0, 220);
+  console.error(
+    "gameflip listing " + (row && row.externalId) + " answered 404 in a form that is not Gameflip's own — " +
+      "nothing retired: " + body,
+  );
+  sendTelegram(
+    "⚠️ Gameflip: a listing answered 404, but not in Gameflip's own words\n\n" +
+      "Listing " + ((row && row.externalId) || "?") + ": " + body +
+      "\n\nNothing was retired or handed back (a 404 from something in between says nothing about the " +
+      "listing). If this keeps coming, Gameflip may have changed its error format — then deleted and " +
+      "expired listings stay 'active' here until utils/gameflipGone.js is updated. At most one of these " +
+      "every six hours.",
+  ).catch(() => {});
+}
+
 // Out-of-stock renewals page the owner at most once an hour, as one summary:
 // a fleet-wide dip during a backlog would otherwise send one message per row.
 const RENEWAL_ALERT_EVERY_MS = 60 * 60 * 1000;
@@ -1145,6 +1358,8 @@ function resetRenewalAlert() {
   renewalAlertAt = 0;
   renewalStuckAlertAt = 0;
   relistStuckAlertAt = 0;
+  foreign404At = 0;
+  lapsedEndFailedAt.clear();
 }
 
 // Drop an "ending" stamp from a row whose listing is live again. Conditional on
@@ -1297,6 +1512,10 @@ async function settleLapsed(row, { expiration } = {}) {
       console.error("gameflip head row " + row.externalId + " release:", e.message),
     );
   }
+  // The listing was ended first — but "ended" here is this file's own reading
+  // of status codes, so no answer is passed on: the claim layer asks Gameflip
+  // itself before an auto-farm account goes back (one read, for a lapse that a
+  // week-long drop never reaches anyway).
   if (row.noclaimStock) await retireNoclaimUnit(row, why);
   if (!row.rentFarm && released) {
     await MarketplaceListing.updateOne(
@@ -1455,7 +1674,7 @@ async function syncOnce({
       // from the database when this pass's copy lacks it: an overlapping pass
       // (a manual /marketplaces/sync beside the tick) may have stamped and
       // ended it after this pass loaded its rows.
-      if (e && e.status === 404) {
+      if (gameflipGone(e)) {
         let m = LAPSED_ENDING_RE.exec(String(row.lastError || ""));
         if (!m) {
           const fresh = await MarketplaceListing.findById(row._id, { lastError: 1 })
@@ -1486,6 +1705,12 @@ async function syncOnce({
       return st.status || "";
     }
     if (!bulkSwept || lapsedEnded >= LAPSED_END_LIMIT) return "";
+    // A listing whose end failed a moment ago is not this pass's first choice
+    // again: three that will not end (the limiter answering and changing
+    // nothing) would otherwise take the whole budget every tick, and the
+    // lapsed listings behind them would never get their turn.
+    const failedAt = lapsedEndFailedAt.get(String(row._id)) || 0;
+    if (failedAt && Date.now() - failedAt < LAPSED_END_RETRY_MS) return "";
     if (lapsedEnded > 0) {
       await new Promise((r) => setTimeout(r, LAPSED_END_GAP_MS));
     }
@@ -1502,9 +1727,18 @@ async function syncOnce({
     try {
       await mp.gameflipEndListing(row.externalId, { status: st.status });
     } catch (e) {
-      // Gone between the read and the end: the same outcome as ending it.
-      if (!(e && e.status === 404)) throw e;
+      // Whatever the end call threw is NOT the listing's own answer — not even
+      // a 404 (its off-sale patch can answer one, with nothing deleted and
+      // nothing read). So nothing is settled here, and the error goes up
+      // without a status, so the caller's 404 branch cannot retire the row on
+      // it either: the row waits, stamped, and the next tick's own read of the
+      // listing finishes it through the stamp branch above.
+      lapsedEndFailedAt.set(String(row._id), Date.now());
+      throw new Error(
+        "gameflip end of lapsed listing " + row.externalId + " did not complete: " + ((e && e.message) || e),
+      );
     }
+    lapsedEndFailedAt.delete(String(row._id));
     await settleLapsed(row, { expiration: resumeEnd ? date : st.expiration });
     return LAPSED_DONE;
   }
@@ -1532,7 +1766,10 @@ async function syncOnce({
       // units it still owes are never relisted, and its account stays reserved
       // out of the sellable pool. Retire the row and hand the account back.
       // Every other error (timeout, 429, 5xx) really is transient — skip those.
-      if (e && e.status === 404) {
+      // And only Gameflip's OWN 404 (utils/gameflipGone): a 404 from something
+      // in between says nothing about the listing, and retiring on it hands
+      // the account back behind a listing that may be on sale.
+      if (gameflipGone(e)) {
         const retired = await MarketplaceListing.findOneAndUpdate(
           { _id: row._id, status: "active" },
           {
@@ -1559,7 +1796,7 @@ async function syncOnce({
         // Nor can it reach a no-claim row's (accountId is always ""). Its own
         // `if` rather than one more `else`, so no branch above can skip it.
         if (retired && row.noclaimStock) {
-          await retireNoclaimUnit(row, "listing 404 on Gameflip");
+          await retireNoclaimUnit(row, "listing 404 on Gameflip", { gone: true });
         }
         if (retired) {
           console.error(
@@ -1570,6 +1807,8 @@ async function syncOnce({
               " unit(s) were still owed",
           );
         }
+      } else if (e && e.status === 404) {
+        noteForeign404(row, e);
       }
       continue;
     }
@@ -1631,7 +1870,11 @@ async function syncOnce({
         await releaseSuppliedUnits(row, "gameflip reports \"" + status + "\"");
       }
       if (retired && row.noclaimStock) {
-        await retireNoclaimUnit(row, "gameflip reports \"" + status + "\"");
+        // Expired, the listing still exists (and still holds the login); and
+        // CANCELLED means paid, then refunded — the buyer has seen the login,
+        // which is why the rent-farm branch above burns its account. A
+        // no-claim account is the same: retired, never handed back.
+        await retireNoclaimUnit(row, "gameflip reports \"" + status + "\"", { burned: status === "cancelled" });
       }
       if (retired) {
         console.error(
@@ -2027,6 +2270,11 @@ async function syncOnce({
             ((fresh && fresh.externalId) || "?") + " (" + (row.title || "") + ")",
         );
       } catch (e) {
+        // The same stop as the sold lanes: a renewal that kept an account
+        // held, or went live without a row, is not tried again with another
+        // account five minutes later (the row no longer reads "renewal
+        // pending", so this lane never picks it up again).
+        if (await stopRelistChain(row, String((e && e.message) || e))) continue;
         const msg = String((e && e.message) || e).slice(0, 200);
         const attempts = (Number(row.relistAttempts) || 0) + 1;
         const dry = isOutOfStockError(msg);
@@ -2181,6 +2429,9 @@ module.exports = {
   // (autoLister's first unit of a campaign).
   gameflipCodeHeldLogins,
   noteIfCodeRefused,
+  failedPublishRemains,
+  HELD_MARK,
+  TRACKED_MARK,
   // exported for tests
   noteRelistFailure,
   relistRetryDelayMs,

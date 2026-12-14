@@ -33,6 +33,7 @@ const { buildReuseInputs, withReuseInputs } = require("../../decisionInputs");
 // records task_started / task_failed on its inline reuse; a lane must too, or
 // a lane-farmed game leaves no trail there.
 const { recordAutoFarmEvent } = require("../../autoFarmEventLog");
+const farmOps = require("../../farmOps");
 const notify = require("../notify");
 
 function brain() {
@@ -105,6 +106,12 @@ async function upsertTask(verdict, { dryRun = false } = {}) {
 //   skip_no_accounts                      the above + coverage, plannedAccounts 0
 //   skip_no_capacity                      the above + coverage, plannedAccounts
 //                                          = the target it could not seat
+//   skip_sub_only                         decision, status and reason ONLY.
+//                                          Settled before the sellability stage,
+//                                          so no demandScore, hadResearch or
+//                                          internalSales was measured and none
+//                                          is written — on a re-decided row the
+//                                          earlier values simply stay.
 //   skip_reuse_only                       the one edge. Legacy produces this at
 //                                          CLAIM time by rewriting a farm/probe
 //                                          row, so the row it leaves also has
@@ -154,6 +161,11 @@ function legacySkipFields(verdict, af) {
     decidedAt: new Date(),
     ...(verdict.decisionInputs ? { decisionInputs: verdict.decisionInputs } : {}),
   };
+  if (classes.isPreDemandDecision(d)) {
+    delete fields.demandScore;
+    delete fields.hadResearch;
+    delete fields.internalSales;
+  }
   if (SKIP_WITH_COVERAGE.has(d) && verdict.coverage) fields.coverage = verdict.coverage;
   if (d === "skip_no_accounts") fields.plannedAccounts = 0;
   if (d === "skip_no_capacity") fields.plannedAccounts = Number(verdict.plannedAccounts) || 0;
@@ -707,6 +719,39 @@ async function executeDecision({ verdict, lane, cycle, af, shadow, granted = 0 }
   const b = brain();
   const af2 = af || settings.getAutoFarm();
 
+  // ALREADY RUNNING (2026-10-03). An execute job can run twice — a restart
+  // mid-execute (jobs.requeueStale), a jobs.finish that failed after the work
+  // was done, a stale queued job drained after a paused lane is re-armed — and
+  // over an ACTIVE row the second run upserted it back to "planned", claimed a
+  // second set of accounts and let executeTask overwrite bots/assignedAccounts,
+  // the first set stranded in its containers. So the row is read first, and an
+  // active one finishes the job as a no-op; its rescan flag is cleared (only
+  // while it is still active) so it is not re-decided every cycle. Every other
+  // status runs exactly as before. A failed read throws: the job is retried.
+  const AutoFarmTask = require("../../../models/AutoFarmTask");
+  const current = await AutoFarmTask.findOne({
+    game: verdict.game,
+    campaignId: verdict.campaignId,
+  })
+    .select("status decision rescanRequested")
+    .lean();
+  if (current && current.status === "active") {
+    if (current.rescanRequested) {
+      await AutoFarmTask.updateOne(
+        { _id: current._id, status: "active" },
+        { $set: { rescanRequested: false } },
+      ).catch(() => {});
+    }
+    return {
+      taskId: current._id,
+      decision: current.decision || verdict.decision,
+      alreadyExecuted: true,
+      status: "active",
+      accounts: 0,
+      bots: [],
+    };
+  }
+
   // The engine's own dry-run flag still applies: an operator may run the whole
   // system in dry-run, and a live lane must honour that exactly as the legacy
   // engine does.
@@ -722,7 +767,13 @@ async function executeDecision({ verdict, lane, cycle, af, shadow, granted = 0 }
     // No host configured → no top-up, the reuse still runs.
     const host = dryRun ? null : b.resolveFarmHost(af2);
     const run = () => executeReuse({ verdict, dryRun, af: af2, host, granted });
-    return cycle ? await cycle.withHost(run) : await run();
+    const onHost = () => (cycle ? cycle.withHost(run) : run());
+    // A dry run touches nothing, so it waits for nothing. A real reuse re-arms
+    // accounts and restarts bots: one structural operation (utils/farmOps),
+    // taken BEFORE the cycle's host slot so a reuse that is waiting its turn
+    // does not hold one of the two slots every other lane reads through.
+    if (dryRun) return await onHost();
+    return await farmOps.run("reusing " + verdict.game, onHost);
   }
 
   const task = await upsertTask(verdict, { dryRun });
@@ -751,8 +802,13 @@ async function executeDecision({ verdict, lane, cycle, af, shadow, granted = 0 }
   // fleet-wide host snapshot (that is the legacy tick's job), so executeTask
   // falls back to its own DB/host reads. Those reads go through the cycle's
   // SSH semaphore when one is available, so parallel lanes cannot storm the Pi.
+  // executeTask is itself one structural operation (utils/farmOps); taking the
+  // turn here, before the cycle's host slot, keeps a placement that is waiting
+  // behind a repack or another placement from holding one of the two slots.
   const run = () => b.executeTask(task, { af: af2, host });
-  const result = cycle ? await cycle.withHost(run) : await run();
+  const result = await farmOps.run("placing " + verdict.game, () =>
+    cycle ? cycle.withHost(run) : run(),
+  );
 
   return {
     taskId: task._id,

@@ -30,6 +30,8 @@ const MAX_ROWS_PER_RUN = 1000;
 
 const blankState = () => ({
   started: false,
+  // when the loop last began waiting to run (loopStatus)
+  since: null,
   timer: null,
   nextRunAt: null,
   running: false,
@@ -120,6 +122,12 @@ function heartbeat(doc, rows, persisted) {
     "demandBrain: run " + state.runs + " (model v" + doc.v + ", " + doc.cfg.estimatorClaim + ") — claim " + s.claim.games + " games, " + s.claim.live + " live: " +
     parts.join(", ") + " | live targets old " + s.claim.oldTargetLive + " → brain " + s.claim.brainTargetLive + " over " + s.claim.comparedLive + " games" +
     (s.claim.unknownLive ? " (+" + s.claim.unknownLive + " without brain evidence, old asks " + s.claim.oldTargetUnknownLive + ")" : "") +
+    // New drops (model v2): live games with no sale of ours, what today's logic asks there, and how
+    // many each gate held back (the engine's own: untested market, probe budget; and known duds).
+    " | cold probes " + (s.claim.coldProbes || 0) + " (old asks " + (s.claim.oldTargetCold || 0) + ")" +
+    ", returning probes " + (s.claim.returningProbes || 0) + " (old asks " + (s.claim.oldTargetReturning || 0) + ")" +
+    ", held: " + (s.claim.coldHeldTested || 0) + " tested market, " + (s.claim.coldHeldUnknown || 0) + " market unknown, " +
+    (s.claim.coldHeldBudget || 0) + " budget full, " + (s.claim.coldDuds || 0) + " duds" +
     (nc ? " | no-claim " + nc : "") + " | " + (doc.ms / 1000).toFixed(1) + "s" + (persisted ? "" : " | NOT LOGGED (write failed)")
   );
 }
@@ -153,14 +161,34 @@ async function runOnce({ force = false } = {}) {
     });
     const limitMs = hooks.runTimeoutMs || RUN_TIMEOUT_MS;
     const pack = await withTimeout(load, limitMs, "inputs took longer than " + Math.round(limitMs / 1000) + " s");
-    const run = model.buildRun({ now, cfg, sizing: pack.sizing, probeSize: pack.probeSize, engine: pack.engine || {}, claim: pack.claim, noclaim: pack.noclaim, demandRates: pack.demandRates });
+    const run = model.buildRun({
+      now,
+      cfg,
+      sizing: pack.sizing,
+      probeSize: pack.probeSize,
+      engine: pack.engine || {},
+      claim: pack.claim,
+      noclaim: pack.noclaim,
+      demandRates: pack.demandRates,
+      burstGuardLive: !!pack.burstGuardLive,
+    });
     const rows = run.rows.slice(0, MAX_ROWS_PER_RUN);
     const ms = Date.now() - t0;
     const doc = {
       at: new Date(now),
       v: model.MODEL_VERSION,
       ms,
-      cfg: { ...cfg, sizing: pack.sizing, probeSize: pack.probeSize, engine: pack.engine || {}, v2: pack.demandRates ? "farmDemand" : "brain" },
+      cfg: {
+        ...cfg,
+        // the size this run's cold probes asked for (unset in settings = half the engine's shelf floor)
+        coldProbeSize: model.coldProbeSizeFor(cfg, (pack.engine || {}).floor),
+        sizing: pack.sizing,
+        probeSize: pack.probeSize,
+        probeCooldownDays: pack.probeCooldownDays,
+        engine: pack.engine || {},
+        v2: pack.demandRates ? "farmDemand" : "brain",
+        noclaimBurstGuard: !!pack.burstGuardLive,
+      },
       summary: run.summary,
       counts: pack.counts || {},
       notes: (pack.notes || []).slice(0, 20).map((n) => String(n).slice(0, 300)),
@@ -221,9 +249,13 @@ async function tick() {
     } catch {
       /* runOnce never throws; belt and braces for the loop */
     }
-  } else if (!state.offLogged) {
-    state.offLogged = true;
-    hooks.log("demandBrain: off — autoFarm.demandBrain.enabled is not set; nothing is computed or logged");
+  } else {
+    // Switched off: a run is not due, so the wait for the next one starts again from here.
+    state.since = new Date();
+    if (!state.offLogged) {
+      state.offLogged = true;
+      hooks.log("demandBrain: off — autoFarm.demandBrain.enabled is not set; nothing is computed or logged");
+    }
   }
   arm(cfg.enabled ? cfg.intervalMin * 60000 : OFF_RECHECK_MS);
 }
@@ -232,12 +264,14 @@ async function tick() {
 function start() {
   if (state.started) return false;
   state.started = true;
+  state.since = new Date();
   arm(BOOT_DELAY_MS);
   return true;
 }
 
 function stop() {
   state.started = false;
+  state.since = null;
   if (state.timer) clearTimeout(state.timer);
   state.timer = null;
   state.nextRunAt = null;
@@ -257,6 +291,25 @@ function status() {
     nextRunAt: state.nextRunAt,
     summary: state.lastSummary,
   };
+}
+
+/**
+ * The health page's view of this loop (docs/LIVE-FIXES-1003.md §3): synchronous, never throws.
+ * `lastRunAt` is the last run that computed (a run whose inputs failed or timed out leaves it
+ * alone, so a stuck brain shows as late); `enabled` is the live switch, read like every tick reads it.
+ * `since` is when the loop last began waiting to run — start(), or its latest tick that found the
+ * switch off — or null when it is not started: a brain switched on hours after boot is due one tick
+ * (≤ 10 min) after `since`, not since the process started, while a dead scheduler's `since` stops
+ * moving and it ages into "late" like any other loop.
+ */
+function loopStatus() {
+  const since = state.since || null;
+  try {
+    const cfg = readConfig();
+    return { lastRunAt: state.lastRunAt || null, intervalMin: cfg.intervalMin, enabled: cfg.enabled, since };
+  } catch {
+    return { lastRunAt: state.lastRunAt || null, intervalMin: model.DEFAULTS.intervalMin, enabled: false, since };
+  }
 }
 
 /* ---------------------------------- reading ---------------------------------- */
@@ -387,6 +440,7 @@ module.exports = {
   start,
   stop,
   status,
+  loopStatus,
   runOnce,
   latest,
   gameHistory,

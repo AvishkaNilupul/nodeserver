@@ -22,6 +22,12 @@ const noclaimHoldingSchema = new mongoose.Schema(
     botId: { type: String, default: "" },
     container: { type: String, default: "" },
     game: { type: String, default: "" }, // bot's FavouriteGames[0]
+    // Which farm the account belongs to. "" = a no-claim bot config (every row
+    // before 2026-10-11). "autofarm" = an auto-farm account whose finished
+    // drops Twitch will not let its bot claim (utils/autofarmStock.js): it has
+    // no no-claim bot, its candidate list comes from the database, and for it
+    // `inConfig` reads "still a candidate" rather than "still in a config".
+    farm: { type: String, default: "", index: true },
     // Folded sellable drops (utils/noclaimHoldings.js foldSellable): one entry
     // per itemKey, `qty` = how many copies of it the account holds.
     items: [
@@ -33,10 +39,42 @@ const noclaimHoldingSchema = new mongoose.Schema(
         campaign: String,
         image: String,
         qty: { type: Number, default: 1 },
+        // The same copies, split by the campaign each one came from (sums to
+        // qty). An item that recurs — Rainbow Six's "Esports Pack", three or
+        // four per wave — is ONE item here but its copies leave the account
+        // wave by wave, seven days after each wave ends. Without the split the
+        // snapshot cannot tell 14 packs from "11 packs and 3 that expire
+        // tonight" (docs/NOCLAIM-OFFER-ROTATION-CONTRACT.md, Expiry). A row
+        // written before 2026-10-10 has none; its copies count as unknown.
+        waves: [
+          {
+            _id: false,
+            campaign: String,
+            qty: { type: Number, default: 1 },
+          },
+        ],
       },
     ],
     sellableCount: { type: Number, default: 0 }, // sum of qty
+    // Auto-farm rows only: what the account had STILL TO EARN at `pendingAt`,
+    // per game — drops of in-progress campaigns that need a link, not yet at
+    // 100 % (utils/autofarmStock.pendingFromInv). A game with nothing left is
+    // not listed, so [] with a `pendingAt` means "everything it is farming is
+    // finished": the bundle it holds is complete, and utils/autofarmOffers may
+    // list it without waiting to see whether it grows. Absent (and a null
+    // `pendingAt`) = not known: every no-claim row, and every row written
+    // before 2026-10-11.
+    pending: {
+      type: [{ _id: false, game: { type: String, default: "" }, n: { type: Number, default: 0 } }],
+      default: undefined,
+    },
+    pendingAt: { type: Date, default: null },
     readAt: { type: Date, default: null, index: true }, // last SUCCESSFUL live read
+    // Set when something proved the snapshot wrong for this account's items (a
+    // paid order found no account, or several accounts lost copies nobody
+    // predicted). Until a live read LATER than this lands, the row is not fresh:
+    // it counts as no stock and is read first by the sweep.
+    recheckAt: { type: Date, default: null },
     // Why the last read failed ("" = it did not). A failed read keeps the
     // previous items/readAt, so the row ages into "stale" instead of looking
     // empty — an unreachable account is not the same as an empty one.

@@ -734,6 +734,11 @@ router.post("/noclaim-stock/run", requireSuperadmin, requireEnabled, async (req,
   }
 });
 
+// How long after its claim a held account may still be inside its publish —
+// the age at which the lifecycle pass itself calls an unattached claim
+// orphaned (utils/noclaimListings ORPHAN_AFTER_MS).
+const CLAIM_SETTLE_MS = 30 * 60 * 1000;
+
 // Hand back ONE committed ("manual") no-claim account by hand — the way out for
 // a claim the lifecycle pass pinned because its publish never reached a
 // listing row (it never releases those itself: nobody knows whether the
@@ -772,14 +777,94 @@ router.post(
             " — delist it first",
         });
       }
-      const released = await stock.releaseClaim([id], { reason: "released by hand" });
+      // An AUTO-FARM account held for a listing goes back only on the market's
+      // own word that the listing is gone (utils/autofarmStock.releaseBlocked)
+      // — whoever asks, this route included: where its listing row exists,
+      // Gameflip is asked, and "still there" stands. Two cases nobody can ask
+      // about: its listing row is missing, or it was never attached to one.
+      // There the owner's word, after looking at the market, is the only one
+      // left — `confirmGone: true` in the body. Nothing else does it lift.
+      const confirmGone = !!(req.body && req.body.confirmGone === true);
+      let listingGone = false;
+      // Whichever farm it came from: a claim with no listing row yet may still
+      // be inside its publish — released now, that publish goes on to put the
+      // login on sale behind an account that is stock again. Only a claim the
+      // pass has pinned, or one old enough that no publish is still at it.
+      const pinnedClaim = String(ledger.note || "").startsWith("unrecorded publish — ");
+      const claimAt = ledger.manualAt ? new Date(ledger.manualAt).getTime() : 0;
+      const settleMs = pinnedClaim ? 0 : claimAt + CLAIM_SETTLE_MS - Date.now();
+      if (ledger.farm !== "autofarm" && !String(ledger.manualListing || "") && settleMs > 0) {
+        return res.status(409).json({
+          success: false,
+          message:
+            "Not released — it was claimed " + Math.max(0, Math.round((Date.now() - claimAt) / 60000)) +
+            " min ago and has no listing row yet: its publish may still be running. Try again in " +
+            Math.ceil(settleMs / 60000) + " min",
+        });
+      }
+      if (ledger.farm === "autofarm") {
+        const afs = require("../utils/autofarmStock");
+        let blocked = "";
+        try {
+          blocked = String((await afs.releaseBlocked(ledger)) || "");
+        } catch (e) {
+          blocked = "the release check failed: " + ((e && e.message) || e);
+        }
+        const ownerOnly = !!blocked && afs.releaseNeedsOwner(blocked);
+        // …and never for a claim whose publish may still be running. A claim
+        // has no listing row for the seconds (under Gameflip's limiter, the
+        // minutes) between the claim and the row: released then, the publish
+        // goes on to put the login on sale behind an account that is stock
+        // again. Only a claim the pass has pinned, or one old enough that no
+        // publish is still at it, has nothing left that could attach it.
+        const pinned = String(ledger.note || "").startsWith("unrecorded publish — ");
+        const claimedAt = ledger.manualAt ? new Date(ledger.manualAt).getTime() : 0;
+        const waitMs = pinned ? 0 : claimedAt + CLAIM_SETTLE_MS - Date.now();
+        if (blocked && ownerOnly && waitMs > 0) {
+          return res.status(409).json({
+            success: false,
+            message:
+              "Not released — " + blocked + ", and it was claimed " +
+              Math.max(0, Math.round((Date.now() - claimedAt) / 60000)) + " min ago: its publish may still be " +
+              "running. Try again in " + Math.ceil(waitMs / 60000) + " min",
+            needsConfirm: false,
+          });
+        }
+        if (blocked && !(ownerOnly && confirmGone)) {
+          return res.status(409).json({
+            success: false,
+            message:
+              "Not released — " + blocked +
+              (ownerOnly
+                ? ". Check " + (ledger.market || "the marketplace") + " for a listing carrying this account, " +
+                  'delete it, then send this again with { "confirmGone": true }'
+                : ""),
+            needsConfirm: ownerOnly,
+          });
+        }
+        listingGone = ownerOnly && confirmGone;
+      }
+      const released = await stock.releaseClaim(
+        [id],
+        listingGone ? { reason: "released by hand", listingGone: true } : { reason: "released by hand" },
+      );
+      if (!released) {
+        // Never a silent "success, 0": the ledger changed under this request,
+        // or its release was refused after the check above.
+        return res.status(409).json({
+          success: false,
+          message: "Not released — the account changed meanwhile or is still held; look at it again",
+        });
+      }
       logEvent({
         category: "noclaim_shop",
         action: "released_by_hand",
         actor: actorFromReq(req),
         subject: ledger.login || id,
         count: released,
-        detail: "operator released a committed no-claim account",
+        detail:
+          "operator released a committed no-claim account" +
+          (listingGone ? " — confirmed by hand that no listing carries it" : ""),
       });
       res.json({ success: true, released });
     } catch (err) {

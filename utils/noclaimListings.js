@@ -34,6 +34,7 @@ const ncs = require("./noclaimStock");
 const noclaimHoldings = require("./noclaimHoldings");
 const { digisellerDeliveryCode } = require("./digisellerFulfiller");
 const { ggselDeliveryCode } = require("./ggselFulfiller");
+const { gameflipGone } = require("./gameflipGone");
 
 // Required lazily. gameflipFulfiller calls back into this module from its sold
 // and retire paths, unclaimedAutoList from its manual-sold tick, and the engine
@@ -72,6 +73,9 @@ const HOLD_PREFIX = "no-claim hold: ";
 // not record (the platform took the publish, our row did not save). No path
 // here ever releases such a ledger: only the owner, after delisting by hand.
 const UNRECORDED_PREFIX = "unrecorded publish — ";
+// The ledger note of a held account whose Gameflip listing was paid for and
+// then cancelled (utils/autofarmStock reads it: nothing was sold).
+const BURNED_REASON = "gameflip sale cancelled after delivery — its login was seen";
 // A "manual" ledger still unattached this long after its claim belongs to a
 // publish that never finished (a crash or throw between claimForSet and
 // attachListing) — nothing is still publishing it.
@@ -106,6 +110,21 @@ function shopSettings() {
 
 function lower(s) {
   return String(s || "").trim().toLowerCase();
+}
+
+// A message to the owner's phone. Only for a held account that now needs a
+// human, or has waited too long: an event in the activity log is not "told".
+// Best-effort, required lazily (as the fulfillers are), never awaited.
+function tellOwner(text) {
+  try {
+    Promise.resolve(require("./telegram").sendTelegram(String(text || ""))).catch(() => {});
+  } catch (e) {
+    console.error("noclaimListings: owner notice failed:", e && e.message);
+  }
+}
+// How to hand a pinned auto-farm account back, said the same way everywhere.
+function releaseHowTo(ledger) {
+  return 'POST /noclaim-stock/ledgers/' + String(ledger._id) + '/release with { "confirmGone": true }';
 }
 
 function escapeRe(s) {
@@ -237,11 +256,14 @@ async function markUnrecorded(ids, market, externalId) {
   );
 }
 
-async function releaseIds(ids, reason) {
+// `opts.listingGone`: the caller has the market's own word that the listing
+// these accounts were held for is gone (an auto-farm account is released on
+// nothing less — noclaimStock.releaseClaim asks the market itself otherwise).
+async function releaseIds(ids, reason, opts = {}) {
   const list = (ids || []).filter(Boolean).map(String);
   if (!list.length) return 0;
   try {
-    return Number(await ncs.releaseClaim(list, { reason })) || 0;
+    return Number(await ncs.releaseClaim(list, opts && opts.listingGone ? { reason, listingGone: true } : { reason })) || 0;
   } catch (e) {
     console.error("noclaimListings: release failed (" + reason + "):", e.message);
     return 0;
@@ -414,7 +436,7 @@ async function feedGgsel(externalId, claims) {
   try {
     await mp.ggselAddProducts(
       externalId,
-      claims.map((c) => ggselDeliveryCode(c.login, c.password)),
+      claims.map((c) => ggselDeliveryCode(c.login, c.password, { unclaimed: c.farm === "autofarm" })),
     );
     return { fed: all, unfed: [], error: "" };
   } catch (e) {
@@ -542,7 +564,9 @@ async function publishVault(name, { set, body, title, description, priceUsd, cov
         delivery: "auto",
         instructions: opts.instructions,
         coverImagePath: cover || undefined,
-        products: claimed.map((x) => ggselDeliveryCode(x.login, x.password)),
+        // An auto-farm account's drops are unclaimed: its buyer connects,
+        // then claims. A no-claim account's code is what it always was.
+        products: claimed.map((x) => ggselDeliveryCode(x.login, x.password, { unclaimed: x.farm === "autofarm" })),
       });
       await mp.ggselEnableAutoselling(r.externalId).catch(() => {});
     } else {
@@ -753,7 +777,13 @@ async function publishClaimAtSale(
       game: el.game || pubGame,
       coverImagePath: cover,
       deliveryTime: el.deliveryTime,
-      volumeDiscounts: el.volumeDiscounts,
+      // Eldorado refuses an offer whose quantity-discount tier is above its
+      // quantity ("Invalid discount quantity of: 10 … less or equal to 5"), and
+      // the quantity was just capped to the free stock: only the tiers a buyer
+      // could reach are sent.
+      volumeDiscounts: Array.isArray(el.volumeDiscounts)
+        ? el.volumeDiscounts.filter((t) => t && Number(t.quantity) > 1 && Number(t.quantity) <= quantity)
+        : el.volumeDiscounts,
     });
     externalId = r.externalId;
     price = r.price || priceUsd;
@@ -764,7 +794,10 @@ async function publishClaimAtSale(
       game: pa.game || pubGame,
       title,
       description,
-      instruction: pa.instruction || require("./playerauctionsCopy").bundleInstruction(),
+      // A no-claim set's drops are still unclaimed: connect first, then claim.
+      instruction:
+        pa.instruction ||
+        require("./playerauctionsCopy").bundleInstruction({ unclaimed: true }),
       priceUsd: price,
       itemsPerUnit: (set.items || []).length || 1,
       totalUnit: quantity,
@@ -928,7 +961,7 @@ async function beforeDelist(row) {
 // read before OR after, a unit sold since the last settle looks exactly like
 // an unsold one, so the units are HELD (lastError says why) and the pass
 // retries the release once the platform answers.
-async function releaseDownRow(row, { readBefore = false, strict = false } = {}) {
+async function releaseDownRow(row, { readBefore = false, strict = false, listingGone = false } = {}) {
   let cur = row;
   let sold = 0;
   if (QTY_MARKETS.includes(cur.marketplace)) {
@@ -962,7 +995,7 @@ async function releaseDownRow(row, { readBefore = false, strict = false } = {}) 
       { strict },
     );
     const ids = pending.map((u) => owned.get(lower(u.login))).filter(Boolean).map((l) => l._id);
-    released = await releaseIds(ids, "listing delisted");
+    released = await releaseIds(ids, "listing delisted", { listingGone });
   }
   if (String(cur.lastError || "").startsWith(HOLD_PREFIX)) {
     await MarketplaceListing.updateOne({ _id: cur._id }, { $set: { lastError: "" } }).catch(() => {});
@@ -972,8 +1005,10 @@ async function releaseDownRow(row, { readBefore = false, strict = false } = {}) 
 
 // Called by the delist route after the platform delist. `outcome` is the
 // route's verdict: "sold" (the platform said it already sold), "gone", or ""
-// (delisted). Returns { released, sold, held }.
-async function afterDelist(row, { outcome = "" } = {}) {
+// (delisted). `gone`: the route has the market's own word that the listing no
+// longer exists there (its verified Gameflip take-down) — what an auto-farm
+// account's hand-back waits for. Returns { released, sold, held }.
+async function afterDelist(row, { outcome = "", gone = false } = {}) {
   const out = { released: 0, sold: 0, held: 0 };
   if (!row || !row._id || !row.noclaimStock) return out;
   const readAt = preDelistReads.get(String(row._id)) || 0;
@@ -993,7 +1028,7 @@ async function afterDelist(row, { outcome = "" } = {}) {
         // On GGSel / Plati the stock count, not the delist call's wording, says
         // how many units sold, so every outcome settles and hands back the rest.
         // Claim-at-sale rows only ever carry delivered units — nothing to return.
-        const r = await releaseDownRow(cur, { readBefore, strict });
+        const r = await releaseDownRow(cur, { readBefore, strict, listingGone: gone === true });
         out.released = r.released;
         out.sold = r.sold;
         out.held = r.held;
@@ -1050,16 +1085,33 @@ async function onGameflipSold(row, { priceUsd = 0 } = {}) {
 
 // gameflipFulfiller's retire path (404 / expired / cancelled): the listing
 // never sold, so its account goes back — "manual" only; a sold ledger is never
-// released.
-async function onGameflipRetired(row, { reason = "" } = {}) {
+// released. `gone`: Gameflip answered 404 for it (an auto-farm account is
+// handed back on nothing less; one retired as expired stays held, and the
+// pass's limbo step settles it). `burned`: it was retired as cancelled.
+async function onGameflipRetired(row, { reason = "", gone = false, burned = false } = {}) {
   const out = { released: 0 };
   if (!row || !row._id || !row.noclaimStock) return out;
   const cur = (await freshRow(row)) || row;
   const pending = undeliveredUnits(cur);
   if (!pending.length) return out;
   const owned = await ownedLedgers(await ledgersForLogins(pending.map((u) => u.login)), cur._id);
-  const ids = pending.map((u) => owned.get(lower(u.login))).filter(Boolean).map((l) => l._id);
-  out.released = await releaseIds(ids, reason || "gameflip listing retired");
+  let mine = pending.map((u) => owned.get(lower(u.login))).filter(Boolean);
+  if (burned) {
+    // Retired as CANCELLED: paid for, then refunded. Its buyer has seen the
+    // login, so "the listing never sold" is not "nobody has the account". An
+    // AUTO-FARM account — sold whole, on every market, the moment it is free —
+    // is retired instead of released (burnGameflipUnit). A no-claim bot's
+    // account keeps the rule it has always had here (released): retiring one
+    // goes through that farm's own sale bookkeeping, which would announce and
+    // count a sale that never was.
+    out.burned = 0;
+    for (const ledger of mine.filter((l) => String(l.farm || "") === "autofarm")) {
+      out.burned += await burnGameflipUnit(cur, ledger);
+    }
+    mine = mine.filter((l) => String(l.farm || "") !== "autofarm");
+  }
+  const ids = mine.map((l) => l._id);
+  out.released = await releaseIds(ids, reason || "gameflip listing retired", { listingGone: gone === true });
   return out;
 }
 
@@ -1108,67 +1160,109 @@ async function removeUnitLocked(row, login, reason) {
   return rebuildGgsel(cur, keep, reason);
 }
 
+// Gameflip's own word on a listing: its status; "gone" when Gameflip no longer
+// has it (a deleted listing 404s — a SOLD one stays readable for good); "" when
+// it would not say. Gone is Gameflip's own 404 and nothing else
+// (utils/gameflipGone): an error that merely SAYS "not found", or a 404 from
+// something in between, is no answer about the listing — and everything that
+// reads "gone" here hands an account back.
+async function gameflipState(externalId) {
+  try {
+    return String((await mp.gameflipListingStatus(externalId)) || "") || "unknown";
+  } catch (e) {
+    return gameflipGone(e) ? "gone" : "";
+  }
+}
+
+// Statuses of a Gameflip listing that is ours to bin: on sale, off sale with
+// the login still attached (a take-down that stopped half way), or expired
+// there (dead for every buyer, the login still in it). Never one a buyer is in
+// the middle of ("sale_pending") or was ("cancelled": paid, then refunded —
+// its login has been seen).
+const GF_BINNABLE = ["onsale", "draft", "ready", "expired"];
+
+// Take a Gameflip listing down and answer with GAMEFLIP's word on it afterwards,
+// never ours. Under its limiter Gameflip answers a status patch with 200 and
+// changes nothing, and a delete can fail after the listing went to draft — a
+// draft keeps the login. { state, status }:
+//   "gone"        Gameflip no longer has it — the only answer an account may
+//                 be handed back on;
+//   "sold"        a buyer has it;
+//   "there"       it still exists (`status` says how): in a state that is not
+//                 ours to bin, or the take-down did not take;
+//   "unreadable"  Gameflip would not say.
+async function gameflipTakeDown(externalId) {
+  const before = await gameflipState(externalId);
+  if (!before) return { state: "unreadable", status: "" };
+  if (before === "gone" || before === "sold") return { state: before, status: before };
+  if (!GF_BINNABLE.includes(before)) return { state: "there", status: before };
+  try {
+    // From the status just read: off sale first only when it IS on sale (a
+    // draft that refuses the off-sale patch would otherwise never reach its
+    // delete), then the delete, then the listing read back. `confirmed` is
+    // that read-back answering Gameflip's own 404 — the proof itself, so the
+    // listing is not asked about a second time (a second read the limiter
+    // refuses would leave a row "on sale" over a listing that is deleted, and
+    // the chain's next unit unpublished).
+    const ended = await mp.gameflipEndListing(externalId, { status: before });
+    if (ended && ended.confirmed === true) return { state: "gone", status: "gone" };
+  } catch {
+    /* whatever it threw, Gameflip's own answer is the verdict */
+  }
+  // No proof from the end call (it threw, or is an older one that reports
+  // without reading back): the verdict is a fresh read.
+  const after = await gameflipState(externalId);
+  if (!after) return { state: "unreadable", status: "" };
+  if (after === "gone" || after === "sold") return { state: after, status: after };
+  return { state: "there", status: after };
+}
+
 // A Gameflip no-claim row IS its unit: take the listing down, then publish a
 // successor so the chain still owes the same number of units (the removed one
 // never sold). The successor claims a free account; the removed one is still
 // "manual" at that point, so it can never be picked again.
+//
+// "Down" is Gameflip's word, never ours. Under its limiter Gameflip answers a
+// status patch with 200 and changes nothing, and a delete can fail after the
+// listing went to draft — a draft keeps the login. So the row is only marked
+// delisted, and `removed` only reported (which is what lets a caller hand the
+// account back), once Gameflip no longer HAS the listing. Anything else is
+// ok:false: nothing is released, and the next pass comes back to it.
 async function removeGameflipUnit(cur, l, reason) {
   if (!undeliveredUnits(cur).some((u) => lower(u.login) === l)) return { ok: true, removed: false };
-  // Only a listing Gameflip says is ON SALE is ours to take down. A sold one
-  // belongs to the fulfiller's sold path; an unreadable status (Gameflip
-  // rate-limits readily) proves nothing — and delistRowVerified would count a
-  // "(sold)" refusal or any non-onsale status as "down", flip the row to
-  // delisted where the sold path never looks again, and the caller would hand
-  // back an account a buyer holds. So: unreadable or not onsale = not now.
-  let before = "";
-  try {
-    before = String((await mp.gameflipListingStatus(cur.externalId)) || "");
-  } catch (e) {
-    return { ok: false, removed: false, error: "gameflip status unreadable: " + ((e && e.message) || e) };
+  const down = await gameflipTakeDown(cur.externalId);
+  // Sold — before the take-down or in the middle of it. The row is still
+  // active, so the sale belongs to the fulfiller's sold path, which finds it on
+  // its next look and does everything a sale needs exactly once (the ledger,
+  // the sale signal, the owner's message, the next unit of the chain). Booking
+  // it here as well is how one sale published two successors.
+  if (down.state === "sold") return { ok: true, removed: false, sold: true };
+  if (down.state === "unreadable") {
+    return { ok: false, removed: false, error: "gameflip status unreadable — not taking it down now" };
   }
-  if (before === "sold") return { ok: true, removed: false, sold: true };
-  if (before !== "onsale") {
-    return { ok: false, removed: false, error: "gameflip listing is " + (before || "unknown") + " — not taking it down now" };
+  if (down.state !== "gone") {
+    return {
+      ok: false,
+      removed: false,
+      error: GF_BINNABLE.includes(down.status)
+        ? "gameflip listing is " + down.status + " after the take-down — tried again next pass"
+        : "gameflip listing is " + down.status + " — not taking it down now",
+    };
   }
-  const d = await ual().delistRowVerified(cur, reason);
-  if (!d || !d.ok) return { ok: false, removed: false, error: (d && d.error) || "delist failed" };
-  // Someone else took it down between our read and the delist; whoever did
-  // owns the outcome (and its successor).
-  if (!d.changed) return { ok: true, removed: false };
-  // A sale that landed between the read and the delist: the delist answers
-  // "(sold)" and the row now says delisted. Put the sale back on the books
-  // (the sold path only watches active rows, so it would never see it) and
-  // carry the chain on as a sale would.
-  let after = "";
-  try {
-    after = String((await mp.gameflipListingStatus(cur.externalId)) || "");
-  } catch {
-    after = "";
-  }
-  if (after === "sold") {
-    await MarketplaceListing.updateOne(
-      { _id: cur._id, status: "delisted" },
-      { $set: { status: "sold", lastError: "" } },
-    ).catch(() => {});
-    await onGameflipSold(cur, { priceUsd: cur.price });
-    const owed = Math.max(0, (Number(cur.qtyRemaining) || 0) - 1);
-    if (Number(cur.qtyRemaining) > 0) {
-      await MarketplaceListing.updateOne({ _id: cur._id }, { $set: { qtyRemaining: owed } }).catch(() => {});
-      try {
-        await gf().relistNoclaimSuccessor({ ...cur, status: "sold", qtyRemaining: owed });
-      } catch (e) {
-        console.error("noclaimListings gameflip successor after a late sale failed:", e.message);
-      }
-    }
-    return { ok: true, removed: false, sold: true };
-  }
+  // Gone on Gameflip. Now the books — and only the caller whose write flips
+  // the row owns what follows (the successor, the hand-back).
+  const w = await MarketplaceListing.updateOne(
+    { _id: cur._id, status: "active" },
+    { $set: { status: "delisted", lastError: reason || "" } },
+  ).catch(() => null);
+  if (!w || !w.modifiedCount) return { ok: true, removed: false };
   let successor = null;
   try {
     successor = await gf().relistNoclaimSuccessor(cur);
   } catch (e) {
     console.error("noclaimListings gameflip successor failed for " + cur.externalId + ":", e.message);
   }
-  return { ok: true, removed: true, successor: successor || null };
+  return { ok: true, removed: true, gone: true, successor: successor || null };
 }
 
 async function removeDigisellerUnit(cur, unit, keep, reason) {
@@ -1307,7 +1401,9 @@ async function rebuildGgsel(cur, keep, reason) {
       categoryId,
       delivery: "auto",
       coverImagePath: img || undefined,
-      products: usable.map((x) => ggselDeliveryCode(x.login, x.password)),
+      products: usable.map((x) =>
+        ggselDeliveryCode(x.login, x.password, { unclaimed: !!(x.ledger && x.ledger.farm === "autofarm") }),
+      ),
     });
   } catch (e) {
     if (img) await fsp.unlink(img).catch(() => {});
@@ -1384,6 +1480,43 @@ async function activeRowsCarrying(login) {
   );
 }
 
+// May a HELD auto-farm account be booked as sold by hand? Only once the
+// listing it was held for is known gone. A row that is no longer active says
+// nothing about that: Gameflip answers a take-down with 200 under its limiter
+// and changes nothing, so a "delisted" row can sit over a listing a buyer can
+// still pay for — with a login whose new owner the tick has just named. While
+// the ledger is "manual" the pass's limbo step keeps working on that listing;
+// booked, nothing would. "" = yes; else why not yet.
+// `goneRows`: row ids whose listing this very call saw the market call gone.
+async function handSaleBlocked(ledger, goneRows) {
+  if (lower(ledger.market) !== "gameflip") return "";
+  const p = String(ledger.manualListing || "");
+  if (goneRows && goneRows.has(p)) return "";
+  if (!p) {
+    // Attached to no row. Fine when the listing carrying its login was found
+    // (by the login) and seen gone just now; otherwise nobody knows of one.
+    return goneRows && goneRows.size
+      ? ""
+      : "it is attached to no listing row: check Gameflip for a listing carrying it and delete it";
+  }
+  let row = null;
+  try {
+    row = await MarketplaceListing.findById(p, { status: 1, marketplace: 1, externalId: 1 }).lean();
+  } catch (e) {
+    // A pointer that is not an id at all is "no such row" (below).
+    if (!(e && e.name === "CastError")) return "its listing row could not be read";
+  }
+  if (!row) return "its listing row is missing: check Gameflip for a listing carrying it and delete it";
+  // A row that is not a Gameflip listing: nothing there holds its login.
+  if (lower(row.marketplace) !== "gameflip" || !row.externalId) return "";
+  const st = await gameflipState(row.externalId);
+  if (st === "gone") return "";
+  if (!st) return "Gameflip would not say whether its listing is gone";
+  return st === "sold"
+    ? "its Gameflip listing SOLD there (booked as that sale by the maintenance pass)"
+    : "its Gameflip listing still exists (" + st + ") — it is taken down first";
+}
+
 // The owner ticked this pool account manual-sold: every account of it on a
 // no-claim listing comes off sale, and its ledger becomes "removed" — NOT
 // released (it was sold by hand; it keeps farming). A ledger whose removal
@@ -1412,6 +1545,7 @@ async function removeForPoolAccount(poolAccountId, { actor = "" } = {}) {
     }
     try {
       let failed = "";
+      const goneRows = new Set(); // rows whose listing the market itself said is gone
       for (const row of await activeRowsCarrying(login)) {
         const r = await removeUnit(row, login, { reason: "manual sold" });
         if (!r.ok) {
@@ -1421,10 +1555,38 @@ async function removeForPoolAccount(poolAccountId, { actor = "" } = {}) {
         if (r.removed) {
           out.units++;
           touched.add(String(row._id));
+          if (r.gone) goneRows.add(String(row._id));
         }
       }
       if (failed) {
         out.errors.push(login + ": " + failed);
+        continue;
+      }
+      // An AUTO-FARM account sold by hand is a sale like any other: its own
+      // clean-up (utils/autofarmStock.retirePending) takes it out of its bot
+      // and marks its pool row spent. Parked "removed" it would keep a
+      // pending note for good, and keep farming if it was not parked yet.
+      if (String(ledger.farm || "") === "autofarm" && !isUnrecorded(ledger)) {
+        // Booked, its ledger leaves "manual" and no step looks at the listing
+        // it was held for again — so the market's word on that listing first.
+        const blocked = await handSaleBlocked(ledger, goneRows);
+        if (blocked) {
+          out.errors.push(login + ": not booked as sold by hand yet — " + blocked);
+          continue;
+        }
+        const n = await markSoldIds([ledger._id], { market: ledger.market || "", priceUsd: 0, reason: "sold by hand" });
+        if (n) {
+          out.ledgers++;
+          logEvent({
+            category: "noclaim_shop",
+            action: "manual_sold_removed",
+            actor: actor || "noclaimListings",
+            subject: login,
+            game: ledger.game || "",
+            count: 1,
+            detail: "auto-farm account sold by hand: taken off its listing and booked as sold",
+          });
+        }
         continue;
       }
       const w = await UnclaimedAccount.updateOne(
@@ -1555,8 +1717,23 @@ async function orphansStep(tally, errors) {
         detail:
           "a no-claim claim for " + marketLabel(ledger.market) + " never reached a listing row — " +
           "check " + marketLabel(ledger.market) + " for an offer carrying this account, delist it, " +
-          "then release it (POST /noclaim-stock/ledgers/" + String(ledger._id) + "/release)",
+          "then release it (POST /noclaim-stock/ledgers/" + String(ledger._id) + "/release" +
+          // An auto-farm account is handed back on nothing less than the
+          // owner's word that no listing carries it (the route asks for it).
+          (String(ledger.farm || "") === "autofarm" ? ' with { "confirmGone": true })' : ")"),
       });
+      // An auto-farm account is sold whole on every market it is free on, so
+      // one pinned here earns nothing anywhere until somebody looks: said out
+      // loud, once (a pinned claim is never looked at again by this pass).
+      if (String(ledger.farm || "") === "autofarm") {
+        tellOwner(
+          "⚠️ An auto-farm account is HELD and needs you\n\n" + login + (ledger.game ? " (" + ledger.game + ")" : "") +
+            " was held for a " + marketLabel(ledger.market) + " listing, but no listing row records it — its " +
+            "publish never finished.\nCheck " + marketLabel(ledger.market) + " for a listing carrying this " +
+            "account and delete it, then release it:\n" + releaseHowTo(ledger) +
+            "\nUntil then it is not sold anywhere.",
+        );
+      }
     } catch (e) {
       errors.push("orphan " + login + ": " + ((e && e.message) || String(e)));
     }
@@ -1619,7 +1796,7 @@ async function conflictsStep(tally, errors) {
         }
         if (!r.removed) continue;
         tally.removed++;
-        if (ours) await releaseIds([ledger._id], "conflict — " + why);
+        if (ours) await releaseIds([ledger._id], "conflict — " + why, { listingGone: !!r.gone });
         logEvent({
           category: "noclaim_shop",
           action: "conflict_removed",
@@ -1674,6 +1851,9 @@ async function checkUnitHealth(ledger, row, set, tally, errors) {
         game: ledger.game || "",
         botId: ledger.botId || "",
         container: ledger.container || "",
+        // An auto-farm account is read by the auto-farm rule: only the finished
+        // drops its campaign will not let a bot claim are what the unit holds.
+        farm: ledger.farm || "",
       });
     } catch {
       res = null;
@@ -1752,7 +1932,7 @@ async function checkUnitHealth(ledger, row, set, tally, errors) {
   }
   if (!r.removed) return;
   tally.expired++;
-  await releaseIds([ledger._id], "drops expired");
+  await releaseIds([ledger._id], "drops expired", { listingGone: !!r.gone });
   logEvent({
     category: "noclaim_shop",
     action: "expired",
@@ -1762,6 +1942,381 @@ async function checkUnitHealth(ledger, row, set, tally, errors) {
     count: 1,
     detail: "no longer holds the bundle — taken off " + marketLabel(row.marketplace) + " and released",
   });
+}
+
+// Step: an AUTO-FARM account sitting in a market's hands comes off sale a day
+// before the drops it was listed for leave it. The health step only notices
+// once they are GONE, and a buyer can pay in between — for an account whose
+// whole worth is those drops. The date is the ledger's own (farmGoneAt, read
+// off the claim's live inventory): nobody else's snapshot row has to exist.
+// Runs whatever the vault switch says — a unit that is already out there must
+// still come back in time. Database only until a unit is due, and then ONE
+// take-down a pass, whatever becomes of it: Gameflip's limiter is harsh, and
+// while it is tripped nobody's sales are seen. The unit tried longest ago goes
+// first (farmDownTriedAt), the soonest to expire among those never tried: one
+// that will not come down — a buyer in the middle of paying, a delete Gameflip
+// keeps refusing — must not keep the units behind it on sale past their day.
+async function autofarmExpiryStep(tally, errors) {
+  const vault = await activeVaultRows();
+  if (!vault.length) return;
+  const byId = new Map(vault.map((r) => [String(r._id), r]));
+  const afs = require("./autofarmStock");
+  const lead = typeof afs.vaultLeadMs === "function" ? Number(await afs.vaultLeadMs()) : NaN;
+  const leadMs = Number.isFinite(lead) && lead > 0 ? lead : 24 * 60 * 60 * 1000;
+  const now = Date.now();
+  const ledgers = await UnclaimedAccount.find({
+    source: "noclaim",
+    farm: "autofarm",
+    status: "manual",
+    manualListing: { $in: [...byId.keys()] },
+    farmGoneAt: { $ne: null },
+  }).lean();
+  const due = [];
+  for (const ledger of ledgers) {
+    const gone = ms(ledger.farmGoneAt);
+    if (!(gone > 0) || gone - now > leadMs) continue; // not within the lead yet
+    if (isUnrecorded(ledger)) continue; // pinned: only a human releases it
+    const row = byId.get(String(ledger.manualListing));
+    if (!row) continue;
+    const l = lower(ledger.login || ledger.loginLower);
+    const unit = undeliveredUnits(row).find((u) => lower(u.login) === l);
+    if (!unit) continue; // sold, or not on the row: other steps own it
+    due.push({ ledger, row, unit, gone });
+  }
+  if (!due.length) return;
+  tally.due += due.length;
+  due.sort(
+    (a, b) =>
+      ms(a.ledger.farmDownTriedAt) - ms(b.ledger.farmDownTriedAt) ||
+      a.gone - b.gone ||
+      String(a.ledger._id).localeCompare(String(b.ledger._id)),
+  );
+  const { ledger, row, unit, gone } = due[0]; // one take-down a pass
+  try {
+    // Stamped before the try: whatever becomes of it, the next pass starts
+    // with another unit.
+    await UnclaimedAccount.updateOne(
+      { _id: ledger._id, status: "manual" },
+      { $set: { farmDownTriedAt: new Date() } },
+    ).catch(() => {});
+    const reason = "drops leave within " + Math.max(1, Math.round(leadMs / (60 * 60 * 1000))) + " h";
+    const r = await removeUnit(row, unit.login, { reason });
+    if (!r.ok) {
+      errors.push("expiry " + unit.login + ": " + (r.error || "removal failed"));
+      await noteStillOnSale(ledger, row, gone, r.error || "removal failed");
+    }
+    if (r.ok && r.removed) {
+      tally.removed++;
+      await releaseIds([ledger._id], reason, { listingGone: !!r.gone });
+      logEvent({
+        category: "noclaim_shop",
+        action: "autofarm_unit_expiring",
+        actor: "noclaimListings",
+        subject: unit.login,
+        game: ledger.game || "",
+        count: 1,
+        detail:
+          "its drops leave " + new Date(gone).toISOString().slice(0, 16).replace("T", " ") + "Z — taken off " +
+          marketLabel(row.marketplace) + " and handed back before a buyer could pay for them",
+      });
+    }
+  } catch (e) {
+    errors.push("expiry " + unit.login + ": " + ((e && e.message) || String(e)));
+  }
+}
+
+// A held unit that is STILL ON SALE with its drops about to leave (or gone),
+// because its take-down keeps failing. A line in the pass's errors is all that
+// said so — and a buyer can pay for an account whose whole worth is those
+// drops. Said out loud once, in the last EXPIRY_TELL_WITHIN_MS before they
+// leave and any time after.
+const EXPIRY_TELL_WITHIN_MS = 6 * 60 * 60 * 1000;
+async function noteStillOnSale(ledger, row, goneMs, why) {
+  const now = Date.now();
+  if (ledger.farmToldAt || goneMs - now > EXPIRY_TELL_WITHIN_MS) return;
+  // The stamp first, and only the pass that lands it speaks.
+  const w = await UnclaimedAccount.updateOne(
+    { _id: ledger._id, status: "manual", farmToldAt: null },
+    { $set: { farmToldAt: new Date(now) } },
+  ).catch(() => null);
+  if (!w || !w.modifiedCount) return;
+  const login = ledger.login || ledger.loginLower || "";
+  const hours = Math.max(1, Math.round(Math.abs(goneMs - now) / (60 * 60 * 1000)));
+  const when = goneMs > now ? "its drops leave in about " + hours + " h" : "its drops left about " + hours + " h ago";
+  logEvent({
+    category: "noclaim_shop",
+    action: "autofarm_unit_still_on_sale",
+    actor: "noclaimListings",
+    severity: "error",
+    subject: login,
+    game: ledger.game || "",
+    count: 1,
+    detail: "still on sale on Gameflip (" + String(row.externalId || "?") + ") and " + when + ": " + why,
+  });
+  tellOwner(
+    "⚠️ A held auto-farm account is still ON SALE on Gameflip — " + when + "\n\n" + login +
+      (ledger.game ? " (" + ledger.game + ")" : "") + ": listing " + String(row.externalId || "?") +
+      " could not be taken down — " + why + ".\nA buyer can still pay for it. It is tried again every " +
+      "pass; if you can, take that listing down on Gameflip by hand. Said once.",
+  );
+}
+
+// A Gameflip sale nobody booked: the row came down in our books before the
+// sale was seen, and the fulfiller's sold path only watches active rows. The
+// unit, the row and the ledger — and, when this is what puts the sale on the
+// books, the sale signal that path writes for every sale it sees (the demand
+// model counts those; utils/autofarmStock only leaves a marker for Gameflip).
+// `burned`: the listing was paid for and then cancelled. Nobody bought it,
+// but its buyer has seen the login, so the account leaves stock and farming as
+// a sold one does (the ledger) — while the row is NOT called sold and nothing
+// is learned from it: a refund is not demand.
+// Returns how many ledgers were marked sold.
+async function bookGameflipSale(row, ledger, { reason = "gameflip sale", burned = false } = {}) {
+  const login = ledger.login || ledger.loginLower || "";
+  const price = burned ? 0 : Number(row.price) || 0;
+  await MarketplaceListing.updateOne(
+    { _id: row._id, units: { $elemMatch: { login: { $in: [login, lower(login)] }, deliveredAt: null } } },
+    { $set: { "units.$.deliveredAt": new Date(), "units.$.orderId": burned ? "gameflip-cancelled" : "gameflip-sale" } },
+  ).catch(() => {});
+  // Only the write that flips the row is the one that learns from the sale: a
+  // row already "sold" was seen by the sale watcher, which has recorded it.
+  let flipped = null;
+  if (!burned) {
+    flipped = await MarketplaceListing.updateOne(
+      { _id: row._id, status: { $ne: "sold" } },
+      { $set: { status: "sold" } },
+    ).catch(() => null);
+  }
+  const n = await markSoldIds([ledger._id], { market: "gameflip", priceUsd: price, reason });
+  if (flipped && flipped.modifiedCount && price > 0) {
+    try {
+      const set = await DropSet.findById(row.set).lean();
+      if (set) {
+        // With the login, as the sale watcher's own record has it: demand is
+        // counted per account, and a signal with none is nobody's sale.
+        await require("./saleLearning").recordListingSale({
+          listing: row,
+          set,
+          units: 1,
+          priceUsd: price,
+          logins: [login],
+        });
+      }
+    } catch (e) {
+      console.error("noclaimListings: sale learning for " + (row.externalId || row._id) + " failed:", e && e.message);
+    }
+  }
+  return n;
+}
+
+// Step: a HELD auto-farm account whose listing row is no longer on sale but
+// which was not handed back — the market would not confirm the listing gone,
+// or its bot removal was under way when the unit ended. One a pass, the one
+// looked at longest ago: ask the market again, finish the take-down if the
+// listing is still there and ours to bin, book the sale if it sold. Until then
+// the account stays held, which is the safe side.
+async function autofarmLimboStep(tally, errors) {
+  // Every held auto-farm account attached to a row (a handful: one per unit
+  // out there). Read whole and narrowed here, not with a limit: a limit lets
+  // the ones that are not this step's — on sale, or pinned for a human —
+  // fill the window and starve the rest.
+  const all = await UnclaimedAccount.find({
+    source: "noclaim",
+    farm: "autofarm",
+    status: "manual",
+    manualListing: { $nin: ["", null] },
+  }).lean();
+  const held = all.filter((l) => !isUnrecorded(l)); // pinned: only a human releases it
+  if (!held.length) return;
+  const pointers = [...new Set(held.map((l) => String(l.manualListing)))];
+  const readRows = (ids) =>
+    ids.length
+      ? MarketplaceListing.find(
+          { _id: { $in: ids } },
+          { status: 1, marketplace: 1, externalId: 1, price: 1, set: 1, title: 1, units: 1, accountLogin: 1, updatedAt: 1 },
+        ).lean()
+      : [];
+  let rows = [];
+  try {
+    try {
+      rows = await readRows(pointers);
+    } catch (e) {
+      // A pointer that is not an id at all makes the whole read throw: read
+      // the well-formed ones — the other reads as "no such row" below.
+      if (!(e && e.name === "CastError")) throw e;
+      rows = await readRows(pointers.filter(isObjectIdLike));
+    }
+  } catch (e) {
+    errors.push("limbo: the listing rows could not be read: " + ((e && e.message) || String(e)));
+    return;
+  }
+  const rowOf = new Map(rows.map((r) => [String(r._id), r]));
+  const due = held
+    .filter((l) => {
+      const r = rowOf.get(String(l.manualListing));
+      return !r || r.status !== "active"; // on sale: the other steps own it
+    })
+    .sort((a, b) => ms(a.lastCheckedAt) - ms(b.lastCheckedAt) || String(a._id).localeCompare(String(b._id)));
+  const ledger = due[0]; // one a pass
+  if (!ledger) return;
+  const login = ledger.login || ledger.loginLower || "";
+  try {
+    await UnclaimedAccount.updateOne({ _id: ledger._id, status: "manual" }, { $set: { lastCheckedAt: new Date() } }).catch(() => {});
+    let row = rowOf.get(String(ledger.manualListing)) || null;
+    if (!row) {
+      // Missing from the batch: read it by itself before anything is decided
+      // on its absence. A pointer that is not an id at all is "no such row";
+      // any other failed read proves nothing, and the ledger waits.
+      try {
+        row = await MarketplaceListing.findById(ledger.manualListing).lean();
+      } catch (e) {
+        if (!(e && e.name === "CastError")) {
+          errors.push("limbo " + login + ": its listing row could not be read");
+          return;
+        }
+      }
+      if (row && row.status === "active") return;
+    }
+    if (!row || row.marketplace !== "gameflip" || !row.externalId) {
+      // Nothing left that says WHICH listing held its login, so nobody can
+      // ask the market about it: never released from here. Pinned, like a
+      // claim whose publish was never recorded, and the owner is told.
+      await markUnrecorded([ledger._id], ledger.market, "(listing row missing)");
+      tally.pinned = (tally.pinned || 0) + 1;
+      logEvent({
+        category: "noclaim_shop",
+        action: "orphan_pinned",
+        actor: "noclaimListings",
+        severity: "error",
+        subject: login,
+        game: ledger.game || "",
+        count: 1,
+        detail:
+          "a held auto-farm account's listing row is missing — check " + marketLabel(ledger.market) +
+          " for a listing carrying this account, delete it, then release it (" + releaseHowTo(ledger) + ")",
+      });
+      tellOwner(
+        "⚠️ An auto-farm account is HELD and needs you\n\n" + login + (ledger.game ? " (" + ledger.game + ")" : "") +
+          " was held for a " + marketLabel(ledger.market) + " listing whose row is missing from our books, so " +
+          "nobody can ask " + marketLabel(ledger.market) + " about it.\nCheck " + marketLabel(ledger.market) +
+          " for a listing carrying this account and delete it, then release it:\n" + releaseHowTo(ledger) +
+          "\nUntil then it is not sold anywhere.",
+      );
+      return;
+    }
+    // Our own books already say a buyer has it (the sale watcher flipped the
+    // row; the ledger write failed): the sale is finished here. Never a
+    // release, whatever the market answers about the listing now.
+    if (row.status === "sold") {
+      tally.sold += await bookGameflipSale(row, ledger);
+      return;
+    }
+    // "" once the account's fate is settled this pass; else why it still waits.
+    let waiting = "";
+    const down = await gameflipTakeDown(row.externalId);
+    if (down.state === "unreadable") {
+      errors.push("limbo " + login + ": gameflip status unreadable");
+      waiting = "Gameflip would not answer about its listing";
+    } else if (down.state === "gone") {
+      const n = await releaseIds([ledger._id], "its listing is gone", { listingGone: true });
+      tally.released += n;
+      if (!n) {
+        // Gone on Gameflip, and still not handed back: the release gate says why.
+        try {
+          waiting =
+            String((await require("./autofarmStock").releaseBlocked(ledger, { listingGone: true })) || "") ||
+            "its release did not go through";
+        } catch {
+          waiting = "its release did not go through";
+        }
+        waiting = "its listing is gone, but " + waiting;
+      }
+    } else if (down.state === "sold") {
+      // A sale nobody booked: the row came down in our books first.
+      tally.sold += await bookGameflipSale(row, ledger);
+    } else if (down.status === "cancelled") {
+      // Paid, then refunded: the buyer has seen this login. It is never sold
+      // again — its ledger is closed like a sale's, at no price, so the
+      // account leaves farming and stock exactly as a sold one does.
+      tally.burned = (tally.burned || 0) + (await burnGameflipUnit(row, ledger));
+    } else {
+      // Still there, and the take-down did not take (or a buyer is in the
+      // middle of paying): the next pass asks again.
+      tally.retried++;
+      waiting = "Gameflip still has its listing (" + down.status + ")";
+    }
+    if (waiting) await noteLimboWait(ledger, row, waiting);
+  } catch (e) {
+    errors.push("limbo " + login + ": " + ((e && e.message) || String(e)));
+  }
+}
+
+// A held account that the limbo step could not settle this pass. Waiting is the
+// safe side and usually short — Gameflip's limiter lets go, a buyer finishes
+// paying, the park pass proves the account out of its bot. One that has waited
+// LIMBO_TELL_AFTER_MS is said out loud, once: it is earning nothing anywhere,
+// and nothing else would ever mention it.
+const LIMBO_TELL_AFTER_MS = 3 * 60 * 60 * 1000;
+async function noteLimboWait(ledger, row, why) {
+  const now = Date.now();
+  const since = ms(ledger.farmLimboAt);
+  if (!since) {
+    await UnclaimedAccount.updateOne(
+      { _id: ledger._id, status: "manual" },
+      { $set: { farmLimboAt: new Date(now) } },
+    ).catch(() => {});
+    return;
+  }
+  if (ledger.farmToldAt || now - since < LIMBO_TELL_AFTER_MS) return;
+  // The stamp first, and only the pass that lands it speaks.
+  const w = await UnclaimedAccount.updateOne(
+    { _id: ledger._id, status: "manual", farmToldAt: null },
+    { $set: { farmToldAt: new Date(now) } },
+  ).catch(() => null);
+  if (!w || !w.modifiedCount) return;
+  const login = ledger.login || ledger.loginLower || "";
+  const hours = Math.max(1, Math.round((now - since) / (60 * 60 * 1000)));
+  logEvent({
+    category: "noclaim_shop",
+    action: "autofarm_unit_waiting",
+    actor: "noclaimListings",
+    severity: "warn",
+    subject: login,
+    game: ledger.game || "",
+    count: 1,
+    detail: "held, off sale in our books for " + hours + " h and not handed back: " + why,
+  });
+  tellOwner(
+    "⚠️ A held auto-farm account has been waiting " + hours + " h\n\n" + login +
+      (ledger.game ? " (" + ledger.game + ")" : "") + ": its Gameflip listing " + String(row.externalId || "?") +
+      " is off sale in our books, but the account is not back in stock — " + why +
+      ".\nIt stays held (sold nowhere else) and is tried again every pass. If this does not clear by " +
+      "itself, look at that listing on Gameflip. Said once.",
+  );
+}
+
+// A Gameflip listing that was paid for and then cancelled: its buyer has seen
+// the login. The (auto-farm) account is never sold again — its ledger is
+// closed like a sale's, at no price, so it leaves stock and farming exactly as
+// a sold one does (utils/autofarmStock.retirePending, which says "retired, not
+// sold") — and the row is not called sold. Returns how many ledgers were closed.
+async function burnGameflipUnit(row, ledger) {
+  const n = await bookGameflipSale(row, ledger, { reason: BURNED_REASON, burned: true });
+  if (n) {
+    logEvent({
+      category: "noclaim_shop",
+      action: "unit_burned",
+      actor: "noclaimListings",
+      severity: "warn",
+      subject: ledger.login || ledger.loginLower || "",
+      game: ledger.game || "",
+      count: 1,
+      detail:
+        "its Gameflip listing " + String(row.externalId || "?") + " was paid for and then cancelled — the buyer saw " +
+        "the login, so the account is retired instead of going back to stock",
+    });
+  }
+  return n;
 }
 
 async function healthStep(budget, tally, errors) {
@@ -1891,12 +2446,16 @@ async function runPass({ sweep = false } = {}) {
   const startedAt = Date.now();
   const out = {
     spend: null,
+    autofarm: null,
+    offers: null,
     settled: 0,
     heldReleased: 0,
     manualSold: { units: 0, ledgers: 0 },
     orphans: { attached: 0, pinned: 0 },
     conflicts: { removed: 0, reattached: 0 },
     health: { checked: 0, ok: 0, sold: 0, strikes: 0, expired: 0, failed: 0 },
+    expiring: { due: 0, removed: 0 },
+    limbo: { released: 0, sold: 0, retried: 0 },
     toppedUp: 0,
     sweep: null,
     errors: [],
@@ -1913,6 +2472,13 @@ async function runPass({ sweep = false } = {}) {
     // 1. Post-sale bookkeeping (bot removal + pool stamps) for sold accounts.
     await step("spend", async () => {
       out.spend = await ncs.spendPending({ limit: 10 });
+    });
+    // 1b. The same for sold AUTO-FARM accounts (utils/autofarmStock): they sit
+    // in auto-farm bot configs, which the step above cannot see. It reads the
+    // bot hosts only when a sale is waiting.
+    await step("autofarm-retire", async () => {
+      out.autofarm = await require("./autofarmStock").retirePending({ limit: 10 });
+      for (const e of (out.autofarm && out.autofarm.errors) || []) out.errors.push("autofarm " + e);
     });
     // 2. Quantity sales on every live GGSel / Plati row, then any delisted
     // row whose release was held because its stock could not be read.
@@ -1970,6 +2536,23 @@ async function runPass({ sweep = false } = {}) {
     await step("orphans", () => orphansStep(out.orphans, out.errors));
     // 4. Units whose ledger or login disagrees with the row.
     await step("conflicts", () => conflictsStep(out.conflicts, out.errors));
+    // 4b. Auto-farm accounts held for a vault unit come off a day before the
+    // drops they were listed for leave them.
+    await step("autofarm-expiry", () => autofarmExpiryStep(out.expiring, out.errors));
+    // 4c. …and one that came off a listing but could not be handed back yet
+    // is asked about again.
+    await step("autofarm-limbo", () => autofarmLimboStep(out.limbo, out.errors));
+    // 4d. An auto-farm account HELD for a vault unit leaves its bot the way a
+    // sold one does (1b), before any buyer has its login — nothing to do
+    // unless one is held. AFTER the two steps above, so a hold they have just
+    // ended (a unit handed back, the listing a failed publish left behind
+    // found gone) is not taken out of its bot for nothing.
+    await step("autofarm-park", async () => {
+      const afs = require("./autofarmStock");
+      if (typeof afs.parkHeld !== "function") return;
+      out.autofarmParked = await afs.parkHeld({ limit: 10 });
+      for (const e of (out.autofarmParked && out.autofarmParked.errors) || []) out.errors.push("autofarm park " + e);
+    });
     // 5. Live re-checks of committed vault units.
     const healthBudget = Math.max(0, Math.min(100, Math.floor(Number(cfg.healthPerPass) || 0)));
     await step("health", () => healthStep(healthBudget, out.health, out.errors));
@@ -1991,6 +2574,14 @@ async function runPass({ sweep = false } = {}) {
         }
       });
     }
+    // 6b. Unclaimed auto-farm stock that no offer sells yet goes on sale
+    // (utils/autofarmOffers; database only until there is something to list).
+    // Last of the lifecycle steps: a publish takes seconds, the rest must not
+    // wait for it.
+    await step("autofarm-offers", async () => {
+      out.offers = await require("./autofarmOffers").runPass();
+      for (const e of (out.offers && out.offers.errors) || []) out.errors.push("autofarm offer " + e);
+    });
     // 7. Gameflip chains whose successor failed are gameflipFulfiller's own
     // stalled-lane retry — nothing to do here.
     // 8. Optional holdings sweep.
@@ -2049,6 +2640,8 @@ module.exports = {
   settleQuantitySales,
   removeUnit,
   removeForPoolAccount,
+  // The verified Gameflip take-down, for the Delist route.
+  gameflipTakeDown,
   runPass,
   start,
   status,

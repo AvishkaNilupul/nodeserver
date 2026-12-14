@@ -176,7 +176,7 @@
         return d;
       }
 
-      const ACC_LABEL = { active:"Active", pending:"Awaiting activation", issue:"Needs fixing" };
+      const ACC_LABEL = { active:"Active", pending:"Awaiting activation", issue:"Needs fixing", ended:"Farming ended" };
       function accBadge(s){ const cls = s==="active"?"ok":s==="issue"?"bad":"wait"; return '<span class="badge '+cls+'">'+(ACC_LABEL[s]||s)+"</span>"; }
 
       function fmtDate(d){ return d ? new Date(d).toLocaleDateString() : "—"; }
@@ -341,8 +341,8 @@
         const act = btn.dataset.act;
         btn.disabled = true; btn.textContent = act==="start" ? "Starting…" : "Stopping…";
         try {
-          await api("/renter/bot/"+act, { method:"POST" });
-          toast(act==="start" ? "Bot starting" : "Bot stopped");
+          const d = await api("/renter/bot/"+act, { method:"POST" });
+          toast(act==="start" ? (d && d.skipped ? "Bot starting — " + d.message : "Bot starting") : "Bot stopped");
           await loadMe();
         } catch(e){
           if (e.message!=="auth") toast(e.message);

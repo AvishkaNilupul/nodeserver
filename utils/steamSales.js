@@ -31,6 +31,8 @@ const SteamAccount = require("../models/SteamAccount");
 const SteamListing = require("../models/SteamListing");
 const SteamSale = require("../models/SteamSale");
 const SteamSalesState = require("../models/SteamSalesState");
+const products = require("./steamProducts");
+const SteamBoost = require("../models/SteamBoost");
 const BuyerMailSession = require("../models/BuyerMailSession");
 const { encrypt, decrypt } = require("./secretBox");
 
@@ -210,8 +212,15 @@ async function checkInbox(email, { fresh = false } = {}) {
 // the checkInbox answer, or null when it was not asked (cheaper list views).
 function blockersOf(acc, inbox) {
   const out = [];
-  if (acc.stage !== "stock") out.push(acc.stage === "listed" ? "already on sale" : acc.stage === "sold" ? "sold" : "marked “needs attention”");
+  if (acc.stage !== "stock") {
+    out.push(
+      acc.stage === "listed" ? "already on sale" : acc.stage === "sold" ? "sold" : acc.stage === "boosting" ? "boosting hours" : "marked “needs attention”",
+    );
+  }
   if ((acc.games || []).length) out.push("has games (region offers sell empty accounts; game offers come later)");
+  // utils/steamBoost.js: it owns free games and idle hours now, so it is not
+  // the fresh empty account a region offer promises.
+  if (acc.boostedAt) out.push("hour-boosted (sells on the boosted offers, not as an empty account)");
   if (!regionOf(acc)) out.push("no signup country");
   if (!dec(acc.password)) out.push("no saved password");
   if (!/@/.test(dec(acc.email))) out.push("no saved email");
@@ -245,7 +254,8 @@ async function stockView({ checkInboxes = true } = {}) {
 
 // Load + vet the accounts for one region listing. With no ids, every ready
 // account of that region is taken. Throws a user error naming each problem.
-async function vetAccounts({ region, accountIds = null }) {
+async function vetAccounts({ region, accountIds = null, ...rawProduct }) {
+  const product = products.normalize(rawProduct);
   const cc = String(region || "").toUpperCase();
   if (!/^[A-Z]{2}$/.test(cc)) throw userError("Choose a region");
   const q = accountIds && accountIds.length
@@ -260,7 +270,13 @@ async function vetAccounts({ region, accountIds = null }) {
   for (const acc of accounts) {
     const email = dec(acc.email).toLowerCase();
     const inbox = email ? await checkInbox(email, { fresh: true }) : null;
-    const why = blockersOf(acc, inbox);
+    const why = product.kind === "region" ? blockersOf(acc, inbox) : [
+      ...(acc.stage !== "stock" ? ["account is not free stock"] : []),
+      ...(!dec(acc.password) || !/@/.test(email) ? ["missing login"] : []),
+      ...(inbox && !inbox.ok ? [inbox.reason] : []),
+      ...products.blockers(acc, product),
+    ];
+    if (product.kind !== "region" && await SteamBoost.exists({ steamAccountId: acc._id, state: { $in: ["queued", "boosting", "stopping"] } })) why.push("worker has not acknowledged logout");
     if (regionOf(acc) && regionOf(acc) !== cc) why.push("is a " + regionName(regionOf(acc)) + " account, not " + regionName(cc));
     if (why.length) {
       // Picking "all ready accounts of a region" skips the blocked ones;
@@ -283,34 +299,43 @@ function suggestTitle(region) {
   return ("Steam Account | " + regionName(region) + " Region | Fresh New | Email Codes Included | Instant Delivery").slice(0, 160);
 }
 
-// The owner's warning (2026-11-01), word for word, near the top of every
-// description: buying in the first month from another region gets the
-// account blocked by Steam.
+// Owner's one-month purchase instruction, with the sales copy approved
+// 2026-11-04. Signup country does not establish finalized Store country.
 const REGION_WARNING =
-  "❗Account's regions on our accounts will differ from yours. Do not buy anything on the Steam Store for at least 1 month " +
-  "after getting it from us. If you buy something without waiting 1 month, Steam will block the account.";
+  "Please wait at least 1 month after receiving the account before making purchases on the Steam Store.";
+
+function descriptionFooter(days) {
+  const d = Math.max(1, Number(days) || DEFAULTS.sessionDays);
+  return [
+    "WHAT YOU RECEIVE",
+    "• Steam account username and password.",
+    "• Private mail-page login for Steam Guard and email-change codes.",
+    "• " + d + " days of access to Steam emails, starting from purchase.",
+    "",
+    "AFTER DELIVERY",
+    "Change the Steam password and linked email to your own. Use the private mail page to receive the email-change codes. " +
+      "The original email inbox itself is not included.",
+    "",
+    "PURCHASE NOTE",
+    REGION_WARNING,
+    "",
+    "Need help? Contact us through your Eldorado order.",
+  ].join("\n");
+}
 
 function suggestDescription(region, days) {
   const name = regionName(region);
-  const d = Math.max(1, Number(days) || DEFAULTS.sessionDays);
   return [
-    "Fresh, new Steam account made in " + name + " (" + region + "). No games on it.",
+    "Receive one newly created Steam account with no games added. Your login details are delivered automatically " +
+      "on the Eldorado order page after payment.",
     "",
-    REGION_WARNING,
+    "ACCOUNT DETAILS",
+    "• Signup country: " + name + " (" + region + ").",
+    "• No paid games included.",
+    "• Steam's $5 USD account limitation has not been removed.",
+    "• The finalized Steam Store country is not guaranteed.",
     "",
-    "Region: " + name + ". The account was created in " + name + ", so its Steam store region is " + name +
-      ". Steam keeps that store region until the account buys something with a payment method from another country.",
-    "",
-    "You get instantly on the order page:",
-    "- Steam account name and password.",
-    "- Email codes: the Email details open a private mail page that shows the emails Steam sends to this account " +
-      "(Steam Guard codes, email change codes), from your purchase on, for " + d + " days.",
-    "",
-    "The email inbox itself is not part of the sale: the mail page shows only Steam's emails. " +
-      "Please change the account email to your own right after you log in (Steam > Account details > Change email).",
-    "",
-    "Good to know: new Steam accounts are limited (no friends list, trading or market) until $5 is spent on Steam. " +
-      "That is Valve's rule for every new account.",
+    descriptionFooter(days),
   ].join("\n").slice(0, 2000);
 }
 
@@ -394,28 +419,29 @@ async function reserve(ids) {
   return got;
 }
 
-async function release(ids) {
+async function release(ids, { held = false } = {}) {
   if (!ids.length) return;
-  await SteamAccount.updateMany({ _id: { $in: ids }, stage: "listed" }, { $set: { stage: "stock" } });
+  await SteamAccount.updateMany({ _id: { $in: ids }, stage: "listed" }, { $set: { stage: held ? "problem" : "stock" } });
 }
 
 // ---------------------------------------------------------------------------
 // Listings
 // ---------------------------------------------------------------------------
 
-async function previewListing({ region, priceUsd, accountIds = null } = {}) {
+async function previewListing({ region, priceUsd, accountIds = null, ...rawProduct } = {}) {
+  const product = products.normalize(rawProduct);
   const cfg = await getConfig();
   const cc = String(region || "").toUpperCase();
   const purl = providerUrl();
   let vetted = [];
   const problems = [];
   try {
-    vetted = await vetAccounts({ region: cc, accountIds });
+    vetted = await vetAccounts({ region: cc, accountIds, ...product });
   } catch (e) {
     problems.push(e.message);
   }
   if (!purl) problems.push("PUBLIC_BASE_URL is not an https address, so the mail page link can't be built");
-  const live = await SteamListing.findOne({ region: cc, status: { $in: LIVE_LISTING } }).select("_id title").lean();
+  const live = await SteamListing.findOne({ region: cc, kind: product.kind, ...(product.kind !== "region" ? { appId: product.appId, minHours: product.minHours } : {}), status: { $in: LIVE_LISTING } }).select("_id title").lean();
   if (live) problems.push("There is already a live " + regionName(cc) + " listing. Add the accounts to it instead.");
   let price = cfg.priceUsd;
   try {
@@ -423,11 +449,14 @@ async function previewListing({ region, priceUsd, accountIds = null } = {}) {
   } catch (e) {
     problems.push(e.message);
   }
+  const copy = product.kind === "region" ? { title: suggestTitle(cc), description: suggestDescription(cc, cfg.sessionDays) } : products.text(product, cc, regionName(cc), descriptionFooter(cfg.sessionDays));
   return {
+    ...product,
+    section: products.section(product, SECTION),
     region: cc,
     regionName: regionName(cc),
-    title: suggestTitle(cc),
-    description: suggestDescription(cc, cfg.sessionDays),
+    title: copy.title,
+    description: copy.description,
     priceUsd: price,
     cover: coverFor(cc).public,
     accounts: vetted.map((v) => ({ _id: String(v.acc._id), accountName: v.acc.accountName })),
@@ -438,18 +467,20 @@ async function previewListing({ region, priceUsd, accountIds = null } = {}) {
 
 // `accountIds` (optional): list exactly these accounts (the distributor's
 // pick) instead of every ready account of the region.
-async function createListing({ region, priceUsd, accountIds = null } = {}, actor) {
+async function createListing({ region, priceUsd, accountIds = null, ...rawProduct } = {}, actor) {
+  const product = products.normalize(rawProduct);
   return withLock(async () => {
-    const pv = await previewListing({ region, priceUsd, accountIds });
+    const pv = await previewListing({ region, priceUsd, accountIds, ...product });
     if (pv.problems.length) throw userError(pv.problems.join(" | "));
     const cfg = await getConfig();
-    const vetted = await vetAccounts({ region: pv.region, accountIds });
+    const vetted = await vetAccounts({ region: pv.region, accountIds, ...product });
     const reserved = await reserve(vetted.map((v) => v.acc._id));
     const take = vetted.filter((v) => reserved.includes(String(v.acc._id)));
     if (!take.length) throw userError("Those accounts were just taken by another action. Refresh and try again.", 409);
     const listing = new SteamListing({
       market: "eldorado",
-      kind: "region",
+      ...product,
+      section: pv.section,
       region: pv.region,
       status: "draft",
       title: pv.title,
@@ -496,7 +527,7 @@ async function createListing({ region, priceUsd, accountIds = null } = {}, actor
         mainOfferImage: image,
         offerImages: [],
         entries,
-        section: SECTION,
+        section: pv.section,
       });
       if (!created.id) {
         // On Eldorado, but its id could not be read: keep the accounts
@@ -508,7 +539,7 @@ async function createListing({ region, priceUsd, accountIds = null } = {}, actor
         throw userError(listing.lastError, 502);
       }
       listing.externalId = created.id;
-      listing.url = deps.eld.offerUrl(created.id, SECTION);
+      listing.url = deps.eld.offerUrl(created.id, pv.section);
       listing.status = "active";
       await listing.save();
     } catch (e) {
@@ -621,7 +652,7 @@ function offerFields(listing, offer, patch = {}) {
     hasOriginalEmail: false,
     mainOfferImage: (offer && offer.mainOfferImage && offer.mainOfferImage.largeImage && offer.mainOfferImage) || listing.mainOfferImage,
     offerImages: (offer && offer.offerImages) || [],
-    section: SECTION,
+    section: listing.section || SECTION,
   };
 }
 
@@ -680,9 +711,10 @@ async function rebuildEntries(listing, remote, cfg, { dropAccountId = null, offe
 async function addAccounts(listingId, accountIds, actor) {
   return withLock(async () => {
     const listing = await loadListing(listingId);
+    if (listing.kind === "rivals") throw userError("Rivals stock requires its own verified costume preparation. Use the Rivals page.");
     requireLive(listing);
     const cfg = await getConfig();
-    const vetted = await vetAccounts({ region: listing.region, accountIds });
+    const vetted = await vetAccounts({ region: listing.region, accountIds, kind: listing.kind, appId: listing.appId, minHours: listing.minHours });
     const remote = await deps.eld.getAccountEntries(listing.externalId);
     const offer = await deps.eld.getAccountOffer(listing.externalId);
     const kept = await rebuildEntries(listing, remote, cfg, { offer });
@@ -756,7 +788,7 @@ async function removeAccount(listingId, accountId, actor) {
     unit.removedAt = new Date();
     unit.removedReason = "removed by " + (actor || "operator");
     await revokeSessions([unit.sessionId], "unlisted");
-    await release([String(unit.steamAccountId)]);
+    await release([String(unit.steamAccountId)], { held: listing.kind === "rivals" });
     await readBack(listing).catch(() => {});
     await listing.save();
     return listingView(listing.toObject());
@@ -800,7 +832,7 @@ async function updateText(listingId, { title, description } = {}) {
 async function refreshDescription(listingId) {
   const listing = await loadListing(listingId);
   const cfg = await getConfig();
-  return updateText(listingId, { description: suggestDescription(listing.region, cfg.sessionDays) });
+  return updateText(listingId, { description: listing.kind === "rivals" ? listing.description : listing.kind === "region" ? suggestDescription(listing.region, cfg.sessionDays) : products.text(products.normalize(listing), listing.region, regionName(listing.region), descriptionFooter(cfg.sessionDays)).description });
 }
 
 async function setPrice(listingId, priceUsd) {
@@ -878,7 +910,7 @@ async function deleteListing(listingId, actor) {
       back.push(String(u.steamAccountId));
     }
     await revokeSessions(sessions, "unlisted");
-    await release(back);
+    await release(back, { held: listing.kind === "rivals" });
     listing.status = "removed";
     await listing.save();
     return listingView(listing.toObject());
@@ -1182,6 +1214,7 @@ function listingView(l) {
   return {
     _id: String(l._id),
     market: l.market,
+    kind: l.kind, appId: l.appId, minHours: l.minHours,
     region: l.region,
     regionName: regionName(l.region),
     status: l.status,
@@ -1221,7 +1254,7 @@ async function overview() {
     listings: listings.map(listingView),
     ready: stock.groups.map((g) => ({
       ...g,
-      liveListingId: (listings.find((l) => l.region === g.region && LIVE_LISTING.includes(l.status)) || {})._id || null,
+      liveListingId: (listings.find((l) => l.kind === "region" && l.region === g.region && LIVE_LISTING.includes(l.status)) || {})._id || null,
     })),
     blocked: stock.blocked,
     sales: sales.map((s) => ({
@@ -1271,6 +1304,15 @@ module.exports = {
   isSteamOffer,
   // shared with utils/steamG2g.js and utils/steamDistributor.js
   _shared: {
+    withLock,
+    mintListedSession,
+    revokeSessions,
+    entryFor,
+    descriptionFooter,
+    readBack,
+    listingView,
+    offerFields,
+    rebuildEntries,
     LIVE_LISTING,
     REGION_WARNING,
     dec,

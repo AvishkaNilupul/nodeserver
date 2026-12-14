@@ -8,13 +8,15 @@
     listed: { label: "On sale", tone: "is-accent" },
     sold: { label: "Sold", tone: "is-ok" },
     problem: { label: "Needs attention", tone: "is-error" },
+    boosting: { label: "Reserved for farm", tone: "is-warn" },
   };
   var FILTERS = [
     { key: "all", label: "All" },
-    { key: "empty", label: "Empty" },
-    { key: "loaded", label: "Loaded" },
+    { key: "empty", label: "Available empty" },
+    { key: "loaded", label: "With games" },
     { key: "listed", label: "On sale" },
     { key: "sold", label: "Sold" },
+    { key: "boosting", label: "Farm reserved" },
     { key: "problem", label: "Needs attention" },
   ];
   var CODES = (
@@ -142,8 +144,9 @@
     var s = state.summary || { total: 0, empty: 0, loaded: 0, listed: 0, sold: 0, stockValueUsd: 0 };
     var tiles = [
       { label: "Accounts", value: s.total, hint: s.problem ? s.problem + " need attention" : "on the server" },
-      { label: "Empty", value: s.empty, hint: "no games yet", tone: s.empty ? "is-warn" : "" },
-      { label: "Loaded", value: s.loaded, hint: money(s.stockValueUsd) + " in games", tone: s.loaded ? "is-ok" : "" },
+      { label: "Available empty", value: s.availableEmpty || 0, hint: "unreserved stock", tone: s.availableEmpty ? "is-warn" : "" },
+      { label: "With games", value: s.loaded, hint: "including licensed farm accounts", tone: s.loaded ? "is-ok" : "" },
+      { label: "In preparation", value: s.boosting || 0, hint: (s.preparing || 0) + " game · " + (s.hourBoosting || 0) + " hour boost", tone: "is-accent" },
       { label: "On sale", value: s.listed, hint: "listed on a market", tone: s.listed ? "is-accent" : "" },
       { label: "Sold", value: s.sold, hint: "all time" },
     ];
@@ -160,7 +163,7 @@
   // ---- Filters
   function matchesFilter(a, key) {
     if (key === "all") return true;
-    if (key === "empty") return !a.loaded && a.stage !== "sold" && a.stage !== "problem";
+    if (key === "empty") return !a.loaded && a.stage === "stock" && !a.boostedAt;
     if (key === "loaded") return a.loaded && a.stage !== "sold" && a.stage !== "problem";
     return a.stage === key;
   }
@@ -233,9 +236,9 @@
   }
 
   // ---- List
-  function stageBadge(stage) {
+  function stageBadge(stage, purpose) {
     var s = STAGES[stage] || STAGES.stock;
-    return '<span class="st-badge ' + s.tone + '">' + esc(s.label) + "</span>";
+    return '<span class="st-badge ' + s.tone + '">' + esc(stage === "boosting" ? purpose === "game" ? "Preparing game" : "Boosting hours" : s.label) + "</span>";
   }
   function regionCell(a) {
     var signup = a.signupCountry ? '<span><span class="cc" title="Signup country">' + esc(a.signupCountry) + "</span> " + esc(countryName(a.signupCountry)) + "</span>" : '<span class="st-muted">Signup country unknown</span>';
@@ -289,7 +292,7 @@
           '<td class="c-region">' + regionCell(a) + "</td>" +
           '<td class="c-games">' + gamesCell(a) + "</td>" +
           '<td class="c-value is-right st-num">' + (a.gameCount ? money(a.valueUsd) : "—") + "</td>" +
-          '<td class="c-stage">' + stageBadge(a.stage) + "</td></tr>",
+          '<td class="c-stage">' + stageBadge(a.stage, a.preparationPurpose) + "</td></tr>",
       );
       if (open) html.push('<tr class="acc-detail"><td colspan="6">' + detailHtml(a) + "</td></tr>");
     });
@@ -413,6 +416,9 @@
       "</div>" +
       '<div class="acc-section"><h4>Stage</h4><div class="form-2"><label class="st-field">Stage<select data-field="stage">' +
       Object.keys(STAGES)
+        .filter(function (k) {
+          return k !== "boosting" || d.stage === "boosting"; // set on the Hour boost tab only
+        })
         .map(function (k) {
           return '<option value="' + k + '"' + (d.stage === k ? " selected" : "") + ">" + esc(STAGES[k].label) + "</option>";
         })

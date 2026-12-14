@@ -33,11 +33,21 @@
   async function api(path, opts){
     const res = await fetch(path, { credentials:"same-origin", headers:{"Content-Type":"application/json"}, ...opts });
     let d={}; try{ d=await res.json(); }catch(e){}
-    if (!res.ok || d.success===false) throw new Error(d.message || "Request failed ("+res.status+")");
+    if (!res.ok || d.success===false) {
+      // Keep the body: a 409 { needsForce } means "confirm, then resend with force".
+      const e = new Error(d.message || "Request failed ("+res.status+")");
+      e.data = d; e.status = res.status;
+      throw e;
+    }
     return d;
   }
 
   function fmtDate(d){ return d ? new Date(d).toLocaleDateString() : "—"; }
+
+  // The rent-farm holder (operator-selffarm) is not a renter: its accounts are
+  // paid buyers spread over many stacks, so it gets no start / stop / suspend /
+  // delete buttons here (the server refuses those too).
+  function isHolder(name){ return String(name == null ? "" : name).toLowerCase() === "operator-selffarm"; }
 
   function remaining(end){ if(!end) return "no expiry"; const ms=new Date(end)-Date.now(); if(ms<=0) return "expired"; const dd=Math.floor(ms/864e5); return dd>=1?dd+"d left":Math.max(1,Math.floor(ms/36e5))+"h left"; }
 
@@ -174,7 +184,7 @@
   }
 
   window.RT = {
-    $, esc, toast, api, fmtDate, remaining,
+    $, esc, toast, api, fmtDate, remaining, isHolder,
     statusBadge, botStatusHtml, botPill, scanBadge, farmCell, secret, hostSelectHtml, setMetric,
     openModal, closeModal, modalEl, onClose,
     on,

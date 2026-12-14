@@ -116,6 +116,7 @@
   .ilist { margin-top:7px; border:1px solid var(--line); border-radius:10px; background:var(--surface-2); overflow:hidden; }
   .ilist .it { padding:6px 11px; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:11.5px; border-bottom:1px solid var(--line); word-break:break-word; }
   .ilist .it:last-child { border-bottom:none; }
+  .ilist .it .why { margin-top:3px; font-family:inherit; color:var(--muted); white-space:normal; }
   .ilist .imore { padding:6px 11px; font-size:11.5px; color:var(--muted); }
 
   .empty { background:var(--surface); border:1px solid var(--line); border-radius:14px; padding:38px 24px; text-align:center; color:var(--muted); font-size:13.5px; line-height:1.6; }
@@ -173,6 +174,8 @@
   .hoff { font-size:12.5px; color:var(--muted); padding:8px 0 2px; }
   @media (max-width:720px){ .hgrid{grid-template-columns:1fr;} }
 </style>
+<!-- Phone menu's closed drawer; keep this last in <head>. -->
+<link rel="stylesheet" href="/admin-nav.css" />
 </head>
 
 <body>
@@ -252,7 +255,8 @@
       autolist: "Auto-lister",
       bundles: "Bundles",
       pool: "Account pool",
-      loops: "Background loops"
+      loops: "Background loops",
+      soop: "SOOP farm"
     };
     var STATUS_RANK = { ok: 0, unknown: 1, warn: 2, fail: 3 };
     var STATUS_GLYPH = { ok: "✓", warn: "!", fail: "✕", unknown: "?" };
@@ -339,9 +343,11 @@
         var v = it[keys[i]];
         if (typeof v === "string" || typeof v === "number") { used = keys[i]; head = String(v); break; }
       }
+      // `why` gets its own line (renderItems) and a URL is noise as text, so
+      // neither spends one of the four field slots.
       var rest = [];
       Object.keys(it).forEach(function (k) {
-        if (k === used || rest.length >= 3) return;
+        if (k === used || k === "why" || k === "url" || rest.length >= 4) return;
         var v = it[k];
         if (v == null || typeof v === "object") return;
         rest.push(k + "=" + v);
@@ -493,7 +499,14 @@
       var body = "";
       if (open) {
         body = '<div class="ilist">' +
-          shown.map(function (it) { return '<div class="it">' + esc(itemText(it)) + "</div>"; }).join("") +
+          shown.map(function (it) {
+            // A row's `why` is the check telling the owner what to do about it —
+            // the one field that must never be truncated away.
+            var why = it && typeof it === "object" && typeof it.why === "string" && it.why
+              ? '<div class="why">' + esc(it.why) + "</div>"
+              : "";
+            return '<div class="it">' + esc(itemText(it)) + why + "</div>";
+          }).join("") +
           (c.items.length > ITEM_CAP ? '<div class="imore">+' + (c.items.length - ITEM_CAP) + " more not shown</div>" : "") +
           "</div>";
       }
@@ -543,10 +556,10 @@
 
         var body = list.map(function (c) {
           // A connector check names one marketplace, and the natural thing to do
-          // when looking at it is to open that marketplace. Z2U is excluded from
-          // the console, so it stays a plain row.
+          // when looking at it is to open that marketplace. A market with no
+          // console surface stays a plain row.
           var mk = /^connector\.([a-z0-9]+)$/.exec(String(c.id || ""));
-          var market = mk && mk[1] !== "all" && mk[1] !== "z2u" ? mk[1] : "";
+          var market = mk && mk[1] !== "all" ? mk[1] : "";
           return '<div class="chk' + (market ? " linked" : "") + '"' +
             (market ? ' data-market="' + esc(market) + '" role="link" tabindex="0"' : "") + ">" +
             '<div class="t">' +

@@ -43,8 +43,47 @@
     const d = new Date(v);
     return isNaN(d.getTime()) ? "" : d.toISOString().slice(0, 10);
   }
+  // The access START is kept as 00:00 JST of the chosen day (the server reads
+  // a bare date that way, utils/renters.parseAccessStart), so the form shows
+  // the JST calendar day — the UTC day is the day before, and every Save would
+  // move the start one day earlier.
+  function jstDateVal(v) {
+    if (!v) return "";
+    const d = new Date(v);
+    return isNaN(d.getTime()) ? "" : new Date(d.getTime() + 9 * 3600e3).toISOString().slice(0, 10);
+  }
 
   // ---- renters list ----
+
+  // The renter picker is a real <select>, not an <input list=..>/<datalist>.
+  // iOS Safari never opens a datalist as a tappable dropdown — its suggestions
+  // only appear in a strip above the keyboard once you type a matching prefix,
+  // with nothing on screen to say they exist. On a phone the field therefore
+  // looked inert, and since quickFarm() refuses to submit without an exact
+  // username match, Quick farm could not be used at all without already knowing
+  // how a renter is spelled. A select gets the native picker everywhere, the
+  // same control as the "Farm for" field beside it.
+  function fillRenterSelect(rs) {
+    const sel = $("qRenter");
+    if (!sel) return;
+    // Renters reload on the global refresh and after every successful start, so
+    // rewriting the options would drop a half-filled form's chosen renter.
+    const chosen = sel.value;
+    sel.innerHTML =
+      '<option value="">Choose a renter</option>' +
+      rs
+        .map((r) => {
+          const u = esc(r.username);
+          // Still listed — their bot may be exactly what needs attention — but
+          // labelled, so neither is mistaken for a normal target.
+          const flag = r.status === "suspended" ? " (suspended)" : r.expired ? " (expired)" : "";
+          return '<option value="' + u + '">' + u + flag + "</option>";
+        })
+        .join("");
+    // Only restore a choice that still exists; a removed renter falls back to
+    // the placeholder rather than silently keeping a dead value.
+    if (chosen && rs.some((r) => String(r.username || "") === chosen)) sel.value = chosen;
+  }
 
   // The overview list is paginated (20 per page) so a large roster never renders
   // into the DOM all at once. Search narrows by username; both reset to page 1.
@@ -74,9 +113,11 @@
         esc(RT.remaining(r.accessEnd)) + '</div>' +
       '<div class="meta">Last in: ' + (r.lastLoginAt ? esc(new Date(r.lastLoginAt).toLocaleDateString()) : "never") + '</div>' +
       '<div class="acts"><button class="btn ghost sm" data-act="openRenter" data-id="' + id + '">Manage</button>' +
-        (r.status === "suspended"
-          ? '<button class="btn sm" data-act="setSusp" data-val="false" data-id="' + id + '">Unsuspend</button>'
-          : '<button class="btn warn sm" data-act="setSusp" data-val="true" data-id="' + id + '">Suspend</button>') +
+        (RT.isHolder(r.username)
+          ? ''
+          : r.status === "suspended"
+            ? '<button class="btn sm" data-act="setSusp" data-val="false" data-id="' + id + '">Unsuspend</button>'
+            : '<button class="btn warn sm" data-act="setSusp" data-val="true" data-id="' + id + '">Suspend</button>') +
       '</div></div>';
   }
 
@@ -92,7 +133,7 @@
       renterPages = Math.max(1, Math.ceil(renterTotal / RENTER_PAGE_SIZE));
       const blocked = Number(d.blocked != null ? d.blocked : rs.filter((r) => r.status === "suspended" || r.expired).length);
       RT.setMetric("Renters", renterTotal, blocked ? blocked + " blocked or expired" : "All access active", blocked ? "warn" : "good");
-      // Keep the Quick-farm datalist in sync with the roster (cheap, and it
+      // Keep the Quick-farm picker in sync with the FULL roster (cheap, and it
       // must NOT be derived from this paginated response). Runs even when the
       // page is empty — a search that matches nothing still leaves the picker
       // fully populated.
@@ -148,13 +189,10 @@
       quickRenters = (d.renters || []).map((r) => ({
         id: String(r.id),
         username: r.username,
+        status: r.status,
+        expired: r.expired,
       }));
-      const qOptions = $("qRenterOptions");
-      if (qOptions) {
-        qOptions.innerHTML = quickRenters
-          .map((r) => '<option value="' + esc(r.username) + '"></option>')
-          .join("");
-      }
+      fillRenterSelect(quickRenters);
     } catch (e) {
       // The picker is a convenience; a failed roster must not take the
       // overview list down with it.
@@ -193,7 +231,18 @@
     if (suspend && !confirm("Suspend this renter? Their access is blocked and their farming stops (a shared bot keeps running for the other renters).")) return;
     try {
       const d = await api("/renters/" + id + "/" + (suspend ? "suspend" : "unsuspend"), { method: "POST" });
-      toast(suspend ? ("Suspended" + (d.botStopped ? " · bot stopped" : "")) : "Unsuspended");
+      toast(
+        suspend
+          ? "Suspended" +
+            (d.botStopped
+              ? " · bot stopped"
+              : d.hasBot
+                ? " · its bot could NOT be stopped yet — retried every 5 min"
+                : "")
+          : "Unsuspended" +
+            (d.farmingRepaired > 0 ? " · " + d.farmingRepaired + " account(s) a failed suspend had pulled were put back" : "") +
+            (d.farmingRepaired === false ? " · some accounts may be off the bot — press Start" : ""),
+      );
       await RT.reloadMany(["renters", "bots"]);
       // Only refresh the modal when it is showing THIS renter: suspend is also
       // fired from the list rows, where no modal is open.
@@ -287,7 +336,7 @@
         '<div><label class="fld">Games to farm <span class="muted">(armed on their accounts)</span></label><input id="eGames" placeholder="e.g. Rust, VALORANT" value="' + esc((r.farmGames || []).join(", ")) + '"/></div>' +
       '</div>' +
       '<div class="grid3" style="margin-top:12px">' +
-        '<div><label class="fld">Access start</label><input id="eStart" type="date" value="' + esc(dateVal(r.accessStart)) + '"/></div>' +
+        '<div><label class="fld">Access start</label><input id="eStart" type="date" value="' + esc(jstDateVal(r.accessStart)) + '"/></div>' +
         '<div><label class="fld">Access end</label><input id="eEnd" type="date" value="' + esc(dateVal(r.accessEnd)) + '"/></div>' +
         '<div style="display:flex;align-items:flex-end"><button class="btn" style="width:100%" data-act="saveRenter" data-id="' + id + '">Save changes</button></div>' +
       '</div>' +
@@ -299,9 +348,11 @@
             '<input id="eCap" type="number" min="1" max="100" value="' + (bot.capacity == null ? '' : Number(bot.capacity)) + '" style="width:56px" title="Rental stack capacity — how many accounts this bot may hold"/>' +
             '<button class="btn ghost sm" id="eCapBtn" data-act="setStackCap" data-id="' + id + '">Set</button>' +
             '<span style="flex:1"></span>' +
-            '<button class="btn sm" data-act="botOp" data-op="start" data-id="' + id + '">Start</button>' +
-            '<button class="btn ghost sm" data-act="botOp" data-op="restart" data-id="' + id + '">Restart</button>' +
-            '<button class="btn warn sm" data-act="botOp" data-op="stop" data-id="' + id + '">Stop</button>' +
+            (RT.isHolder(r.username)
+              ? '<span class="muted" style="font-size:12px">Rent-farm holder — its buyers sit in many stacks; manage those bots on the Bots page.</span>'
+              : '<button class="btn sm" data-act="botOp" data-op="start" data-id="' + id + '">Start</button>' +
+                '<button class="btn ghost sm" data-act="botOp" data-op="restart" data-id="' + id + '">Restart</button>' +
+                '<button class="btn warn sm" data-act="botOp" data-op="stop" data-id="' + id + '">Stop</button>') +
             '<button class="btn ghost sm" id="logBtn" data-act="modalLogs" data-id="' + id + '">Logs</button>'
           : '<span style="flex:1"></span>' +
             '<span class="muted" style="font-size:12px">Host</span>' + RT.hostSelectHtml("eBotHost") +
@@ -325,15 +376,19 @@
       '</div>' +
       '<div id="botLogBox"></div>' +
       '<div style="display:flex;gap:8px;margin-top:12px;flex-wrap:wrap">' +
-        '<button class="btn ghost sm" data-act="resetPw" data-id="' + id + '">Reset password</button>' +
-        (r.status === "suspended"
-          ? '<button class="btn sm" data-act="setSusp" data-val="false" data-id="' + id + '">Unsuspend</button>'
-          : '<button class="btn warn sm" data-act="setSusp" data-val="true" data-id="' + id + '">Suspend + stop bot</button>') +
-        '<button class="btn danger sm" data-act="delRenter" data-id="' + id + '">Delete renter</button>' +
+        (RT.isHolder(r.username) ? '' : '<button class="btn ghost sm" data-act="resetPw" data-id="' + id + '">Reset password</button>') +
+        (RT.isHolder(r.username)
+          ? ''
+          : (r.status === "suspended"
+              ? '<button class="btn sm" data-act="setSusp" data-val="false" data-id="' + id + '">Unsuspend</button>'
+              : '<button class="btn warn sm" data-act="setSusp" data-val="true" data-id="' + id + '">Suspend + stop bot</button>') +
+            '<button class="btn danger sm" data-act="delRenter" data-id="' + id + '">Delete renter</button>') +
       '</div>' +
-      '<div class="credbox" style="margin-top:12px">Login <code>' + esc(r.username) + '</code> &nbsp;·&nbsp; Password <code id="pwView">••••••••</code> ' +
-        '<button class="btn ghost sm" style="margin-left:8px" data-act="showPw" data-id="' + id + '">Show</button> ' +
-        '<button class="btn ghost sm" id="copyLoginBtn" data-act="copyLogin" data-id="' + id + '">Copy login</button></div>' +
+      (RT.isHolder(r.username)
+        ? '<div class="credbox" style="margin-top:12px"><span class="muted">Internal rent-farm holder — it has no renter login.</span></div>'
+        : '<div class="credbox" style="margin-top:12px">Login <code>' + esc(r.username) + '</code> &nbsp;·&nbsp; Password <code id="pwView">••••••••</code> ' +
+          '<button class="btn ghost sm" style="margin-left:8px" data-act="showPw" data-id="' + id + '">Show</button> ' +
+          '<button class="btn ghost sm" id="copyLoginBtn" data-act="copyLogin" data-id="' + id + '">Copy login</button></div>') +
       '<h2 style="font-size:14px;margin:18px 0 8px">Accounts <span class="muted" style="font-size:12px;font-weight:600">(' + num(accs.length) + ')</span></h2>' +
       accountRows(accs) +
       '<div class="credbox" style="margin-top:10px">' +
@@ -421,6 +476,7 @@
     clearTimeout(quickGameTimer);
     quickTokenTimer = null;
     quickGameTimer = null;
+    hideGameMenu();
   }
 
   function quickTokenLookup() {
@@ -440,20 +496,79 @@
     }, 350);
   }
 
+  // The game suggestions are a hand-rolled menu, not a <datalist>. iOS Safari
+  // never opens a datalist as a tappable list — its entries surface only in a
+  // strip above the keyboard once a matching prefix is typed — so on a phone the
+  // field looked inert. It degraded more quietly than the renter field did
+  // (quickFarm only requires the game string to be non-empty, so typing still
+  // submitted) which is worse, not better: a typo farms a game no campaign
+  // matches. A <select> is the wrong shape here because the list is long and
+  // searched server-side, so this is a real menu instead.
+  let gameMenuItems = [];
+  let gameMenuIndex = -1;
+
+  function hideGameMenu() {
+    const menu = $("qGameMenu");
+    gameMenuItems = [];
+    gameMenuIndex = -1;
+    if (!menu) return;
+    menu.hidden = true;
+    menu.innerHTML = "";
+    const input = $("qGame");
+    if (input) input.setAttribute("aria-expanded", "false");
+  }
+
+  function renderGameMenu(games) {
+    const menu = $("qGameMenu");
+    if (!menu) return;
+    gameMenuItems = games;
+    gameMenuIndex = -1;
+    if (!games.length) { hideGameMenu(); return; }
+    menu.innerHTML = games
+      .map((game, i) => '<button type="button" role="option" data-qgame="' + i + '">' + esc(game) + "</button>")
+      .join("");
+    menu.hidden = false;
+    const input = $("qGame");
+    if (input) input.setAttribute("aria-expanded", "true");
+  }
+
+  function chooseGame(i) {
+    const game = gameMenuItems[i];
+    if (game == null) return;
+    const input = $("qGame");
+    if (input) input.value = game;
+    const info = $("qGameInfo");
+    // The count described the menu that is now closed; the field speaks for itself.
+    if (info) info.textContent = "";
+    hideGameMenu();
+  }
+
+  // Returns whether it handled the key, so Arrow keys still move the caret when
+  // no menu is open.
+  function moveGameMenu(delta) {
+    const menu = $("qGameMenu");
+    if (!menu || menu.hidden || !gameMenuItems.length) return false;
+    gameMenuIndex = (gameMenuIndex + delta + gameMenuItems.length) % gameMenuItems.length;
+    Array.prototype.forEach.call(menu.querySelectorAll("button"), (b, i) => {
+      b.classList.toggle("active", i === gameMenuIndex);
+      if (i === gameMenuIndex && b.scrollIntoView) b.scrollIntoView({ block: "nearest" });
+    });
+    return true;
+  }
+
   function quickGameLookup() {
     clearTimeout(quickGameTimer);
-    const options = $("qGameOptions");
     const info = $("qGameInfo");
-    if (options) options.innerHTML = "";
+    hideGameMenu();
     if (info) info.textContent = "";
     const query = (val("qGame") || "").trim();
     if (query.length < 2) return;
     quickGameTimer = setTimeout(async () => {
       try {
         const d = await api("/renters/game-search?q=" + encodeURIComponent(query));
-        if ((val("qGame") || "").trim() !== query || !$("qGameOptions")) return;
+        if ((val("qGame") || "").trim() !== query || !$("qGameMenu")) return;
         const games = Array.isArray(d.games) ? d.games.slice(0, 20) : [];
-        $("qGameOptions").innerHTML = games.map((game) => '<option value="' + esc(game) + '"></option>').join("");
+        renderGameMenu(games);
         if ($("qGameInfo")) $("qGameInfo").textContent = games.length ? games.length + " matches" : "No matches";
       } catch (e) { /* typed values remain valid even if suggestions are unavailable */ }
     }, 300);
@@ -474,22 +589,28 @@
     if (btn) { btn.disabled = true; btn.textContent = "Starting…"; }
     if (info) info.textContent = "Finding an available rental bot…";
     try {
-      const d = await api("/renters/" + encodeURIComponent(renter.id) + "/accounts/manual", {
-        method: "POST",
-        body: JSON.stringify({
-          username,
-          quick: true,
-          autoAssign: true,
-          games: [game],
-          farmDays,
-        }),
-      });
+      const payload = { username, quick: true, autoAssign: true, games: [game], farmDays };
+      let d;
+      try {
+        d = await api("/renters/" + encodeURIComponent(renter.id) + "/accounts/manual", {
+          method: "POST",
+          body: JSON.stringify(payload),
+        });
+      } catch (e) {
+        // Taking the account off another renter / a paying buyer needs a yes.
+        if (!(e.data && e.data.needsForce) || !confirm(e.message + "\n\nMove it anyway?")) throw e;
+        d = await api("/renters/" + encodeURIComponent(renter.id) + "/accounts/manual", {
+          method: "POST",
+          body: JSON.stringify({ ...payload, force: true }),
+        });
+      }
       toast(d.note || "Farming started");
       await RT.reloadMany(["renters", "bots"]);
       const user = $("qUser");
       const gameInput = $("qGame");
       if (user) user.value = "";
       if (gameInput) gameInput.value = "";
+      hideGameMenu();
       if (info) info.textContent = d.note || "Farming started";
       if (btn) { btn.disabled = false; btn.textContent = "Start farming"; }
     } catch (e) {
@@ -513,10 +634,20 @@
     const btn = $("mAddBtn");
     if (btn) { btn.disabled = true; btn.textContent = "Adding…"; }
     try {
-      const d = await api("/renters/" + id + "/accounts/manual", {
-        method: "POST",
-        body: JSON.stringify({ username, password, token, farmDays: intVal("mDays") }),
-      });
+      const payload = { username, password, token, farmDays: intVal("mDays") };
+      let d;
+      try {
+        d = await api("/renters/" + id + "/accounts/manual", {
+          method: "POST",
+          body: JSON.stringify(payload),
+        });
+      } catch (e) {
+        if (!(e.data && e.data.needsForce) || !confirm(e.message + "\n\nMove it anyway?")) throw e;
+        d = await api("/renters/" + id + "/accounts/manual", {
+          method: "POST",
+          body: JSON.stringify({ ...payload, force: true }),
+        });
+      }
       toast(d.note || "Account added");
       await RT.reloadMany(["renters", "bots"]);
       // Re-renders the modal, which also resets the form and the button — but
@@ -660,7 +791,13 @@
           accessEnd: val("eEnd") || null,
         }),
       });
-      toast(d.gamesApplied ? "Saved — games armed on their accounts" : "Saved");
+      toast(
+        (d.gamesApplied ? "Saved — games armed on their accounts" : "Saved") +
+        (d.farmingResumed === true ? " · lease renewed, farming resumed" : "") +
+        (d.farmingResumed === "partial" ? " · lease renewed, farming PARTLY resumed" : "") +
+        (d.farmingResumed === false ? " · lease renewed, but farming could NOT be resumed — press Start" : "") +
+        (d.farmingNote ? " — " + d.farmingNote : ""),
+      );
       await RT.reloadMany(["renters"]);
       open(id);
     } catch (e) {
@@ -707,9 +844,14 @@
   }
 
   async function delRenter(id) {
-    if (!confirm("Delete this renter? Their accounts and drops inventory are removed; the bot config file is left on the host.")) return;
+    if (!confirm("Delete this renter? Their accounts are pulled off the bot first (they stop farming), then their inventory and drops are removed.")) return;
     try {
-      await api("/renters/" + id, { method: "DELETE" });
+      try {
+        await api("/renters/" + id, { method: "DELETE" });
+      } catch (e) {
+        if (!(e.data && e.data.needsForce) || !confirm(e.message + "\n\nDelete anyway?")) throw e;
+        await api("/renters/" + id + "?force=1", { method: "DELETE" });
+      }
       toast("Deleted");
       RT.closeModal();
       await RT.reloadMany(["renters", "bots"]);
@@ -746,6 +888,31 @@
     if (e.target && e.target.id === "mUser") tokenLookup();
     if (e.target && e.target.id === "qUser") quickTokenLookup();
     if (e.target && e.target.id === "qGame") quickGameLookup();
+  });
+
+  // pointerdown, not click: it covers mouse and touch alike, and firing before
+  // the input's blur is what stops the menu closing out from under the tap.
+  document.addEventListener("pointerdown", (e) => {
+    const target = e.target;
+    if (!target || !target.closest) return;
+    const option = target.closest("[data-qgame]");
+    if (option) {
+      e.preventDefault();
+      chooseGame(Number(option.getAttribute("data-qgame")));
+      return;
+    }
+    const menu = $("qGameMenu");
+    if (menu && !menu.hidden && target.id !== "qGame" && !menu.contains(target)) hideGameMenu();
+  });
+
+  document.addEventListener("keydown", (e) => {
+    if (!e.target || e.target.id !== "qGame") return;
+    if (e.key === "ArrowDown" && moveGameMenu(1)) { e.preventDefault(); return; }
+    if (e.key === "ArrowUp" && moveGameMenu(-1)) { e.preventDefault(); return; }
+    // Enter only commits a highlighted row; with none, it leaves the typed value
+    // alone so a game absent from the search can still be submitted.
+    if (e.key === "Enter" && gameMenuIndex >= 0) { e.preventDefault(); chooseGame(gameMenuIndex); return; }
+    if (e.key === "Escape") hideGameMenu();
   });
 
   RT.detail = { open: open, reopen: reopen };

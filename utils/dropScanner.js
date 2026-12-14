@@ -36,13 +36,14 @@ const BotAccount = require("../models/BotAccount");
 const DropLog = require("../models/DropLog");
 const SaleSignal = require("../models/SaleSignal");
 const botHosts = require("./botHosts");
-const { fetchInventory, itemKeyFor } = require("./twitchInventory");
+const { fetchInventory, itemKeyFor, isPendingDrop } = require("./twitchInventory");
 const { cacheImage } = require("./imageCache");
 const accountState = require("./twitchAccountState");
 const suspendedAccounts = require("./suspendedAccounts");
 const { logEvent } = require("./systemLog");
 const { sendTelegram } = require("./telegram");
 const { stopFarmingGame } = require("./farmControl");
+const skinAccountFarm = require("./skinAccountFarm");
 
 // Marketplace claim tags: a DropLog reserved with one of these is merely
 // LISTED for sale, not sold to a buyer yet. Any other soldToUsername value
@@ -306,7 +307,7 @@ async function claimNext() {
 // pool account's `accountModel` is "AvailableAccount" so it never gets
 // counted as deployed/sellable stock by the drops-archive aggregates, but it
 // still shows up there as a distinct, clearly-labelled "in pool" entry.
-async function upsertDrops(accountId, accountModel, login, drops) {
+async function upsertDrops(accountId, accountModel, login, drops, skinPolicy = null) {
   const now = new Date();
   // Snapshot prior connection states so we can detect drops flipping to
   // connected in THIS scan. A flip means someone linked the game account —
@@ -354,11 +355,12 @@ async function upsertDrops(accountId, accountModel, login, drops) {
     if (imageLocal) set.imageLocal = imageLocal;
     const r = await DropLog.updateOne(
       { account: accountId, benefitId: d.benefitId },
-      { $set: set, $setOnInsert: { firstSeenAt: now } },
+      { $set: set, $setOnInsert: { firstSeenAt: now, ...(skinPolicy?.holdFields || {}) } },
       { upsert: true },
     );
     // Connection flip: was known and not connected, now connected.
     if (
+      !skinPolicy?.suppressSaleSignal &&
       d.connected &&
       prior.has(d.benefitId) &&
       !prior.get(d.benefitId) &&
@@ -502,10 +504,26 @@ async function scanAccount(acc, worker) {
   const now = new Date();
   const prevStatus = acc.lastScanStatus;
   const prevSuspendedAt = acc.suspendedAt || null;
+  // Resolve ownership before inserting anything. If the registry cannot be
+  // read, no new reward may briefly enter ordinary marketplace stock.
+  let skinPolicy;
+  try {
+    skinPolicy = await skinAccountFarm.policyForAccount(acc);
+  } catch (error) {
+    // These tags identify this feature's existing whole-account holds even
+    // when its database lookup failed. Leave every unrelated account alone.
+    if (/^(skin-account:|owner:rl-epic-link-test:)/.test(String(acc.soldToUsername || ""))) {
+      await stopFarmingGame(acc, "Rocket League").catch(() => {});
+    }
+    throw error;
+  }
   let inv;
   try {
     inv = await fetchInventory(acc.clientSecret, { host });
   } catch (e) {
+    if (skinPolicy.enrolled) {
+      await skinAccountFarm.stopFarm(skinPolicy.skin, "Twitch inventory could not be verified").catch(() => {});
+    }
     if (e.transportFailed) throw e; // leave account untouched; worker backs off
     acc.lastScanAt = now;
     acc.lastScanStatus = e.code === "token_invalid" ? "token_invalid" : "error";
@@ -553,15 +571,67 @@ async function scanAccount(acc, worker) {
     return { ok: false, error: acc.lastScanError };
   }
 
+  // A sale may have arrived while Twitch was answering. Held new drops remain
+  // held in either state, but a former owner must not keep a farm exemption.
+  if (skinPolicy.enrolled) {
+    try {
+      const currentPolicy = await skinAccountFarm.policyForAccount(acc);
+      if (!currentPolicy.enrolled) throw new Error("The skin-account reservation disappeared during the scan");
+      skinPolicy = currentPolicy;
+    }
+    catch (error) {
+      await skinAccountFarm.stopFarm(skinPolicy.skin, "Ownership could not be rechecked").catch(() => {});
+      throw error;
+    }
+  }
   const { twitchId, login, drops, inProgress } = inv;
+  if (skinPolicy.enrolled && twitchId && String(twitchId) !== String(skinPolicy.skin.twitchId)) {
+    const error = "Twitch inventory identity does not match the reserved account";
+    await skinAccountFarm.stopFarm(skinPolicy.skin, error).catch(() => {});
+    acc.lastScanAt = now;
+    acc.lastScanStatus = "error";
+    acc.lastScanError = error;
+    await acc.save();
+    worker.errors++;
+    state.sessionErrors++;
+    state.lastError = error;
+    return { ok: false, error };
+  }
   const newDrops = await upsertDrops(
     acc._id,
     "BotAccount",
     login || acc.login || "",
     drops,
+    skinPolicy,
   );
+  if (skinPolicy.enrolled && !skinPolicy.allowed) {
+    await skinAccountFarm.stopFarm(skinPolicy.skin, skinPolicy.reason).catch((error) =>
+      console.error("dropScanner: skin-account stop needs retry: " + error.message),
+    );
+  }
   if (twitchId) acc.twitchId = twitchId;
   if (login && !acc.login) acc.login = login;
+  // An account sold WHOLE for its unclaimed drops (utils/autofarmStock — its
+  // bot record carries the "unclaimed-sale:…" tag) belongs to its buyer, and so
+  // does every drop it shows from now on: the ones its bot claimed in the hours
+  // before the sale that no scan had logged yet, and whatever the buyer claims
+  // later. Logged as free stock they would put a sold login back on the shelf
+  // of every claimed-bundle seller (they pick by drop, never by account). So
+  // whatever this scan just logged, or left unsold, is stamped sold with it.
+  if (acc.soldAt && /^unclaimed-sale(:|$)/.test(String(acc.soldToUsername || ""))) {
+    await DropLog.updateMany(
+      { account: acc._id, soldAt: null },
+      {
+        $set: {
+          soldAt: acc.soldAt,
+          soldToUsername: acc.soldToUsername,
+          soldSetId: String(acc.soldSetId || ""),
+        },
+      },
+    ).catch((e) =>
+      console.error("dropScanner: sold-account stamp failed for " + maskedLogin(acc) + ": " + e.message),
+    );
+  }
   // Once a game on this account is SOLD to a buyer or CONNECTED (buyer took
   // delivery), farming it again is wasted and could interfere with the buyer,
   // so remove just that game from the account's bot-config FavouriteGames
@@ -595,6 +665,9 @@ async function scanAccount(acc, worker) {
     }
     const stopGames = [...new Set([...connectedGames, ...realSoldGames])];
     for (const game of stopGames) {
+      // A linked game is expected for an explicitly owned skin product. The
+      // exception expires with ownership/sale checks and covers one game only.
+      if (skinPolicy.allowed && String(game).trim().toLowerCase() === skinPolicy.allowedGame) continue;
       try {
         const r = await stopFarmingGame(acc, game);
         if (r.changed) {
@@ -619,10 +692,11 @@ async function scanAccount(acc, worker) {
   // with requiredMinutes=0 so they land complete instantly. Counting those kept
   // finished no-claim bots looking permanently "working", so they never parked
   // (this is exactly why twitchbotx20 read as farming when it was done). A drop
-  // is pending only while it still needs watch time: required>0 and current<required.
-  const pending = (inProgress || []).filter(
-    (d) => !d.claimed && (d.required || 0) > 0 && (d.current || 0) < d.required,
-  );
+  // is pending only while it still needs watch time: required>0 and current<required
+  // — and only while its campaign is live: Twitch keeps ENDED campaigns in the
+  // inventory (status "EXPIRED"), and one half-watched drop of one kept a bot
+  // awake for days farming nothing (twitchInventory.isPendingDrop, 2026-10-25).
+  const pending = (inProgress || []).filter(isPendingDrop);
   acc.inProgressCount = pending.length;
   acc.inProgressGames = [
     ...new Set(pending.map((d) => d.game).filter(Boolean)),

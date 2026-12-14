@@ -12,7 +12,10 @@
 const farmSizing = require("../farmSizing");
 
 const DAY = 86400000;
-const MODEL_VERSION = 1;
+// v2 (2026-10-03, docs/LIVE-FIXES-1003.md §A8): the intermittent-demand estimators sba and tsb, the
+// no-claim feeder's burst-guarded rule v2g, and cold probes for new drops (a live campaign with no
+// evidence of ours used to be "unknown").
+const MODEL_VERSION = 2;
 // Sales are read this far back so each one is dated by its EARLIEST evidence (a sale seen by the
 // marketplace in August and by the drop scanner in September is an August sale), and so the
 // backtest has six weeks to replay.
@@ -22,7 +25,11 @@ const HISTORY_DAYS = 135;
 const SHELF_MARKETS = new Set(["gameflip", "ggsel", "digiseller"]);
 // The markets the radar reads (its "plati" is Digiseller).
 const WATCHED_MARKETS = SHELF_MARKETS;
-const ESTIMATORS = ["avg45", "avg30", "max30_14", "v2", "listed"];
+// Burst sales for the feeder's burst guard (farmDemand.isBurstSale / BURST_MARKETS): a hand sale
+// (soldMarket "manual"), or a unit that went out in a bulk pack — recognised by its `pack` flag, not
+// its market, which is the claim-at-sale market of any single sale.
+const BURST_MARKETS = new Set(["manual"]);
+const ESTIMATORS = ["avg45", "avg30", "max30_14", "v2", "v2g", "listed", "sba", "tsb"];
 const DEFAULTS = Object.freeze({
   enabled: false,
   intervalMin: 60,
@@ -80,10 +87,27 @@ function clampNum(v, d, lo, hi) {
   return Math.min(hi, Math.max(lo, n));
 }
 
+/** The auto-farm's re-probe cooldown in days, read exactly as its probe gate reads it. */
+function probeCooldownDaysOf(af) {
+  return Math.max(0, Number(af && af.probeCooldownDays) || 0);
+}
+
+/**
+ * A new drop's cold-probe size: the owner's demandBrain.coldProbeSize when set, else half the
+ * engine's own shelf floor (marketStockFloor = open shelf markets × perMarketStock × 2, so this is
+ * the floor without its post-event doubling — 6 with Plati blocked). The floor already knows which
+ * markets are switched on AND have keys; a floor that could not be read (0) means no cold probes.
+ */
+function coldProbeSizeFor(cfg, floor) {
+  if (cfg && cfg.coldProbeSize != null) return Math.max(0, Math.floor(num(cfg.coldProbeSize)));
+  return Math.floor(Math.max(0, num(floor)) / 2);
+}
+
 /** The brain's settings (autoFarm.demandBrain), every field validated and defaulted. */
 function readConfig(af) {
   const raw = af && af.demandBrain && typeof af.demandBrain === "object" ? af.demandBrain : {};
   const est = (v, d) => (ESTIMATORS.includes(String(v)) ? String(v) : d);
+  const coldSize = num(raw.coldProbeSize, NaN);
   return {
     enabled: isOn(raw.enabled),
     intervalMin: Math.round(clampNum(raw.intervalMin, DEFAULTS.intervalMin, MIN_INTERVAL_MIN, 24 * 60)),
@@ -94,7 +118,34 @@ function readConfig(af) {
     minMarketUnits: clampNum(raw.minMarketUnits, DEFAULTS.minMarketUnits, 0, 1e6),
     minRate: clampNum(raw.minRate, DEFAULTS.minRate, 0, 1e6),
     minWeeklyUsd: clampNum(raw.minWeeklyUsd, DEFAULTS.minWeeklyUsd, 0, 1e9),
+    // Accounts a new drop's cold probe asks for; 0 turns cold probes off (such games read "unknown"
+    // again, as in model v1). Unset (null): half the engine's shelf floor, per run (coldProbeSizeFor).
+    coldProbeSize: Number.isFinite(coldSize) ? Math.floor(Math.min(250, Math.max(0, coldSize))) : null,
+    // The auto-farm's cold-start switches, read as its engine reads them: the known-dud cooldown
+    // applies only while probeColdStart is on (utils/farm2/steps/decide.js probeGate), and a probe
+    // the stop-loss would have expired has been listed probeMaxDays (expireStaleProbes).
+    probeColdStart: !!(af && af.probeColdStart),
+    probeMaxDays: Math.max(1, Number(af && af.probeMaxDays) || 30),
+    // The engine's two cold-start gates (2026-10-03, after staging read 54 cold probes on production
+    // data): a market is UNTESTED with at most probeMaxSellers rival sellers (demandAllocation), and
+    // at most probeMaxGames probes run at once (decide.probeGate's budget).
+    probeMaxSellers: Math.max(0, num(af && af.probeMaxSellers, 0)),
+    probeMaxGames: Math.max(0, Math.floor(num(af && af.probeMaxGames, 0))),
   };
+}
+
+/**
+ * How many rivals list a game, counted as the engine's cold-start gate counts them: the market
+ * research its own verdict read (`sellers`, distinct sellers on the Gameflip/GGSel/Plati pages —
+ * research with no scan time is no research to demandAllocation), else the radar's live rival
+ * sellers (also distinct sellers); null when neither is known.
+ * @param {object|null} research inputs.oldVerdicts' { ds, sellers, at }
+ */
+function rivalSellersOf(research, radarRow) {
+  if (research && research.at != null) return { n: Math.max(0, num(research.sellers)), from: "research" };
+  const r = radarRow && radarRow.rivalSellers;
+  if (r != null && r !== "" && Number.isFinite(Number(r))) return { n: Math.max(0, Number(r)), from: "radar" };
+  return null;
 }
 
 /* ------------------------------ listing history ------------------------------ */
@@ -163,6 +214,104 @@ function countIn(entries, now, days) {
 }
 const weekly = (n, days) => (n * 7) / days;
 
+// Most games sell in lumps — a few weeks with sales, many without — which plain averages handle
+// poorly. Two textbook forecasters for such series (model v2), both on WEEKLY sale counts of the last
+// INTERMITTENT_WEEKS weeks, oldest first:
+//   sba — Croston's method with the Syntetos–Boylan correction (2005). Exponential smoothing (α) of
+//         the size of each selling week and of the number of weeks between selling weeks, updated
+//         only in a week with a sale; forecast (1 − α/2) × size / interval. It never decays while a
+//         game is silent: the known Croston blind spot TSB was built to fix.
+//         The window's first week is NEVER an interval's start (review, 2026-10-03): the window
+//         slides, so "weeks since the window opened" shrinks every week a lone old sale sits in it,
+//         and the forecast grew with silence (0.43 → 5.55 a week over 12 silent weeks). The recursion
+//         starts from the first size and the first GAP between two selling weeks; a window with a
+//         single selling week reads it as one sale in the whole window (size / 13 weeks). So while no
+//         sale enters or leaves the window, sliding it changes nothing.
+//   tsb — Teunter–Syntetos–Babai (2011). The chance that a week sells is smoothed EVERY week (β), the
+//         size of a selling week only in weeks with a sale (α); forecast chance × size, so a game
+//         that stops selling fades out. Started from the window's own averages (the share of weeks
+//         that sold, the average selling week): starting from the first week would put the chance
+//         at exactly 0 or 1.
+// α = β = 0.15 (docs/LIVE-FIXES-1003.md §A8). 13 weeks is the longest window that still fits inside
+// the evidence under the oldest backtest week: 6 × 7 + 91 = 133 days ≤ HISTORY_DAYS.
+const INTERMITTENT_WEEKS = 13;
+const SBA_ALPHA = 0.15;
+const TSB_ALPHA = 0.15;
+const TSB_BETA = 0.15;
+
+/** Sales per week over the `weeks` weeks before `now`, oldest first; the last is (now − 7 d, now]. */
+function weeklyCounts(entries, now, weeks = INTERMITTENT_WEEKS) {
+  const WEEK = 7 * DAY;
+  const y = new Array(weeks).fill(0);
+  for (const e of entries || []) {
+    // countIn's window: (now − weeks × 7 d, now]
+    const age = now - e.t;
+    if (!(age >= 0 && age < weeks * WEEK)) continue;
+    y[weeks - 1 - Math.floor(age / WEEK)]++;
+  }
+  return y;
+}
+
+/** Croston with the Syntetos–Boylan correction: a weekly rate from weekly counts (oldest first). */
+function sbaRate(y, alpha = SBA_ALPHA) {
+  const list = y || [];
+  // the selling weeks, as [index, size]
+  const sold = [];
+  list.forEach((v, i) => {
+    if (v > 0) sold.push([i, v]);
+  });
+  if (!sold.length) return 0;
+  const c = 1 - alpha / 2;
+  // One selling week: its gap to the sale before it is unknown (outside the window), not "since the
+  // window opened" — read it as one sale in the whole window.
+  if (sold.length === 1) return (c * sold[0][1]) / list.length;
+  // Start from the first size and the first gap, then update at every later selling week.
+  let size = sold[0][1];
+  let interval = sold[1][0] - sold[0][0];
+  for (let k = 1; k < sold.length; k++) {
+    size += alpha * (sold[k][1] - size);
+    interval += alpha * (sold[k][0] - sold[k - 1][0] - interval);
+  }
+  return (c * size) / interval;
+}
+
+/**
+ * sba and tsb as estimators: their rate on the weekly counts, held from rising while nothing sells
+ * (review 2, 2026-10-03). On a sliding window a selling week that slides out can lift the forecast
+ * with no sale at all — for sba the next, shorter gap becomes the interval's seed (three sales, then
+ * silence: 0.21 → 0.93 a week after one silent week); for tsb a small old week leaving raises the
+ * window's averages it starts from (1.19 → 1.23). So with no sale since the week of the last one, the
+ * forecast is the LOWEST raw rate at every weekly point from that week to `now` (points on `now`'s own
+ * weekly phase, at most 13): a week later it is the same points plus one more, so it can only stay or
+ * fall until a new sale arrives. In a week with a sale it is the raw rate itself.
+ * @param {Function} rate sbaRate or tsbRate
+ */
+function quietLow(entries, now, rate) {
+  const WEEK = 7 * DAY;
+  let last = -Infinity;
+  for (const e of entries || []) if (e.t <= now && e.t > last) last = e.t;
+  if (!(now - last < INTERMITTENT_WEEKS * WEEK)) return 0; // no sale inside the window
+  const quietWeeks = Math.floor((now - last) / WEEK);
+  let low = Infinity;
+  for (let k = 0; k <= quietWeeks; k++) low = Math.min(low, rate(weeklyCounts(entries, now - k * WEEK)));
+  return low;
+}
+
+/** Teunter–Syntetos–Babai: a weekly rate from weekly counts (oldest first). */
+function tsbRate(y, alpha = TSB_ALPHA, beta = TSB_BETA) {
+  const list = y || [];
+  const sizes = list.filter((v) => v > 0);
+  if (!sizes.length) return 0;
+  let chance = sizes.length / list.length;
+  let size = sizes.reduce((a, v) => a + v, 0) / sizes.length;
+  for (const v of list) {
+    const sold = v > 0;
+    chance += beta * ((sold ? 1 : 0) - chance);
+    if (sold) size += alpha * (v - size);
+  }
+  return chance * size;
+}
+
 function rateOf(id, entries, now, ctx) {
   const n30 = () => countIn(entries, now, 30);
   const n14 = () => countIn(entries, now, 14);
@@ -183,6 +332,10 @@ function rateOf(id, entries, now, ctx) {
       const l14 = Math.min(14, coveredDays(spans, now - 14 * DAY, now));
       return Math.max((n30() * 7) / Math.max(l30, 15), (n14() * 7) / Math.max(l14, 7));
     }
+    case "sba":
+      return quietLow(entries, now, sbaRate);
+    case "tsb":
+      return quietLow(entries, now, tsbRate);
     default:
       return 0;
   }
@@ -190,14 +343,31 @@ function rateOf(id, entries, now, ctx) {
 
 // The no-claim feeder's own rate rule (utils/farmDemand.js demandRates, feeder v2): shelf markets
 // at their raw rate, every other market at its in-stock rate by selling days, each the larger of
-// the 30-day and 14-day figure. When production's farmDemand exports demandRates it is called
-// directly (a true mirror); this copy is the fallback and is checked against it on real data.
-function v2Rates(entries, now, demandRates) {
+// the 30-day and 14-day figure. `burstGuard` is that rule's dark switch (docs/LIVE-FIXES-1003.md §A4,
+// autoFarm.noclaimBurstGuard): burst sales (isBurstSale — a hand sale or a bulk-pack unit) count
+// at their raw rate in each window; the rest keep the in-stock correction over the selling days of
+// ALL other-market sales (a burst's day included), and each window's guarded figure is clamped to
+// its unguarded one — the guard can only remove inflation (A4's fix of 2026-10-03: dropping the
+// burst-only days from the denominator had RAISED some rates). A one-day lump of 40 alone reads 20 a
+// week, not 40. The brain always passes the switch EXPLICITLY — false for v2, true for v2g — so the
+// owner's switch never changes what an estimator means and the feeder never reads its settings for
+// a default. Each unit carries what the guard reads: its date, its market and the `pack` flag (an
+// entry's `pack`, inputs.noclaimEvidence). When production's farmDemand exports demandRates it is
+// called directly (a true mirror); this copy is the fallback, held equal to it on random histories
+// in tests/demandBrainV2.test.js.
+const isBurstSale = (u) => !!u && (u.pack === true || BURST_MARKETS.has(lower(u.market)));
+
+function v2Rates(entries, now, demandRates, { burstGuard = false } = {}) {
   const from = now - 30 * DAY;
   const units = [];
-  for (const e of entries) if (e.t >= from && e.t <= now) units.push({ firstAt: new Date(e.t), market: e.m });
+  for (const e of entries) {
+    if (!(e.t >= from && e.t <= now)) continue;
+    const u = { firstAt: new Date(e.t), market: e.m };
+    if (e.pack === true) u.pack = true;
+    units.push(u);
+  }
   if (typeof demandRates === "function") {
-    const r = demandRates(units, { days: 30, shortDays: 14, now }) || {};
+    const r = demandRates(units, { days: 30, shortDays: 14, now, burstGuard: !!burstGuard }) || {};
     const s = round1(r.shelfPerWeek);
     const o = round1(r.otherPerWeek);
     return { shelf: s, other: o, total: round1(s + o), source: "farmDemand" };
@@ -210,6 +380,11 @@ function v2Rates(entries, now, demandRates) {
   let otherShort = 0;
   const otherDays = new Set();
   const otherDaysShort = new Set();
+  // the same other-market sales split into bursts and the steady rest, for the guarded rate
+  let burst = 0;
+  let burstShort = 0;
+  let steady = 0;
+  let steadyShort = 0;
   for (const u of units) {
     const t = u.firstAt.getTime();
     const recent = t >= shortSince;
@@ -223,14 +398,26 @@ function v2Rates(entries, now, demandRates) {
         otherShort++;
         otherDaysShort.add(dayOf(t));
       }
+      if (isBurstSale(u)) {
+        burst++;
+        if (recent) burstShort++;
+      } else {
+        steady++;
+        if (recent) steadyShort++;
+      }
     }
   }
   const s = round1(Math.max(farmSizing.salesPerWeek(shelf, 30), farmSizing.salesPerWeek(shelfShort, 14)));
+  // each window's unguarded figure, and the guarded one never above it
+  const plain = farmSizing.inStockRate({ count: other, sellingDays: otherDays.size, windowDays: 30 });
+  const plainShort = farmSizing.inStockRate({ count: otherShort, sellingDays: otherDaysShort.size, windowDays: 14 });
   const o = round1(
-    Math.max(
-      farmSizing.inStockRate({ count: other, sellingDays: otherDays.size, windowDays: 30 }),
-      farmSizing.inStockRate({ count: otherShort, sellingDays: otherDaysShort.size, windowDays: 14 }),
-    ),
+    burstGuard && burst > 0
+      ? Math.max(
+          Math.min(plain, farmSizing.inStockRate({ count: steady, sellingDays: otherDays.size, windowDays: 30 }) + farmSizing.salesPerWeek(burst, 30)),
+          Math.min(plainShort, farmSizing.inStockRate({ count: steadyShort, sellingDays: otherDaysShort.size, windowDays: 14 }) + farmSizing.salesPerWeek(burstShort, 14)),
+        )
+      : Math.max(plain, plainShort),
   );
   return { shelf: s, other: o, total: round1(s + o), source: "brain" };
 }
@@ -238,15 +425,15 @@ function v2Rates(entries, now, demandRates) {
 /**
  * One estimator's weekly rate for a game's dated sales, split shelf / other.
  * @param {string} id        one of ESTIMATORS
- * @param {Array}  entries   [{ t: epoch ms, m: market }] — the game's sales, any window
+ * @param {Array}  entries   [{ t: epoch ms, m: market, pack?: true }] — the game's sales, any window
  * @param {number} now       the moment the forecast is made (sales after it are ignored)
  * @param {object} ctx       { spans, demandRates }
  * @returns {{ shelf:number, other:number, total:number }}
  */
 function estimate(id, entries, now, ctx = {}) {
   const list = Array.isArray(entries) ? entries : [];
-  if (id === "v2") {
-    const r = v2Rates(list, now, ctx.demandRates);
+  if (id === "v2" || id === "v2g") {
+    const r = v2Rates(list, now, ctx.demandRates, { burstGuard: id === "v2g" });
     return { shelf: r.shelf, other: r.other, total: r.total };
   }
   const shelfE = [];
@@ -287,13 +474,26 @@ function marketView(radarRow, entries, now) {
   };
 }
 
+const dayText = (t) => (Number.isFinite(t) ? new Date(t).toISOString().slice(0, 10) : "a recent day");
+
 /**
  * The brain's call for one claim-farm game.
- * @returns {{ c:"farm"|"probe"|"skip"|"unknown", t:number, w:number, b:"own"|"market"|"none",
+ * `live`, `dud` and `evidence` drive the cold-start rules (model v2). `evidence` holds only what lies
+ * inside HISTORY_DAYS: `sales135` (our sales) and `listedDays` (days the game had a live listing). A
+ * game with a live campaign and no SALE of ours there is a new drop, listed or not (an engine probe
+ * that went up two days ago has listings and no sale yet); one with sales there but a forecast under
+ * minRate is RETURNING. `dud` is what inputs.expiredProbes found: false = checked, no failed probe;
+ * { at, days } = a probe of this game ended with 0 sales inside the auto-farm's re-probe cooldown;
+ * null = not checked — it only counts while the engine's own probeColdStart is on, as in its probe
+ * gate. `rivals` (rivalSellersOf) is the engine's untested-market gate: a cold probe only for a market
+ * at most probeMaxSellers rivals list. The probe budget spans games, so buildRun applies it
+ * (applyProbeBudget) to cold and returning probes alike.
+ * @returns {{ c:"farm"|"probe"|"skip"|"unknown", t:number, w:number, b:"own"|"market"|"cold"|"returning"|"none",
  *             own:number, mp:number, mt:number|null, sh:number|null, proof:boolean, v:number,
- *             vb:string, u:number|null, why:string[] }}
+ *             vb:string, u:number|null, dud:null|"probe"|"listed", held:null|"tested"|"unknown",
+ *             why:string[] }}
  */
-function claimVerdict({ own = 0, market = null, value = 0, valueBasis = "", cfg, sizing, gameCap = 0, probeSize = 15, floor = 0, evidence = {} }) {
+function claimVerdict({ own = 0, market = null, value = 0, valueBasis = "", cfg, sizing, gameCap = 0, probeSize = 15, floor = 0, evidence = {}, live = false, dud = null, rivals = null }) {
   const why = [];
   const ownW = Math.max(0, num(own));
   let mp = 0;
@@ -308,9 +508,18 @@ function claimVerdict({ own = 0, market = null, value = 0, valueBasis = "", cfg,
     if (proof) mp = round2(cfg.captureShare * mt);
   }
   const forecast = round2(Math.max(ownW, mp));
-  const basis = forecast <= 0 ? "none" : ownW >= mp ? "own" : "market";
+  let basis = forecast <= 0 ? "none" : ownW >= mp ? "own" : "market";
   const v = Math.max(0, round2(value));
   const u = v > 0 ? round2(forecast * v) : null;
+  // The engine's re-probe cooldown counts only while its cold-start probing is on (decide.probeGate).
+  const dudKnown = !!cfg.probeColdStart && !!dud && typeof dud === "object";
+  const dudAt = dudKnown ? new Date(dud.at).getTime() : NaN;
+  const dudLine = () =>
+    "A probe of this game ended with 0 sales on " + dayText(dudAt) +
+    (dudKnown && num(dud.days) > 0 ? ", inside the auto-farm's " + num(dud.days) + "-day re-probe cooldown" : "") + ".";
+  let isDud = null;
+  // which cold-start gate held a new drop back: "tested" (rivals list it) or "unknown" (no count)
+  let held = null;
 
   if (ownW > 0) why.push("We sell about " + round2(ownW) + " a week (every market, each account once).");
   if (rated) {
@@ -326,10 +535,90 @@ function claimVerdict({ own = 0, market = null, value = 0, valueBasis = "", cfg,
   let c;
   let t = 0;
   let td = 0;
-  if (forecast <= 0) {
-    const noEvidence = !evidence.sold135 && !evidence.listed135 && !rated;
-    c = noEvidence ? "unknown" : "skip";
-    why.push(noEvidence ? "No sale or listing of ours in " + HISTORY_DAYS + " days and no rated market: no evidence either way." : "No recent sale of ours and no proven market.");
+  const capToGame = () => {
+    if (gameCap > 0 && t > gameCap) {
+      t = Math.floor(gameCap);
+      why.push("Held to " + t + " by your cap for this game.");
+    }
+  };
+  const coldSize = coldProbeSizeFor(cfg, floor);
+  // The small batch a cold or returning probe asks for: the cold-probe size, within maxPerGame.
+  const smallBatch = () => {
+    t = coldSize;
+    const max = Math.floor(num(sizing && sizing.maxPerGame));
+    if (max > 0 && t > max) t = max;
+  };
+  if (live && evidence.sold135 && forecast < cfg.minRate && coldSize > 0) {
+    // RETURNING (review 2, 2026-10-03): our own sales inside HISTORY_DAYS, too few lately for a farm
+    // verdict, and a new campaign is live. It used to get 0 while a game we never sold got a cold
+    // probe. The same small batch; its own sales stand in for the untested-market gate (they are
+    // better proof than any rival count), and the probe budget still counts it (applyProbeBudget).
+    c = "probe";
+    basis = "returning";
+    smallBatch();
+    why.push(
+      "Sold " + num(evidence.sales135) + " in the last " + HISTORY_DAYS + " days, quiet for 45 days" + (ownW > 0 ? " (" + round2(ownW) + " a week)" : "") +
+        ", new campaign → small batch of " + t + ".",
+    );
+    capToGame();
+  } else if (forecast <= 0) {
+    if (evidence.sold135 || !live || !(coldSize > 0)) {
+      // Model v1's rule: a game that sold but has no forecast now, a game no live campaign is
+      // deciding, or every game while cold probes are off.
+      const noEvidence = !evidence.sold135 && !evidence.listed135 && !rated;
+      c = noEvidence ? "unknown" : "skip";
+      why.push(noEvidence ? "No sale or listing of ours in " + HISTORY_DAYS + " days and no rated market: no evidence either way." : "No recent sale of ours and no proven market.");
+      if (live && !evidence.sold135) {
+        why.push(cfg.coldProbeSize === 0 ? "Cold probes are off (coldProbeSize 0)." : "No cold-probe size: the auto-farm's shelf floor could not be read.");
+      }
+    } else {
+      // NEW DROPS, model v2: a live campaign and no sale of ours in HISTORY_DAYS. Model v1 abstained
+      // while the engine probes 15 accounts (17 of its 20 finished probes ended with 0 sales by
+      // 2026-10-02); the brain asks only enough for each shelf market to hold its stock. A proven
+      // rival market never reaches this branch: it upgrades the game to the market-led probe below.
+      // Two reasons each (the log keeps 160 characters of a reason): the eligibility, then the call.
+      why.push("No sale of ours in " + HISTORY_DAYS + " days and a campaign is live.");
+      // Days the game actually had a live listing INSIDE the lookback — not the time since its first
+      // listing ever (review 2: two days listed a month ago read as "listed 32 days").
+      const listedDays = Math.max(0, num(evidence.listedDays));
+      const listed = "Listed " + round1(listedDays) + " days of the last " + HISTORY_DAYS;
+      const sellers = rivals ? num(rivals.n) + " rival seller" + (num(rivals.n) === 1 ? "" : "s") : "";
+      if (listedDays > num(cfg.probeMaxDays, 30)) {
+        // Listed longer than the engine's own probe window and never sold: what its stop-loss
+        // calls a failed probe, whether or not one was ever stamped.
+        c = "skip";
+        isDud = "listed";
+        why.push(listed + ", longer than the " + num(cfg.probeMaxDays, 30) + "-day probe window, and never sold: dud-like, no probe.");
+      } else if (dudKnown) {
+        // The engine's own cooldown fact: this game was already probed and sold nothing.
+        c = "skip";
+        isDud = "probe";
+        why.push(dudLine() + " A known dud: no probe.");
+      } else if (cfg.probeColdStart && dud !== false) {
+        c = "unknown";
+        why.push("The auto-farm's probe history was not readable, so a possible dud is not probed.");
+      } else if (!rivals) {
+        // The engine's untested-market gate needs a seller count, and none was read.
+        c = "unknown";
+        held = "unknown";
+        why.push("How many rivals list it is unknown (no market research, no radar row), so it is not probed.");
+      } else if (num(rivals.n) > num(cfg.probeMaxSellers)) {
+        // A TESTED market: the engine skips these too (demandAllocation) — the market has spoken.
+        c = "skip";
+        held = "tested";
+        why.push(
+          "Rivals list it but it does not sell: " + sellers + " (" + (rivals.from === "research" ? "the engine's market research" : "the market radar") +
+            "), over the untested-market limit of " + num(cfg.probeMaxSellers) + ".",
+        );
+      } else {
+        c = "probe";
+        basis = "cold";
+        smallBatch();
+        why.push("A new drop in an untested market (" + sellers + ") → cold probe of " + t + ".");
+        if (listedDays > 0) why.push(listed + ": inside the " + num(cfg.probeMaxDays, 30) + "-day probe window.");
+        capToGame();
+      }
+    }
   } else if (forecast < cfg.minRate) {
     c = "skip";
     why.push("Forecast " + forecast + " a week is under the " + cfg.minRate + " threshold.");
@@ -348,6 +637,8 @@ function claimVerdict({ own = 0, market = null, value = 0, valueBasis = "", cfg,
       c = "probe";
       t = Math.min(t, Math.max(1, Math.floor(num(probeSize, 15))));
       why.push("Unproven for us; " + Math.round(cfg.captureShare * 100) + "% of that market is " + mp + " a week → probe " + t + ".");
+      // Rival proof outranks the cooldown (the probe is market-led, not cold), but say so.
+      if (dudKnown) why.push(dudLine());
     } else {
       c = "farm";
       // The engine's shelf floor applies to the brain too (every enabled market holds a few
@@ -361,15 +652,47 @@ function claimVerdict({ own = 0, market = null, value = 0, valueBasis = "", cfg,
           (t > td ? "; the engine's shelf floor makes it " + t : "") + ".",
       );
     }
-    const capped = gameCap > 0 && t > gameCap;
-    if (capped) {
-      t = Math.floor(gameCap);
-      why.push("Held to " + t + " by your cap for this game.");
-    }
+    capToGame();
     if (u != null) why.push("About $" + u + " a week at $" + v + " an account (" + (valueBasis || "our sales") + ").");
   }
-  return { c, t, td, w: forecast, b: basis, own: round2(ownW), mp, mt, sh, proof, v, vb: valueBasis, u, why };
+  return { c, t, td, w: forecast, b: basis, own: round2(ownW), mp, mt, sh, proof, v, vb: valueBasis, u, dud: isDud, held, why };
 }
+
+// A cold-probe candidate's place in the budget queue: its oldest live campaign's start, unknown last.
+const campaignStartOf = (v) => {
+  const t = num(v.g.campaignStartAt, NaN);
+  return Number.isFinite(t) ? t : Infinity;
+};
+
+/**
+ * The engine's probe budget (decide.probeGate), across games: at most `max` probes at once, its own
+ * in-flight probe tasks included (`engineProbes`, the tasks its gate counts), cold and returning
+ * probes alike. A probe on a game the engine is already probing IS that probe and takes no new slot —
+ * the engine never counts a game's own probe against it. The rest queue oldest campaign first: a lane
+ * held by the budget retries every cycle, so the longest-waiting campaign takes a freed slot first.
+ * An unreadable task count (null) holds every new probe. Mutates the held verdicts into skips.
+ * @param {Array} verdicts [{ g, br }] — g.probing: the engine's probe tasks on the game;
+ *                         g.campaignStartAt: when its oldest live campaign started (epoch ms)
+ */
+function applyProbeBudget(verdicts, { max, engineProbes }) {
+  const queue = verdicts
+    .filter((v) => v.br.c === "probe" && (v.br.b === "cold" || v.br.b === "returning") && !(num(v.g.probing) > 0))
+    .sort((a, b) => campaignStartOf(a) - campaignStartOf(b) || String(a.g.key).localeCompare(String(b.g.key)));
+  const cap = Math.max(0, Math.floor(num(max)));
+  let active = engineProbes == null ? null : Math.max(0, num(engineProbes));
+  for (const v of queue) {
+    if (active != null && active < cap) {
+      active++;
+      continue;
+    }
+    const reason =
+      active == null
+        ? "Probe budget unknown: the auto-farm's probe tasks could not be read, so no new probe."
+        : "Probe budget full (" + active + " active): at most " + cap + " probes at once, oldest campaigns first — this one waits for a slot.";
+    v.br = { ...v.br, c: "skip", t: 0, b: "none", held: "budget", why: [reason].concat(v.br.why) };
+  }
+}
+
 
 /**
  * The old engine's verdict, from `demandAllocation`'s return value and `internalSalesForGame`,
@@ -453,24 +776,36 @@ function bucketMarket(radarRows, bucket, keywords = [bucket]) {
 }
 
 /**
- * The brain's no-claim verdict. With the feeder's own rule (`v2`) the rates ARE the feeder's snapshot
- * rates — its evidence window, its dating — so the brain's target equals the feeder's by
- * construction; re-deriving them from the brain's longer evidence read could drift (a sale whose
- * oldest evidence falls between the two look-backs dates differently). Any other estimator runs on
- * the feeder's dated evidence. `est` logs every estimator for scoring, `v2` being the snapshot's own
- * weekly rate. "mirror" = the configured estimator could not be computed this run.
+ * The brain's no-claim verdict. The feeder's own rule IS its snapshot — its evidence window, its
+ * dating — so with it the brain's target equals the feeder's by construction; re-deriving the rule
+ * from the brain's longer evidence read would date some sales differently (review finding M3). The
+ * feeder is asked twice per run, on the same evidence and window, once per burst-guard setting
+ * (inputs.noclaimInputs): `snapRow` is the rule it runs LIVE — `v2` while autoFarm.noclaimBurstGuard
+ * is off (`guardLive` false, the default), `v2g` once the owner turns it on — and `altRow` the other
+ * one, so v2g − v2 is the guard alone (review, 2026-10-03: v2g re-derived from the longer read
+ * differed from v2 with nothing to guard). Every other estimator runs on the feeder's dated
+ * evidence. `est` logs every estimator for scoring; a rule whose snapshot is missing logs null.
+ * "mirror" = the configured estimator could not be computed this run.
  */
-function noclaimVerdict({ snapRow, entries = null, now, cfg, demandRates = null, spans = null }) {
+function noclaimVerdict({ snapRow, altRow = null, entries = null, now, cfg, demandRates = null, spans = null, guardLive = false }) {
   const sales = snapRow.sales || {};
   const stock = snapRow.stock || {};
   const pol = snapRow.policy || {};
   const old = { c: "fleet", t: Math.max(0, Math.round(num(snapRow.target))), w: round1(sales.perWeek), sh: round1(sales.shelfPerWeek), ot: round1(sales.otherPerWeek) };
   const snapRates = { shelf: round1(sales.shelfPerWeek), other: round1(sales.otherPerWeek), total: round1(sales.perWeek) };
-  const est = entries ? { ...allEstimates(entries, now, { demandRates, spans }), v2: snapRates.total } : null;
-  let r;
-  if (cfg.estimatorNoclaim === "v2") r = snapRates;
-  else if (entries) r = estimate(cfg.estimatorNoclaim, entries, now, { demandRates, spans });
-  else return { old, br: { ...old, b: "mirror", why: ["The feeder's sale evidence was unreadable this run: the brain shows the feeder's own number."] }, est: null };
+  const alt = altRow && altRow.sales ? { shelf: round1(altRow.sales.shelfPerWeek), other: round1(altRow.sales.otherPerWeek), total: round1(altRow.sales.perWeek) } : null;
+  const liveId = guardLive ? "v2g" : "v2";
+  const byRule = guardLive ? { v2: alt, v2g: snapRates } : { v2: snapRates, v2g: alt };
+  const est = entries ? { ...allEstimates(entries, now, { demandRates, spans }), v2: byRule.v2 ? byRule.v2.total : null, v2g: byRule.v2g ? byRule.v2g.total : null } : null;
+  const id = cfg.estimatorNoclaim;
+  const feeder = id === liveId;
+  let r = null;
+  if (id === "v2" || id === "v2g") r = byRule[id];
+  else if (entries) r = estimate(id, entries, now, { demandRates, spans });
+  if (!r) {
+    const why = entries ? "The feeder's " + id + " snapshot was unreadable this run" : "The feeder's sale evidence was unreadable this run";
+    return { old, br: { ...old, b: "mirror", why: [why + ": the brain shows the feeder's own number."] }, est };
+  }
   const { target, parts } = farmSizing.shelfAwareTarget({
     shelfHeld: num(stock.listed),
     shelfPerWeek: r.shelf,
@@ -480,16 +815,18 @@ function noclaimVerdict({ snapRow, entries = null, now, cfg, demandRates = null,
     min: num(pol.min, 0),
     max: num(pol.max, farmSizing.HARD_MAX_ACCOUNTS),
   });
+  const basisText = feeder ? "the feeder's own rates" : id === "v2" || id === "v2g" ? "the feeder's own rule, burst guard " + (id === "v2g" ? "on" : "off") : id;
   const why = [
-    "Shelf (Gameflip/GGSel/Plati) " + r.shelf + "/wk, elsewhere " + r.other + "/wk (" + (cfg.estimatorNoclaim === "v2" ? "the feeder's own rates" : cfg.estimatorNoclaim) + ").",
+    "Shelf (Gameflip/GGSel/Plati) " + r.shelf + "/wk, elsewhere " + r.other + "/wk (" + basisText + ").",
     "Target " + target + " = " + parts.shelf + " shelf + " + parts.other + " other + " + parts.safety + " safety.",
   ];
-  return { old, br: { c: "fleet", t: target, w: r.total, sh: r.shelf, ot: r.other, b: cfg.estimatorNoclaim === "v2" ? "feeder" : "own", why }, est };
+  return { old, br: { c: "fleet", t: target, w: r.total, sh: r.shelf, ot: r.other, b: feeder ? "feeder" : "own", why }, est };
 }
 
 /* ---------------------------------- a run ----------------------------------- */
 
-const shortWhy = (list) => (list || []).slice(0, 4).map((s) => String(s).slice(0, 160));
+// The reasons a row keeps (memory only, the newest run): a held cold probe has up to six.
+const shortWhy = (list) => (list || []).slice(0, 6).map((s) => String(s).slice(0, 160));
 
 /**
  * Every row of one run, from inputs utils/demandBrain/inputs.js loaded.
@@ -499,25 +836,41 @@ const shortWhy = (list) => (list || []).slice(0, 4).map((s) => String(s).slice(0
  * @param {object} p.sizing         { coverageDays, safetyStock, maxPerGame, gameCaps }
  * @param {number} p.probeSize      autoFarm.probeSize
  * @param {Array}  p.claim          [{ key, label, live, hoursLeft, reuseOnly, entries, spans,
- *                                     radar, value, valueBasis, gameCap, stock, act, old:{alloc,sales,error} }]
- * @param {Array}  p.noclaim        [{ snapRow, entries, spans, radarRows, keywords, live }]
- * @param {object} [p.engine]       { floor, maxPerGame } — the auto-farm's shelf floor and base cap
+ *                                     radar, value, valueBasis, gameCap, stock, act, dud, probing,
+ *                                     campaignStartAt, old:{alloc,sales,research,error} }]
+ * @param {Array}  p.noclaim        [{ snapRow, altRow, entries, spans, radarRows, keywords, live }] —
+ *                                   snapRow the feeder's live rule, altRow the same snapshot under the
+ *                                   other burst-guard setting
+ * Cold probes are sized by coldProbeSizeFor(cfg, engine.floor).
+ * @param {object} [p.engine]       { floor, maxPerGame, probes } — the auto-farm's shelf floor, base
+ *                                   cap and probe tasks in flight (its budget's count; null unread)
  * @param {Function} [p.demandRates]
+ * @param {boolean} [p.burstGuardLive] autoFarm.noclaimBurstGuard: the feeder's snapshot is v2g, not v2
  */
-function buildRun({ now, cfg, sizing, probeSize = 15, claim = [], noclaim = [], engine = {}, demandRates = null }) {
+function buildRun({ now, cfg, sizing, probeSize = 15, claim = [], noclaim = [], engine = {}, demandRates = null, burstGuardLive = false }) {
   const rows = [];
   const floor = Math.max(0, Math.floor(num(engine.floor)));
-  for (const g of claim) {
+  // 1. every game's own verdict
+  const verdicts = claim.map((g) => {
     const entries = g.entries || [];
     const ctx = { spans: g.spans || null, demandRates };
     const est = allEstimates(entries, now, ctx);
     const own = est[cfg.estimatorClaim] || 0;
     const market = marketView(g.radar || null, entries, now);
-    const evidence = {
-      sold135: entries.some((e) => e.t > now - HISTORY_DAYS * DAY && e.t <= now),
-      listed135: coveredDays(g.spans || [], now - HISTORY_DAYS * DAY, now) > 0,
-    };
-    const br = claimVerdict({ own, market, value: g.value, valueBasis: g.valueBasis, cfg, sizing, gameCap: g.gameCap, probeSize, floor, evidence });
+    // Our own sales and listings INSIDE the lookback only (review 2): what is older is not evidence here.
+    const sales135 = countIn(entries, now, HISTORY_DAYS);
+    const listedDays = coveredDays(g.spans || [], now - HISTORY_DAYS * DAY, now);
+    const evidence = { sold135: sales135 > 0, sales135, listed135: listedDays > 0, listedDays };
+    // A pack without `dud` was not checked: null (only matters while probeColdStart is on).
+    const dud = g.dud === undefined ? null : g.dud;
+    const rivals = rivalSellersOf(g.old && g.old.research, g.radar || null);
+    const br = claimVerdict({ own, market, value: g.value, valueBasis: g.valueBasis, cfg, sizing, gameCap: g.gameCap, probeSize, floor, evidence, live: !!g.live, dud, rivals });
+    return { g, est, market, br };
+  });
+  // 2. the probe budget, which spans games
+  applyProbeBudget(verdicts, { max: cfg.probeMaxGames, engineProbes: engine.probes });
+  // 3. the rows, beside today's verdict
+  for (const { g, est, market, br } of verdicts) {
     const old = oldClaim(g.old && g.old.alloc, g.old && g.old.sales, {
       floor,
       maxPerGame: engine.maxPerGame,
@@ -536,7 +889,21 @@ function buildRun({ now, cfg, sizing, probeSize = 15, claim = [], noclaim = [], 
       hl: g.hoursLeft == null ? null : round1(g.hoursLeft),
       ro: !!g.reuseOnly,
       old,
-      br: { c: br.c, t: br.t, td: br.td, w: br.w, b: br.b, own: br.own, mp: br.mp, mt: br.mt, sh: br.sh, v: br.v, u: br.u },
+      br: {
+        c: br.c,
+        t: br.t,
+        td: br.td,
+        w: br.w,
+        b: br.b,
+        own: br.own,
+        mp: br.mp,
+        mt: br.mt,
+        sh: br.sh,
+        v: br.v,
+        u: br.u,
+        ...(br.dud ? { dud: br.dud } : {}),
+        ...(br.held ? { held: br.held } : {}),
+      },
       mk: market ? { rw: market.rivalPerWeek, ru: market.rivalUnits, rs: market.rivalSellers, ow: market.ourWatched, pm: market.realisedMedian, tts: market.medianTtsHours } : null,
       est,
       stk: g.stock ? { on: num(g.stock.onHand), fl: num(g.stock.inFlight) } : null,
@@ -546,7 +913,7 @@ function buildRun({ now, cfg, sizing, probeSize = 15, claim = [], noclaim = [], 
     });
   }
   for (const n of noclaim) {
-    const v = noclaimVerdict({ snapRow: n.snapRow, entries: n.entries, now, cfg, demandRates, spans: n.spans });
+    const v = noclaimVerdict({ snapRow: n.snapRow, altRow: n.altRow || null, entries: n.entries, now, cfg, demandRates, spans: n.spans, guardLive: !!burstGuardLive });
     const m = bucketMarket(n.radarRows, n.snapRow.key, n.keywords || [n.snapRow.key]);
     rows.push({
       k: n.snapRow.key,
@@ -572,8 +939,33 @@ function summarize(rows) {
   const blank = () => Object.fromEntries(DIFFS.map((d) => [d, 0]));
   // Account totals compare like with like: only live games where BOTH sides have a verdict. A game
   // the brain has no evidence for is not a "0" — today's logic decides it alone, counted apart.
+  // Cold probes (new drops, model v2) are verdicts and are compared; they are also counted apart,
+  // with what today's logic asks for the same games, for the heartbeat's "cold probes N (old asks M)",
+  // and so is every new drop a gate held back: a dud, a tested market (rivals list it, it does not
+  // sell), a market nobody counted, a full probe budget.
   const s = {
-    claim: { games: 0, live: 0, byDiff: blank(), byDiffLive: blank(), byClass: {}, oldTargetLive: 0, brainTargetLive: 0, comparedLive: 0, unknownLive: 0, oldTargetUnknownLive: 0 },
+    claim: {
+      games: 0,
+      live: 0,
+      byDiff: blank(),
+      byDiffLive: blank(),
+      byClass: {},
+      oldTargetLive: 0,
+      brainTargetLive: 0,
+      comparedLive: 0,
+      unknownLive: 0,
+      oldTargetUnknownLive: 0,
+      coldProbes: 0,
+      coldTarget: 0,
+      oldTargetCold: 0,
+      coldDuds: 0,
+      coldHeldTested: 0,
+      coldHeldUnknown: 0,
+      coldHeldBudget: 0,
+      returningProbes: 0,
+      returningTarget: 0,
+      oldTargetReturning: 0,
+    },
     noclaim: { buckets: 0, byDiff: blank(), oldTarget: 0, brainTarget: 0 },
   };
   for (const r of rows) {
@@ -591,6 +983,23 @@ function summarize(rows) {
           s.claim.comparedLive++;
           s.claim.oldTargetLive += acts(r.old.c) ? num(r.old.t) : 0;
           s.claim.brainTargetLive += acts(r.br.c) ? num(r.br.t) : 0;
+        }
+        if (r.br.c === "probe" && r.br.b === "cold") {
+          s.claim.coldProbes++;
+          s.claim.coldTarget += num(r.br.t);
+          s.claim.oldTargetCold += acts(r.old.c) ? num(r.old.t) : 0;
+        } else if (r.br.c === "probe" && r.br.b === "returning") {
+          s.claim.returningProbes++;
+          s.claim.returningTarget += num(r.br.t);
+          s.claim.oldTargetReturning += acts(r.old.c) ? num(r.old.t) : 0;
+        } else if (r.br.dud) {
+          s.claim.coldDuds++;
+        } else if (r.br.held === "tested") {
+          s.claim.coldHeldTested++;
+        } else if (r.br.held === "unknown") {
+          s.claim.coldHeldUnknown++;
+        } else if (r.br.held === "budget") {
+          s.claim.coldHeldBudget++;
         }
       }
     } else {
@@ -647,33 +1056,69 @@ function finishScore(s) {
 // (Not applied to the no-claim farm: its Eldorado set offers stay listed while covering 0 accounts.)
 const IN_STOCK_DAYS = 6;
 
-function finishAll(by) {
-  const out = {};
-  for (const [farm, m] of Object.entries(by)) out[farm] = Object.fromEntries(Object.entries(m).map(([id, s]) => [id, finishScore(s)]));
-  return out;
+// ONE admission rule for the backtest and the forward test (review, 2026-10-03): a game-week is
+// scored when it sold, or when ANY estimator forecast a sale for it. All-zero game-weeks are right for
+// every estimator and would only dilute the error, but a week one estimator forecast sales for and
+// none came is exactly the miss that must count: the backtest used to admit a week only when the game
+// had sold in the 45 days before it — avg45's own horizon — which hid every sba/tsb false alarm 46–91
+// days after a game's last sale. Every estimator is scored on the admitted rows it has a forecast
+// for. A row that carries no number for it — logged before the estimator existed, or null because its
+// input failed that run (a v2g snapshot that withheld itself, an errored engine verdict) — is
+// MISSING, never a forecast of 0 (review 2, 2026-10-03: a failed v2g read as "forecast 0" and was
+// still ranked). An estimator missing on any admitted row is flagged `partial` — "not enough
+// history yet" — and is never ranked (bestOf): only estimators scored on the very same rows compete.
+//
+// The longest look-back of any estimator (sba/tsb's 13 weeks): a game with no sale inside it before
+// a week, and none during it, forecasts 0 everywhere, so the backtest skips it without computing.
+const LOOKBACK_DAYS = Math.max(45, INTERMITTENT_WEEKS * 7);
+
+// The estimators scored for a farm: every current one, plus today's own reading (`engine`, claim
+// farm) where it was logged — it cannot be replayed, so the backtest has no `engine`.
+const scoredIds = (farm, withEngine) => (withEngine && farm === "claim" ? ESTIMATORS.concat("engine") : ESTIMATORS);
+
+const forecastsSale = (forecasts) => Object.values(forecasts).some((v) => num(v) > 0);
+
+// A forecast this row actually carries: a finite number. Anything else is missing.
+const forecastOf = (forecasts, id) => {
+  const v = forecasts[id];
+  return v === null || v === undefined || v === "" || !Number.isFinite(Number(v)) ? null : Number(v);
+};
+
+function admitRow(by, farm, forecasts, actual, ids) {
+  const f = by[farm] || (by[farm] = { rows: 0, ids, s: {} });
+  f.rows++;
+  for (const id of ids) {
+    const v = forecastOf(forecasts, id);
+    if (v === null) continue; // missing on this row: the estimator becomes partial, never a 0
+    if (!f.s[id]) f.s[id] = newScore();
+    addScore(f.s[id], v, actual);
+  }
 }
 
-function addAll(by, farm, forecasts, actual) {
-  if (!by[farm]) by[farm] = {};
-  for (const [id, f] of Object.entries(forecasts)) {
-    if (f == null) continue;
-    if (!by[farm][id]) by[farm][id] = newScore();
-    addScore(by[farm][id], num(f), actual);
+function finishAll(by) {
+  const out = {};
+  for (const [farm, f] of Object.entries(by)) {
+    out[farm] = {};
+    for (const id of f.ids) {
+      const s = finishScore(f.s[id] || newScore());
+      if (s.n < f.rows) s.partial = true;
+      out[farm][id] = s;
+    }
   }
+  return out;
 }
 
 const stockedWeek = (farm, spans, from, to) => farm === "claim" && !!spans && spans.length > 0 && coveredDays(spans, from, to) >= IN_STOCK_DAYS;
 
 /**
  * Replay the last `weeks` weeks: at each week's start every estimator forecasts the next 7 days
- * from the sales dated before it; truth is the sales dated inside it. A game counts in a week only
- * when it sold something in the 45 days before or the 7 days of it (all-zero games are trivially
- * right for every estimator and would only dilute the error).
+ * from the sales dated before it; truth is the sales dated inside it. A game-week is scored when it
+ * sold or any estimator forecast a sale (admitRow).
  * @param {Array} games [{ key, farm, entries, spans }]
  * @returns {{ weeks, scores, best, scoresInStock, bestInStock }}
  */
 function backtest({ games = [], now, weeks = 6, demandRates = null }) {
-  const by = {}; // farm -> estimator -> score
+  const by = {}; // farm -> rows + estimator -> score
   const byStocked = {};
   const perWeek = [];
   for (let k = weeks; k >= 1; k--) {
@@ -683,16 +1128,16 @@ function backtest({ games = [], now, weeks = 6, demandRates = null }) {
     for (const g of games) {
       const entries = g.entries || [];
       const actual = actualIn(entries, T, end);
-      const before = actualIn(entries, T - 45 * DAY, T);
-      if (!actual && !before) continue;
+      if (!actual && !entries.some((e) => e.t > T - LOOKBACK_DAYS * DAY && e.t <= T)) continue;
+      const est = allEstimates(entries, T, { spans: g.spans || null, demandRates });
+      if (!actual && !forecastsSale(est)) continue;
       wk.games++;
       wk.actual += actual;
-      const est = allEstimates(entries, T, { spans: g.spans || null, demandRates });
       const farm = g.farm || "claim";
-      addAll(by, farm, est, actual);
+      admitRow(by, farm, est, actual, scoredIds(farm, false));
       if (stockedWeek(farm, g.spans, T, end)) {
         wk.inStock++;
-        addAll(byStocked, farm, est, actual);
+        admitRow(byStocked, farm, est, actual, scoredIds(farm, false));
       }
     }
     perWeek.push(wk);
@@ -703,7 +1148,9 @@ function backtest({ games = [], now, weeks = 6, demandRates = null }) {
 }
 
 /**
- * Score logged forecasts once their week is over.
+ * Score logged forecasts once their week is over, admitted and compared exactly as the backtest
+ * (admitRow). Today's engine reading is scored beside the estimators on the claim farm; an errored
+ * verdict has no reading — missing for that row, like any failed estimate.
  * @param {Array} samples [{ at, rows }] — one logged run per day
  * @param {Function} entriesFor (farm, key) -> entries, the evidence as known NOW
  * @param {Function} [spansFor] (farm, key) -> listing spans, for the in-stock split
@@ -722,14 +1169,16 @@ function forwardScores({ samples = [], entriesFor, spansFor = () => null, now })
     }
     scored++;
     for (const r of run.rows || []) {
+      // a no-claim row logged without estimates (its evidence was unreadable) has nothing to score
+      if (!r.est || typeof r.est !== "object") continue;
       const entries = entriesFor(r.f, r.k);
       if (!entries) continue;
       const actual = actualIn(entries, T, T + 7 * DAY);
-      const forecasts = { ...(r.est || {}) };
-      if (r.f === "claim" && r.old && r.old.w != null && r.old.c !== "error") forecasts.engine = num(r.old.w);
-      if (!actual && !Object.values(forecasts).some((v) => num(v) > 0)) continue;
-      addAll(by, r.f, forecasts, actual);
-      if (stockedWeek(r.f, spansFor(r.f, r.k), T, T + 7 * DAY)) addAll(byStocked, r.f, forecasts, actual);
+      const forecasts = { ...r.est };
+      if (r.f === "claim") forecasts.engine = r.old && r.old.c !== "error" ? r.old.w : null;
+      if (!actual && !forecastsSale(forecasts)) continue;
+      admitRow(by, r.f, forecasts, actual, scoredIds(r.f, true));
+      if (stockedWeek(r.f, spansFor(r.f, r.k), T, T + 7 * DAY)) admitRow(byStocked, r.f, forecasts, actual, scoredIds(r.f, true));
     }
   }
   const scores = finishAll(by);
@@ -737,13 +1186,15 @@ function forwardScores({ samples = [], entriesFor, spansFor = () => null, now })
   return { runsScored: scored, runsWaiting: waiting, scores, best: bestOf(scores), scoresInStock, bestInStock: bestOf(scoresInStock) };
 }
 
-// The estimator with the lowest RMSE per farm (ties: the smaller |bias|). See newScore for why not MAE.
+// The estimator with the lowest RMSE per farm (ties: the smaller |bias|), among those scored on
+// every admitted row — a `partial` one (not enough history yet) is never ranked. See newScore for
+// why not MAE.
 function bestOf(scores) {
   const best = {};
   for (const [farm, m] of Object.entries(scores || {})) {
     let pick = null;
     for (const [id, s] of Object.entries(m)) {
-      if (!s.n || s.rmse == null) continue;
+      if (!s.n || s.rmse == null || s.partial) continue;
       if (!pick || s.rmse < pick.rmse || (s.rmse === pick.rmse && Math.abs(s.bias) < Math.abs(pick.bias))) pick = { id, rmse: s.rmse, mae: s.mae, bias: s.bias };
     }
     if (pick) best[farm] = pick;
@@ -784,6 +1235,8 @@ module.exports = {
   HISTORY_DAYS,
   SHELF_MARKETS,
   WATCHED_MARKETS,
+  BURST_MARKETS,
+  isBurstSale,
   ESTIMATORS,
   DEFAULTS,
   DIFFS,
@@ -791,12 +1244,25 @@ module.exports = {
   IN_STOCK_DAYS,
   MIN_INTERVAL_MIN,
   RIVAL_FEE_SHARE,
+  INTERMITTENT_WEEKS,
+  SBA_ALPHA,
+  TSB_ALPHA,
+  TSB_BETA,
   DAY,
+  LOOKBACK_DAYS,
   isOn,
   readConfig,
+  coldProbeSizeFor,
+  rivalSellersOf,
+  applyProbeBudget,
+  probeCooldownDaysOf,
   listingSpans,
   coveredDays,
+  quietLow,
   countIn,
+  weeklyCounts,
+  sbaRate,
+  tsbRate,
   estimate,
   allEstimates,
   v2Rates,

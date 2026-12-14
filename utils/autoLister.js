@@ -19,6 +19,7 @@ const {
   GF_CLAIM_TAG,
   gameflipCodeHeldLogins,
   noteIfCodeRefused,
+  STUCK_ALERT_AT_ATTEMPT,
 } = require("./gameflipFulfiller");
 const {
   digisellerDeliveryCode,
@@ -59,6 +60,9 @@ const { buildSetGridImage } = require("./setImage");
 // normalised identically and the holdings gate can match them (no circular
 // require — twitchInventory does not require autoLister).
 const { itemKeyFor } = require("./twitchInventory");
+// The one rule for "can a viewer earn this drop by watching" — the same one
+// that decides whether a campaign is worth farming at all.
+const { isWatchableDrop } = require("./campaignFarmability");
 const accountState = require("./twitchAccountState");
 
 const fsp = require("fs/promises");
@@ -84,6 +88,48 @@ function platiOffReason(af) {
   if (!af.platiCategoryId) return "no Plati category id in auto-farm settings";
   if (af.platiEnabled === false) return "Plati is switched off in auto-farm settings";
   return "Plati seller account is blocked — nothing is listed there";
+}
+
+// ---- Games the owner keeps out of the auto-lister ----
+// autoFarm.autoListSkipGames, empty by default. A game on it gets nothing NEW
+// from this file: no listing for a freshly farmed bundle, no stacked or event
+// bundle, no extra share on a market it is missing, no stock top-up. What is
+// already listed is left exactly as it is — it sells, expires or is taken down
+// like any other listing.
+//
+// It is the whole auto-lister and not "Gameflip only" on purpose. Gameflip is
+// the market every auto-listing is built on: its listing id is what
+// `task.listing.externalId` holds, that id being set is what "listed" means to
+// the farmer, the lane engine and the Auto-farm tab, and it is where stock that
+// finishes farming later goes (the relist chain, the refill, the post-event
+// release). A bundle listed everywhere BUT Gameflip was built and reviewed on
+// 2026-10-14: nothing could be sold twice, but accounts that completed the
+// bundle after the first publish were never listed anywhere.
+//
+// Exact normalised label, the way reuseOnlyGames matches: a substring test
+// would let "Rust" take "Rustler".
+//
+// "*" on the list is every game, including one first farmed after the list was
+// written — the owner's pause of the whole auto-lister. Added 2026-10-15, when
+// every listing came off Gameflip while its Game Accounts approval is asked
+// for: the names alone left out the one or two new games the farm picks up a
+// day, and each of those would have opened a fresh Gameflip listing.
+function autoListSkippedFor(game, af) {
+  const list = af && af.autoListSkipGames;
+  if (!Array.isArray(list) || !list.length) return false;
+  if (list.some((x) => typeof x === "string" && x.trim() === "*")) return true;
+  const g = settings.normGameName(game);
+  if (!g) return false;
+  return list.some((x) => settings.normGameName(x) === g);
+}
+
+// What such a task shows where a listing error would be.
+function autoListSkipNote(game) {
+  return (
+    "not listed: " +
+    game +
+    " is kept out of the auto-lister (autoFarm.autoListSkipGames)"
+  );
 }
 
 /* --------------------------- campaign details --------------------------- */
@@ -131,15 +177,32 @@ function looksLikeTitlePlaceholder(name, { game, campaignName, hasImage = false 
 // BEFORE filtering, so the caller can tell "campaign resolved but every benefit
 // was a placeholder" (don't publish) apart from "campaign didn't resolve at
 // all" (try another token).
+//
+// Only drops a viewer can earn by WATCHING become items. A drop with
+// requiredSubs > 0 goes to paying subscribers alone and the bots drop it from
+// their own list, so no farmed account ever holds it — and a bundle that asks
+// for it is one no account can complete. Every campaign that mixed the two
+// kinds was farmed and never listed: PAYDAY 3 (three watch drops + "Dallas"
+// for a sub) had 18 accounts holding all three earnable items and a listing
+// that waited on the fourth for two weeks. `subOnlyBenefits` counts what was
+// left out for that reason (it is part of rawBenefits), so the caller can say
+// "every drop here needs a subscription" instead of "only a title". An item a
+// watch drop ALSO gives stays: it is earnable through that drop.
 function resolveCampaignItems(camp, { game, campaignName }) {
   const items = [];
   const seen = new Set();
   let rawBenefits = 0;
+  let subOnlyBenefits = 0;
   for (const d of (camp && camp.timeBasedDrops) || []) {
+    const subOnly = !isWatchableDrop(d);
     for (const e of d.benefitEdges || []) {
       const b = e && e.benefit;
       if (!b || !b.name) continue;
       rawBenefits++;
+      if (subOnly) {
+        subOnlyBenefits++;
+        continue;
+      }
       const hasImage = !!String((b && b.imageAssetURL) || "").trim();
       if (looksLikeTitlePlaceholder(b.name, { game, campaignName, hasImage }))
         continue;
@@ -171,13 +234,48 @@ function resolveCampaignItems(camp, { game, campaignName }) {
       });
     }
   }
-  return { items, rawBenefits };
+  return { items, rawBenefits, subOnlyBenefits };
+}
+
+// A campaign whose EVERY drop needs a paid subscription has nothing to list,
+// and that is the campaign's own definition: the same from any token, on any
+// day. So the answer is kept and Twitch is not asked again on each sweep —
+// such a task is swept every tick for as long as it stays active.
+const SUB_ONLY_CAMPAIGN = "sub_only_campaign";
+const SUB_ONLY_TTL_MS = 6 * 60 * 60 * 1000;
+const subOnlyCampaigns = new Map(); // campaignId -> ms
+
+function subOnlyCampaignError(campaignId, game, campaignName) {
+  const e = new Error(
+    "Campaign " +
+      campaignId +
+      " (" +
+      (campaignName || game) +
+      ") has only subscriber-only drops — nothing a farmed account can earn. " +
+      "Not publishing.",
+  );
+  e.code = SUB_ONLY_CAMPAIGN;
+  return e;
 }
 
 // Borrow a healthy bot-account token (same trick campaignWatcher uses) to ask
 // Twitch what items this campaign actually gives, before anything is farmed.
 // Refuses to return a set built only from a title placeholder (the AC bug).
+//
+// The items are the EARNABLE ones (see resolveCampaignItems). A campaign with
+// none — every drop subscriber-only — throws an error coded SUB_ONLY_CAMPAIGN:
+// nothing is listed and no pre-order is stamped for it, and the reason is the
+// error's own text rather than "waiting for an account to hold the full
+// bundle" (the legacy sweep records it as the task's listing error; a lane
+// reports it as the task's verify note).
 async function campaignItems(campaignId, game, campaignName) {
+  const knownSubOnly = subOnlyCampaigns.get(String(campaignId));
+  if (knownSubOnly) {
+    if (Date.now() - knownSubOnly < SUB_ONLY_TTL_MS) {
+      throw subOnlyCampaignError(campaignId, game, campaignName);
+    }
+    subOnlyCampaigns.delete(String(campaignId));
+  }
   const { fetchCampaignDetails } = require("./twitchInventory");
   // fetchCampaignDetails is integrity-gated: a token whose last scan failed
   // integrity will throw "Campaign details unavailable". So prefer known-good
@@ -210,14 +308,20 @@ async function campaignItems(campaignId, game, campaignName) {
   }
   let lastErr = null;
   let sawPlaceholderOnly = false;
+  let subOnly = false;
   for (const acc of ordered) {
     try {
       const camp = await fetchCampaignDetails(acc.clientSecret, campaignId);
-      const { items, rawBenefits } = resolveCampaignItems(camp, {
-        game,
-        campaignName,
-      });
+      const { items, rawBenefits, subOnlyBenefits } = resolveCampaignItems(
+        camp,
+        { game, campaignName },
+      );
       if (items.length) return items;
+      // Every drop needs a subscription. No other token will say otherwise.
+      if (rawBenefits > 0 && subOnlyBenefits === rawBenefits) {
+        subOnly = true;
+        break;
+      }
       // The campaign resolved, but every benefit it returned was a title
       // placeholder (or there were none). There is nothing real to sell here —
       // probing another token won't change that, and publishing would create
@@ -226,6 +330,10 @@ async function campaignItems(campaignId, game, campaignName) {
     } catch (e) {
       lastErr = e;
     }
+  }
+  if (subOnly) {
+    subOnlyCampaigns.set(String(campaignId), Date.now());
+    throw subOnlyCampaignError(campaignId, game, campaignName);
   }
   if (sawPlaceholderOnly) {
     throw new Error(
@@ -654,12 +762,22 @@ async function pickDeliveryAccounts(task, max, items) {
   const twins = require("./accountTwins");
   const keys = [...new Set((items || []).map((i) => i && i.itemKey).filter(Boolean))];
   const gone = await twins.goneKeysFor(verified.map((a) => a.login), keys);
+  // One sale per game per account (utils/soldGameGuard.js). A SOLD row is not
+  // an active listing, so `used` above lets an account through the moment its
+  // last listing sells. Its other sets of the same game then read as free,
+  // although the buyer's game link takes those drops too. One account went on
+  // ZeusX six minutes after Gameflip delivered it for another MCOC set.
+  const sameGame = await require("./soldGameGuard").sameGameTakenAccounts(
+    verified.map((a) => a.accountId),
+    { items },
+  );
   const out = [];
   for (const acc of twins.onePerLogin(verified)) {
     if (out.length >= max) break;
     if (used.has(String(acc.login).toLowerCase())) continue;
     if (rented.has(String(acc.accountId))) continue;
     if (twins.hitsAny(gone.get(twins.loginKey(acc.login)), keys)) continue;
+    if (sameGame.has(String(acc.accountId))) continue;
     out.push(acc);
   }
   return out;
@@ -1013,6 +1131,25 @@ async function publishZeusxShare({
   };
 }
 
+// Eldorado bans a second offer for an item already listed, and two drop sets
+// with the same items render the same title — 11 such copies were on sale on
+// 2026-10-17. Compared without case, spacing or punctuation, so "3,000
+// Credits" and "3000 Credits" are the same title too.
+function eldoradoTitleKey(title) {
+  return String(title || "").toLowerCase().replace(/[^a-z0-9]+/g, "");
+}
+
+// The active Eldorado row (ours or the owner's) already selling this title.
+async function eldoradoSameTitleOnSale(title) {
+  const key = eldoradoTitleKey(title);
+  if (!key) return null;
+  const rows = await MarketplaceListing.find(
+    { marketplace: "eldorado", status: "active" },
+    { externalId: 1, title: 1 },
+  ).lean();
+  return rows.find((r) => eldoradoTitleKey(r.title) === key) || null;
+}
+
 // Eldorado share. One offer whose QUANTITY is the number of reserved accounts
 // — Eldorado's Twitch Drops category is multi-stock, so unlike ZeusX we do not
 // need a listing per account. The reserved accounts ride along as the row's
@@ -1034,6 +1171,14 @@ async function publishEldoradoShare({
     throw new Error(
       game + " is a no-claim game — sellable only from the unclaimed farm, " +
         "not the auto-farm's claimed archive",
+    );
+  }
+  // Before anything is reserved, so the accounts stay free for other markets.
+  const twin = await eldoradoSameTitleOnSale(title);
+  if (twin) {
+    throw new Error(
+      "same title already on sale on Eldorado (offer " + twin.externalId +
+        ") — a second offer for the same item breaks Eldorado's rules",
     );
   }
   accounts = await reserveAccountsForPublish(accounts, set, ELD_CLAIM_TAG);
@@ -1089,6 +1234,22 @@ async function publishEldoradoShare({
 // account is already paying for one such guess, with nine Rainbow Six Siege
 // bundles filed under "Rainbow Six Mobile" where no drops buyer will ever see
 // them.
+// Why a bundle gets no G2G share, or "" when it may have one. A game can carry
+// a minimum size there (autoFarm.g2gMinItems, owner 2026-10-13): G2G's buyers
+// of Rocket League, Marvel Rivals and Tarkov drops are offered 25-160 item
+// accounts at the price of our fresh 2-5 item set, so a share there only keeps
+// its accounts reserved away from the markets that do sell them. The count is
+// the one the title shows ("(3 Items)").
+function g2gBundleTooSmall(game, items) {
+  const min = settings.g2gMinItemsFor(game);
+  const n = (items || []).length;
+  if (!(min > 0) || n >= min) return "";
+  return (
+    "under G2G's minimum of " + min + " items for " + game +
+    " (this bundle has " + n + ")"
+  );
+}
+
 async function publishG2gShare({
   set,
   title,
@@ -1307,6 +1468,9 @@ async function eldoradoShareMissing(L) {
 // accounts not attached to any active listing. Title/description/price come
 // from the stored Gameflip listing row so all markets stay identical.
 async function retryMissingSecondaries(task) {
+  // A share on a market the task is missing is a NEW listing: none for a game
+  // kept out of the auto-lister.
+  if (autoListSkippedFor(task.game, settings.getAutoFarm())) return null;
   const L = task.listing || {};
   // A Plati share is only "missing" while Plati can take new stock: switched
   // off or blocked, every task would otherwise look incomplete and retry it
@@ -1376,7 +1540,14 @@ async function retryMissingSecondaries(task) {
       !!(await mp.zeusxResolveCategory(task.game).catch(() => null));
     if (mapped) targets.push("zeusx");
   }
-  if (g2gMissing && af.g2gAuto && brandForGame(task.game)) targets.push("g2g");
+  if (
+    g2gMissing &&
+    af.g2gAuto &&
+    brandForGame(task.game) &&
+    !g2gBundleTooSmall(task.game, set.items || [])
+  ) {
+    targets.push("g2g");
+  }
   if (eldoradoMissing) targets.push("eldorado");
   if (!targets.length) return null;
 
@@ -1601,6 +1772,10 @@ async function listingIsLive(marketplace, externalId) {
 async function refillMarkets(task, { perMarketStock = 3 } = {}) {
   const L = task.listing || {};
   if (!L.externalId) return null; // not listed yet — nothing to refill
+  // No top-up for a game kept out of the auto-lister — and above all no
+  // "target raised": running out of spare accounts must not make the farmer
+  // farm MORE of a game the owner has stopped listing.
+  if (autoListSkippedFor(task.game, settings.getAutoFarm())) return null;
   const actions = [];
   const per = Math.max(1, Number(perMarketStock) || 3);
 
@@ -1819,6 +1994,20 @@ async function listActivatedTask(taskId, { dryRun = false } = {}) {
     task.wouldList = undefined;
     await task.save();
   }
+  // The owner keeps this game out of the auto-lister. Before anything is read
+  // from Twitch, picked or reserved: nothing is published on any market and the
+  // accounts stay in stock. The task says why — written once, not on every
+  // sweep (this runs each tick for as long as the task is unlisted).
+  if (autoListSkippedFor(task.game, settings.getAutoFarm())) {
+    const note = autoListSkipNote(task.game);
+    if (!dryRun && !(task.listing && task.listing.error === note)) {
+      task.listing = task.listing || {};
+      task.listing.error = note;
+      task.wouldList = undefined;
+      await task.save();
+    }
+    return { skipped: "game is kept out of the auto-lister", waiting: true };
+  }
   const items = await campaignItems(
     task.campaignId,
     task.game,
@@ -1947,7 +2136,11 @@ async function listActivatedTask(taskId, { dryRun = false } = {}) {
   // under the game's own brand and there is no catch-all bucket, so a game
   // with no hand-checked brand must never take a share of the accounts —
   // it would burn them on a publish that is guaranteed to throw.
-  const g2gEnabled = !!af.g2gAuto && !!brandForGame(task.game);
+  // ...and a game can have a minimum bundle size there (autoFarm.g2gMinItems):
+  // a bundle under it takes no share, so its accounts go to the other markets.
+  const g2gTooSmall = g2gBundleTooSmall(task.game, items);
+  const g2gEnabled =
+    !!af.g2gAuto && !!brandForGame(task.game) && !g2gTooSmall;
   const marketOrder = ["gameflip"];
   if (platiEnabled) marketOrder.push("plati");
   if (ggselCategoryId && ggselTakesNewStock(af)) marketOrder.push("ggsel");
@@ -2201,6 +2394,8 @@ async function listActivatedTask(taskId, { dryRun = false } = {}) {
       }
     } else if (!af.g2gAuto) {
       g2g.error = "G2G auto-listing is switched off";
+    } else if (g2gTooSmall) {
+      g2g.error = g2gTooSmall;
     } else if (!g2gEnabled) {
       g2g.error = "no G2G brand for " + task.game;
     } else {
@@ -2523,6 +2718,11 @@ async function listEventBundle(task, { dryRun = false, plan = null } = {}) {
 }
 
 async function publishEventBundleFor(task, plan, dryRun) {
+  // No new bundle for a game kept out of the auto-lister; this is also the
+  // door the event-bundle sweep comes through.
+  if (autoListSkippedFor(task.game, settings.getAutoFarm())) {
+    return { skipped: "game is kept out of the auto-lister" };
+  }
   // The bundle has to be strictly bigger than what this event ALREADY sells,
   // or it is the same listing published twice.
   //
@@ -2730,6 +2930,11 @@ async function listStackedBundle(taskId, { dryRun = false } = {}) {
   // The solo listing goes first — it anchors the current event's stock split.
   if (!task.listing || !task.listing.externalId) {
     return { skipped: "no solo listing yet" };
+  }
+  // No new bundle for a game kept out of the auto-lister, even when its solo
+  // listing went up before the game joined the list.
+  if (autoListSkippedFor(task.game, settings.getAutoFarm())) {
+    return { skipped: "game is kept out of the auto-lister" };
   }
 
   // Event bundles come first. A game's campaigns are WAVES of an event, and
@@ -3132,9 +3337,15 @@ function chooseStackItems(current, stacked, holderCount) {
 // selling for.
 // How long a Gameflip relist may still be "pending" before the post-event markup
 // stops waiting for it. Long enough for a chain to republish (the fulfiller
-// retries on a 60s tick with backoff), short enough that a chain which never
-// relists cannot hold a task in the retry queue indefinitely.
+// retries on a 60s tick with backoff), short enough that a chain which is not
+// being retried at all cannot hold a task in the retry queue indefinitely. A
+// chain that IS being retried and keeps failing is bounded separately, by its
+// attempt count — see the deferral in onCampaignEnded.
 const POST_EVENT_RELIST_GRACE_MS = 24 * 60 * 60 * 1000;
+
+// Hard ceiling on a post-event price — the same model-failure backstop as
+// pricing.js `maxAbsoluteUsd`.
+const POST_EVENT_MAX_USD = 25;
 
 function postEventPrice(basePrice, { markup = POST_EVENT_MARKUP } = {}) {
   const base = Number(basePrice) > 0 ? Number(basePrice) : 1.0;
@@ -3208,6 +3419,20 @@ async function onCampaignEnded(taskId) {
   // the end, so a retry after a partial failure recomputes from the identical
   // base — marking up the live row's (already raised) price would compound.
   const price = postEventPrice(task.listing.price);
+  // Nothing here has ever sold above $4.50. A markup past the pricing engine's
+  // own backstop means the stored base is already wrong; refuse it before it is
+  // saved or pushed to Gameflip rather than publish it.
+  if (price > POST_EVENT_MAX_USD) {
+    throw new Error(
+      "post-event price $" +
+        price +
+        " is over the $" +
+        POST_EVENT_MAX_USD +
+        " ceiling — task price " +
+        task.listing.price +
+        " looks corrupt",
+    );
+  }
   const title = buildTitle({
     game: task.game,
     items,
@@ -3228,24 +3453,6 @@ async function onCampaignEnded(taskId) {
     postEvent: true,
     marketplace: "ggsel",
   });
-
-  // Persist the (possibly grown, possibly unchanged) items + the marked-up
-  // price. When the gate above kept `current`, this is an items no-op plus a
-  // price-only bump — the markup still applies to the already-backed bundle.
-  mySet.items = items;
-  mySet.price = price;
-  await mySet.save();
-
-  // Rebuild the cover from the stacked set so the Gameflip photo shows every
-  // item in the grown bundle, not the pre-stack picture with items missing.
-  // Best-effort: a failed image build falls back to the text/price-only reprice
-  // rather than blocking the markup. Temp file is cleaned up after the reprice.
-  let stackedImg = "";
-  try {
-    stackedImg = await buildSetGridImage(mySet);
-  } catch {
-    stackedImg = "";
-  }
 
   // Find the live Gameflip row by SET rather than by the id recorded on the
   // task: after the first sale the relist chain publishes a successor with a
@@ -3268,6 +3475,76 @@ async function onCampaignEnded(taskId) {
   // a later refactor could widen.
   const row = isAutoOwned(found) ? found : null;
   const heldBack = Math.max(0, Number(task.listing.heldBack) || 0);
+
+  // WAIT — and write NOTHING — while a relist is genuinely about to produce a row.
+  //
+  // "No ACTIVE row at this instant" is not the same as "no row will ever
+  // exist". A Gameflip chain mid-relist has a `sold` row still owing units, and
+  // a fresh listing lands moments later — marking the markup done in that window
+  // loses the whole +50% scarcity price permanently, because the retry queue
+  // will never look at the task again.
+  //
+  // So defer ONLY while a relist is genuinely pending, and only while it is
+  // RECENT and NOT STUCK. Those two bounds are what preserve the drain: a chain
+  // that never relists stops qualifying and the task leaves the queue exactly
+  // as it does today.
+  //
+  // Recency alone is not a bound. Every failed relist re-saves the sold row,
+  // and the fulfiller's backoff tops out at one retry per 12h — so a chain
+  // nothing can fulfil ("out of stock") keeps its updatedAt inside the 24h
+  // window for ever. The fulfiller already says when a chain has stopped being
+  // "about to land": STUCK_ALERT_AT_ATTEMPT consecutive misses, ~75 minutes.
+  //
+  // And the wait must come before every write below. It used to sit at the end
+  // and only withhold the postEvent flag, after the marked-up price had already
+  // been saved on the task and the set — so each retry marked up the price the
+  // previous retry had stored. One MARVEL Contest of Champions task whose chain
+  // was out of stock (19 failed relists) compounded x1.5 a tick, 465 times,
+  // from $1.75 to $1.5e82, and sent a Telegram notice for every one.
+  let relistPending = false;
+  if (!row) {
+    const owed = await MarketplaceListing.findOne(
+      {
+        set: mySet._id,
+        marketplace: "gameflip",
+        origin: "auto",
+        status: "sold",
+        qtyRemaining: { $gt: 0 },
+        updatedAt: {
+          $gte: new Date(Date.now() - POST_EVENT_RELIST_GRACE_MS),
+        },
+        // $not/$gte rather than $lt: a row from before the counter existed has
+        // no relistAttempts at all, and $lt would not match it.
+        relistAttempts: { $not: { $gte: STUCK_ALERT_AT_ATTEMPT } },
+      },
+      { _id: 1 },
+    )
+      .lean()
+      .catch(() => null);
+    relistPending = !!owed;
+  }
+  if (relistPending) {
+    return { skipped: "Gameflip relist pending — markup waits for the new row" };
+  }
+
+  // Persist the (possibly grown, possibly unchanged) items + the marked-up
+  // price. When the gate above kept `current`, this is an items no-op plus a
+  // price-only bump — the markup still applies to the already-backed bundle.
+  mySet.items = items;
+  mySet.price = price;
+  await mySet.save();
+
+  // Rebuild the cover from the stacked set so the Gameflip photo shows every
+  // item in the grown bundle, not the pre-stack picture with items missing.
+  // Best-effort: a failed image build falls back to the text/price-only reprice
+  // rather than blocking the markup. Temp file is cleaned up after the reprice.
+  let stackedImg = "";
+  try {
+    stackedImg = await buildSetGridImage(mySet);
+  } catch {
+    stackedImg = "";
+  }
+
   if (row) {
     try {
       await mp.gameflipReprice(row.externalId, {
@@ -3339,44 +3616,15 @@ async function onCampaignEnded(taskId) {
   task.listing.title = title;
   task.listing.price = price;
   task.listing.repricedAt = new Date();
-  // MARK IT DONE — unless a relist is genuinely about to produce a row.
+  // MARK IT DONE, in the same save as the marked-up price.
   //
   // Setting this even when no live row remains is DELIBERATE and must stay:
   // autoFarmer.repriceEndedTasks filters on exactly this flag, and the comment
   // there ("so this queue always drains rather than spinning on dead listings")
   // is the reason. Removing it would put the queue back to grinding on listings
-  // that will never exist again.
-  //
-  // But "no ACTIVE row at this instant" is not the same as "no row will ever
-  // exist". A Gameflip chain mid-relist has a `sold` row still owing units, and
-  // a fresh listing lands moments later — marking the markup done in that window
-  // loses the whole +50% scarcity price permanently, because the retry queue
-  // will never look at the task again.
-  //
-  // So defer ONLY while a relist is genuinely pending, and only while it is
-  // RECENT. The recency bound is what preserves the drain: a chain that never
-  // relists stops qualifying after POST_EVENT_RELIST_GRACE_MS and the task
-  // leaves the queue exactly as it does today.
-  let relistPending = false;
-  if (!row) {
-    const owed = await MarketplaceListing.findOne(
-      {
-        set: mySet._id,
-        marketplace: "gameflip",
-        origin: "auto",
-        status: "sold",
-        qtyRemaining: { $gt: 0 },
-        updatedAt: {
-          $gte: new Date(Date.now() - POST_EVENT_RELIST_GRACE_MS),
-        },
-      },
-      { _id: 1 },
-    )
-      .lean()
-      .catch(() => null);
-    relistPending = !!owed;
-  }
-  task.listing.postEvent = !relistPending;
+  // that will never exist again. The one case that must NOT be marked done — a
+  // relist still pending — returned above before anything was written.
+  task.listing.postEvent = true;
   if (row && heldBack > 0) {
     task.listing.qty = (Number(task.listing.qty) || 0) + heldBack;
     task.listing.heldBack = 0;
@@ -3400,8 +3648,11 @@ module.exports = {
   // Exported so the no-claim guard on each is testable without driving a whole
   // auto-farm task through the lister.
   publishEldoradoShare,
+  eldoradoTitleKey,
+  eldoradoSameTitleOnSale,
   publishPlayerAuctionsShare,
   publishG2gShare,
+  g2gBundleTooSmall,
   listActivatedTask,
   listStackedBundle,
   listEventBundle,
@@ -3417,6 +3668,9 @@ module.exports = {
   retryMissingSecondaries,
   eldoradoShareMissing,
   isAutoOwned,
+  // The owner's no-auto-listing list (autoFarm.autoListSkipGames).
+  autoListSkippedFor,
+  autoListSkipNote,
   // exported for tests
   dealShares,
   platiTakesNewStock,
@@ -3436,6 +3690,10 @@ module.exports = {
   looksLikeTitlePlaceholder,
   resolveCampaignItems,
   campaignItems,
+  // The code on the error campaignItems throws for a campaign whose every drop
+  // is subscriber-only, and the remembered verdicts (tests reset them).
+  SUB_ONLY_CAMPAIGN,
+  _subOnlyCampaigns: subOnlyCampaigns,
   filterVerifiedHolders,
   // Additive export for the lane engine's drop checker
   // (utils/farm2/steps/verify.js). It reuses THIS holdings gate rather than

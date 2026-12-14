@@ -131,6 +131,8 @@
     .head-actions button { flex:1; padding:11px 14px; }
   }
 </style>
+<!-- Phone menu's closed drawer; keep this last in <head>. -->
+<link rel="stylesheet" href="/admin-nav.css" />
 </head>
 
 <body>
@@ -230,7 +232,8 @@
           "</div>" +
           '<div class="basis">' + esc(m.basis) +
             (m.errors ? ' · <b style="color:var(--red)">' + m.errors + " live error" + (m.errors === 1 ? "" : "s") + "</b>" : "") +
-            (!m.errors && m.errorsHistorical
+            (m.held ? ' · <span style="opacity:.75">' + m.held + " held (paused/hidden on purpose)</span>" : "") +
+            (!m.errors && !m.held && m.errorsHistorical
               ? ' · <span style="opacity:.75">' + m.errorsHistorical + " past</span>"
               : "") +
             " · " + esc(ago(m.lastActivityAt)) +
@@ -276,7 +279,7 @@
         (idle.length
           ? '<div class="sub" style="margin-top:16px">No listings recorded: ' +
             esc(idle.map(function (m) { return m.market; }).join(", ")) +
-            ". Z2U is excluded from this console by design.</div>"
+            ".</div>"
           : "");
 
       Array.prototype.forEach.call(page.querySelectorAll(".mcard"), function (el) {
@@ -355,6 +358,16 @@
 
     function rowOrders(r) {
       var bad = r.state === "failed" || r.state === "cancelled";
+      // Each account's LIVE window from the ledger: when it ends, and whether
+      // it is really on a bot — what decides a close or an extension.
+      var chips = (r.live || []).map(function (a) {
+        var cls = !a.known ? "s-unknown" : a.ended ? "s-unknown" : a.onBot ? "s-ok" : "s-fail";
+        var txt = esc(a.login) + " · " +
+          (!a.known ? "no ledger row" : a.ended ? "window ended"
+            : (a.farmUntil ? "until " + esc(String(a.farmUntil).slice(0, 10)) : "open-ended") +
+              (a.onBot ? "" : " · OFF BOT"));
+        return '<span class="pill ' + cls + '">' + txt + "</span>";
+      }).join(" ");
       return '<div class="row"><div class="r1">' +
         '<span class="t">' + esc(r.offerTitle || r.game || r.orderId) + "</span>" +
         '<span class="amt"><span class="pill ' + (bad ? "s-fail" : r.state === "delivered" ? "s-ok" : "s-warn") + '">' + esc(r.state) + "</span></span></div>" +
@@ -363,19 +376,53 @@
         "<span>" + ((r.accounts || []).length) + " account(s)</span>" +
         (r.attempts > 1 ? "<span>" + r.attempts + " tries</span>" : "") +
         "<span>" + esc(when(r.createdAt)) + "</span></div>" +
+        (chips ? '<div class="r2">' + chips + "</div>" : "") +
         (r.lastError ? '<div class="err">' + esc(r.lastError) + "</div>" : "") +
+        (r.state !== "cancelled" && (r.accounts || []).length
+          ? '<div class="r2"><button class="closeorder" data-close="' + esc(r.orderId) + '">Close &amp; end windows</button></div>'
+          : "") +
         "</div>";
+    }
+
+    // Close a rent-farm order the buyer walked away from (refund, cancel, lost
+    // dispute): marks it cancelled and ends its accounts' windows, so the lapse
+    // sweep pulls them off the bot within ~5 min. A human decision (the order
+    // watch only pages), so it asks first.
+    async function closeOrder(orderId, btn) {
+      var reason = prompt(
+        "Close rent-farm order " + orderId + "?\n\nIts accounts stop farming within about 5 minutes " +
+          "(a login that was sold again under a newer order keeps farming for that order).\n\nReason:",
+        "refunded / cancelled by the buyer",
+      );
+      if (reason === null) return;
+      if (btn) btn.disabled = true;
+      try {
+        var r = await fetch("/renters/farm-orders/" + encodeURIComponent(orderId) + "/close", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json", Accept: "application/json" },
+          body: JSON.stringify({ reason: reason }),
+        });
+        var j = await r.json().catch(function () { return null; });
+        if (!r.ok || !j || j.success === false) throw new Error((j && j.message) || ("HTTP " + r.status));
+        alert(j.note || "Order closed.");
+        if (btn) btn.textContent = "Closed";
+      } catch (e) {
+        alert("Could not close it: " + e.message);
+        if (btn) btn.disabled = false;
+      }
     }
 
     function rowErrors(r) {
       // A dead row's error is history, not a job. Say which is which rather than
       // letting a delisted row look like something to go and fix.
-      var live = r.status === "active";
+      var live = r.status === "active" && !r.held;
+      var held = r.status === "active" && r.held;
       return '<div class="row"><div class="r1">' +
         '<span class="t">' + esc(r.title || r.externalId) + "</span>" +
         '<span class="amt">' + money(r.price) + "</span></div>" +
-        '<div class="r2"><span class="pill ' + (live ? "s-fail" : "s-unknown") + '">' +
-        (live ? "live" : esc(r.status)) + "</span>" +
+        '<div class="r2"><span class="pill ' + (live ? "s-fail" : held ? "s-warn" : "s-unknown") + '">' +
+        (live ? "live" : held ? "held" : esc(r.status)) + "</span>" +
         '<span class="mono">' + esc(r.externalId || "") + "</span>" +
         "<span>" + esc(when(r.updatedAt)) + "</span></div>" +
         '<div class="err"' + (live ? "" : ' style="opacity:.7"') + ">" + esc(r.lastError) + "</div></div>";
@@ -460,7 +507,9 @@
       // change and the pill does not.
       var pills =
         (r.enabled
-          ? '<span class="pill s-ok">buffer on</span>'
+          ? r.dryRun
+            ? '<span class="pill s-warn">buffer DRY RUN — publishes nothing</span>'
+            : '<span class="pill s-ok">buffer on</span>'
           : '<span class="pill s-fail">buffer OFF</span>') +
         (r.configured ? "" : '<span class="pill s-fail">no Gameflip API keys</span>') +
         (r.lastPassRan
@@ -762,6 +811,11 @@
         el.__bound = true;
         el.onclick = function () { openTrail(el.getAttribute("data-order")); };
       });
+      Array.prototype.forEach.call(document.querySelectorAll("button.closeorder"), function (el) {
+        if (el.__bound) return;
+        el.__bound = true;
+        el.onclick = function () { closeOrder(el.getAttribute("data-close"), el); };
+      });
     }
 
     async function renderMarket(market) {
@@ -783,7 +837,7 @@
           '<div class="kpi"><b>' + m.deliveredUnits + "</b><span>delivered units</span></div>" +
           '<div class="kpi"><b>' + m.active + "/" + m.listings + "</b><span>live listings</span></div>" +
           '<div class="kpi"><b>' + m.sales7d + "</b><span>sales, 7 days</span></div>" +
-          '<div class="kpi"><b style="color:' + (m.errors ? "var(--red)" : "inherit") + '">' + m.errors + "</b><span>listings with errors</span></div>" +
+          '<div class="kpi"><b style="color:' + (m.errors ? "var(--red)" : "inherit") + '">' + m.errors + "</b><span>listings with errors" + (m.held ? " (" + m.held + " held on purpose)" : "") + "</span></div>" +
         "</div>" : "") +
         '<div class="tabs">' + tabsFor(market).map(function (t) {
           return '<button class="tab' + (t[0] === state.tab ? " on" : "") + '" data-tab="' + t[0] + '">' + t[1] + "</button>";
