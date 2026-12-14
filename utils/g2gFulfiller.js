@@ -838,7 +838,9 @@ function orderPredatesRewrite(listing, order) {
       getAutoFarm()?.g2gOneOfferPerGame !== true) return "";
   const rewritten = new Date(listing.rebundledAt).getTime();
   if (!Number.isFinite(rewritten)) return "";
-  const placed = orderPlacedAt(order);
+  // Payment can settle after a bundle change. On a copied offer require an
+  // actual placement time (or the timestamp embedded in G2G's order id).
+  const placed = orderPlacedAt(order, !listing.g2gCopyHistory?.length && !listing.noclaimStock);
   if (placed && placed >= rewritten) return "";
   const paidFor = String((order && order.title) || "").slice(0, 110);
   // No readable time on an order for an offer that WAS rewritten: it cannot be
@@ -863,7 +865,7 @@ function orderPredatesRewrite(listing, order) {
 // `created_at` as epoch ms (read off a live order 2026-10-13); a numeric
 // string, a time in seconds and an ISO date are read too, and failing all of
 // them the 13 digits G2G's order ids begin with, which are the same instant.
-function orderPlacedAt(order) {
+function orderPlacedAt(order, allowPayment = true) {
   const raw = (order && order.raw) || {};
   const ms = (v) => {
     if (v == null || v === "") return 0;
@@ -877,7 +879,7 @@ function orderPlacedAt(order) {
     if (n < 1e11) n *= 1000; // seconds
     return n > 1e12 && n < 4e12 ? n : 0;
   };
-  for (const v of [raw.created_at, raw.createdAt, raw.payment_success_at]) {
+  for (const v of [raw.created_at, raw.createdAt, allowPayment && raw.payment_success_at]) {
     const t = ms(v);
     if (t) return t;
   }
@@ -2076,8 +2078,16 @@ async function syncStock() {
       return;
     }
     let real = null;
+    const home = row.noclaimStock && row.g2gCopyHistory?.length;
     try {
-      real = await realStockFor(row, listedElsewhere);
+      // A recovered home may still be active and paused after the source
+      // moved. Do not put its old shelf back on sale before the next sweep.
+      if (home && (!af.g2gAutoDeliver || !require("./noclaimStock").deliveryEnabled() ||
+          !await require("./g2gHomeOffers").sourcePresent({ MarketplaceListing }, row.set))) {
+        real = 0;
+      } else {
+        real = await realStockFor(row, listedElsewhere);
+      }
     } catch {
       real = null;
     }
@@ -2170,7 +2180,7 @@ async function syncStock() {
         return;
       }
     }
-    const offerKey = String(row.externalId);
+    const offerKey = home ? row.externalId + "|" + row.set : String(row.externalId);
     try {
       if (real <= 0) {
         const again = !!row.autoPaused;

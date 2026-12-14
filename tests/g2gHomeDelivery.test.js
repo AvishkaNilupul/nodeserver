@@ -45,3 +45,36 @@ test("swept G2G home receipts keep their login exclusion without an active stock
   });
   assert.deepEqual(await loginsOnActiveListings(), new Set(["bob", "alice"]));
 });
+
+test("a later payment does not override the earlier order id timestamp on a home", () => {
+  const raw = { payment_success_at: at + 5000 };
+  assert.match(orderPredatesRewrite(listing, { orderItemId: String(at - 1) + "X", raw }), /placed before/);
+  assert.match(orderPredatesRewrite(listing, { raw }), /could not be read/);
+});
+
+test("stock sync does not reopen a paused home after its source moves", async (t) => {
+  const settings = require("../utils/settings");
+  t.mock.method(settings, "getAutoFarm", () => ({ g2gAutoDeliver: true, g2gDeliverDryRun: false }));
+  t.mock.method(settings, "getNoclaimShopSettings", () => ({ enabled: true, autoDeliver: true }));
+  const id = require.resolve("../utils/g2gFulfiller");
+  const cached = require.cache[id];
+  delete require.cache[id];
+  t.after(() => { require.cache[id] = cached; });
+  const { syncStock } = require("../utils/g2gFulfiller");
+  const row = { ...listing, status: "active", autoPaused: true, save: async () => {} };
+  t.mock.method(Listing, "find", () => ({ limit: async () => [row], lean: async () => [row] }));
+  t.mock.method(Listing, "findOne", async () => row);
+  t.mock.method(Listing, "exists", async (q) => {
+    assert.equal(q.marketplace, "eldorado");
+    assert.equal(q.set, row.set);
+    return null;
+  });
+  t.mock.method(require("../utils/noclaimStock"), "stockForListing", async () => 5);
+  const calls = [];
+  t.mock.method(mp, "g2gDelist", async () => calls.push("down"));
+  t.mock.method(mp, "g2gRelist", async () => calls.push("up"));
+  t.mock.method(mp, "g2gSetQuantity", async () => calls.push("qty"));
+  await syncStock();
+  assert.deepEqual(calls, ["down"]);
+  assert.equal(row.autoPaused, true);
+});
