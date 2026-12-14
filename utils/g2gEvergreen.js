@@ -1514,6 +1514,8 @@ module.exports = {
   planGame,
   setGame,
   sameDescription,
+  sameTitle,
+  waitFor,
   // reading the shelf
   readShelf,
   candidateSets,

@@ -236,6 +236,12 @@ const marketplaceListingSchema = new mongoose.Schema(
     // fuller set its accounts had farmed. A one-hour cooldown reads this so the
     // automatic pass can never put a listing into an off-sale/on-sale loop.
     rebundledAt: { type: Date, default: null },
+    // G2G home conversions only. A moved row loses its former set and its
+    // createdAt is not the copy date. Retain both facts for the copier.
+    g2gCopyHistory: {
+      type: [{ _id: false, set: mongoose.Schema.Types.ObjectId, at: Date }],
+      default: undefined,
+    },
     lastError: { type: String, default: "" },
     // Gameflip auto-delivery: the farmed account attached to this listing as
     // an auto-delivered digital code. The account is reserved (soldAt) while
