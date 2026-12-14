@@ -3341,7 +3341,8 @@ async function releaseToPool(ledger) {
 // Sold = a "sold" ledger whose sale has settled (an owner listing's unit once
 // its delivery was recorded; any other sale an hour after it — a claim-at-sale
 // order flips the ledger at claim time, before the hand-over), or a pool row
-// ticked manualSold (sold by hand). Never touched: a bot marked "my own"
+// ticked manualSold (sold by hand), or a proven hand-over on another listing.
+// Never touched: a bot marked "my own"
 // (.personal — its accounts are fenced with manualSold but were never sold),
 // and a row whose pool note says it is rented to a renter.
 const RETIRE_MAX_PER_PASS = 60;
@@ -3374,6 +3375,79 @@ function soldRetireReason(pool, ledger, now = Date.now()) {
   }
   if (pool.manualSold === true) return "sold by hand";
   return "";
+}
+
+// Each entry is a listing and THIS account's unit, or just the listing for
+// single-account sales. A reservation can stamp BotAccount.soldAt, and editing
+// a listing moves its timestamps. Neither proves a buyer got the account.
+function handoverRetireReason(pool, deliveries, now = Date.now()) {
+  if (!pool || !pool.claimedAt) return null;
+  let latest = new Date(pool.claimedAt).getTime();
+  let row;
+  for (const { listing, unit } of deliveries) {
+    if (!unit && (!listing.accountId || listing.status !== "sold" || listing.units?.length)) continue;
+    const at = unit ? unit.deliveredAt : listing.soldAt;
+    if (!at) continue;
+    const time = new Date(at).getTime();
+    if (time > latest) {
+      latest = time;
+      row = listing;
+    }
+  }
+  if (!row) return null;
+  // Settle the latest delivery across BOTH ids, even if an older one is ready.
+  if (now - latest < RETIRE_OWNER_SETTLE_MS) return { waiting: true };
+  const game = (row.game || row.unclaimedGame || row.rentFarmGame || row.setGame ||
+    /^(.+?)\s+Twitch Drops\b/i.exec(row.title || "")?.[1] || "").trim();
+  // A proven hand-over leaves the bot even when its game cannot be named:
+  // the buyer holds the login either way, and an "unknown game" error would
+  // otherwise keep it farming and repeat every pass. Only the stamp is lost.
+  if (!game) return { game: "", reason: (row.marketplace || "marketplace") + " hand-over (game not identified)" };
+  return { game, reason: (row.marketplace || "marketplace") + " hand-over of " + game };
+}
+
+// Ordinary listings use the BotAccount id, others the pool id. Join by the
+// config secret, never by login. Keep even active offers: a pack can have
+// both delivered and still-reserved units.
+async function handoversBySecret(candidates) {
+  const owners = new Map();
+  for (const [secret, { p }] of candidates) owners.set(String(p._id), secret);
+  const bots = await BotAccount.find(
+    { clientSecret: { $in: [...candidates.keys()] } }, { clientSecret: 1 },
+  ).maxTimeMS(5000).lean();
+  for (const b of bots) owners.set(String(b._id), b.clientSecret);
+  const ids = [...owners.keys()];
+  const rows = await MarketplaceListing.find(
+    { $or: [
+      { units: { $elemMatch: { accountId: { $in: ids }, deliveredAt: { $ne: null } } } },
+      { accountId: { $in: ids }, status: "sold", soldAt: { $ne: null }, "units.0": { $exists: false } },
+    ] },
+    {
+      marketplace: 1, game: 1, unclaimedGame: 1, rentFarmGame: 1, set: 1, title: 1,
+      accountId: 1, status: 1, soldAt: 1, "units.accountId": 1, "units.deliveredAt": 1,
+    },
+  ).maxTimeMS(5000).lean();
+  const setIds = new Set();
+  for (const r of rows) {
+    if (r.set && !r.game && !r.unclaimedGame && !r.rentFarmGame) setIds.add(String(r.set));
+  }
+  const sets = setIds.size ? await DropSet.find(
+    { _id: { $in: [...setIds] } }, { coverGame: 1, "items.game": 1 },
+  ).maxTimeMS(5000).lean() : [];
+  const games = new Map(sets.map((s) => [String(s._id), s.coverGame || s.items?.[0]?.game]));
+  const bySecret = new Map();
+  function add(listing, unit) {
+    const secret = owners.get(String(unit ? unit.accountId : listing.accountId));
+    if (!secret) return;
+    if (!bySecret.has(secret)) bySecret.set(secret, []);
+    bySecret.get(secret).push({ listing, unit });
+  }
+  for (const row of rows) {
+    row.setGame = games.get(String(row.set));
+    if (!row.units?.length) add(row);
+    else for (const unit of row.units) add(row, unit);
+  }
+  return bySecret;
 }
 
 // What a claim-at-sale unit sold for, when its ledger never recorded it: the
@@ -3409,6 +3483,8 @@ async function handToRecycler(x, botIds, { deployedElsewhere = false } = {}) {
   const stampGame = settings.normGameName(game);
   const games = new Set((Array.isArray(p.soldGames) ? p.soldGames : []).filter(Boolean));
   if (stampGame) games.add(stampGame);
+  const handoverGame = settings.normGameName(x.handoverGame);
+  if (handoverGame) games.add(handoverGame);
   const note = String(p.claimedNote || "").trim();
   // The sold game always goes on the row: its drops for that game are gone,
   // whoever owns the account now. The NOTE is only this farm's to write when
@@ -3479,9 +3555,11 @@ async function handToRecycler(x, botIds, { deployedElsewhere = false } = {}) {
 // sold — membership is re-read fresh before anything is edited.
 async function retireSoldFromBots(cands, poolBySecret) {
   const out = {
+    handovers: 0, byReason: {},
     retired: 0, bots: 0, waiting: 0, skippedRented: 0, skippedPersonal: 0, foreignOwner: 0, errors: [],
   };
-  if (settings.getAutoFarm().unclaimedRetireSold === false) return { ...out, off: true };
+  const af = settings.getAutoFarm();
+  if (af.unclaimedRetireSold === false) return { ...out, off: true };
   const bySecret = new Map();
   for (const c of cands || []) {
     if (c.source !== "noclaim" || !c.clientSecret) continue;
@@ -3503,19 +3581,44 @@ async function retireSoldFromBots(cands, poolBySecret) {
   const soldByPool = new Map(sold.map((l) => [String(l.poolAccountId), l]));
   const now = Date.now();
   const picks = new Map(); // clientSecret -> account to retire
+  const candidates = new Map();
+  function pick(secret, reason, l, handoverGame) {
+    const { c, p } = bySecret.get(secret);
+    if (RENTED_NOTE.test(String(p.claimedNote || "").trim())) {
+      out.skippedRented++;
+      return;
+    }
+    picks.set(secret, {
+      p, l, reason, handoverGame, login: c.login, twitchId: c.twitchId, game: c.game, botId: c.botId,
+    });
+  }
   for (const [secret, { c, p }] of bySecret) {
     const l = soldByPool.get(String(p._id)) || null;
     const reason = soldRetireReason(p, l, now);
     if (!reason) {
       // Sold, but the sale has not settled yet (not a sale it was recycled past).
       if (l && !reclaimedAfterSale(p, l)) out.waiting++;
+      else if (af.unclaimedRetireHandovers !== false && p.claimedAt) candidates.set(secret, { c, p });
       continue;
     }
-    if (RENTED_NOTE.test(String(p.claimedNote || "").trim())) {
-      out.skippedRented++;
-      continue;
+    pick(secret, reason, l);
+  }
+  if (candidates.size) {
+    try {
+      const deliveries = await handoversBySecret(candidates);
+      for (const [secret, entries] of deliveries) {
+        const { c, p } = candidates.get(secret);
+        const sale = handoverRetireReason(p, entries, now);
+        if (!sale) continue;
+        if (sale.waiting) out.waiting++;
+        else if (sale.error) out.errors.push((c.login || "?") + ": " + sale.error);
+        // No ledger here, even if there is one from before the last recycle.
+        else pick(secret, sale.reason, null, sale.game);
+      }
+    } catch (e) {
+      // A listing lookup timeout must not block ledger or hand sales.
+      out.errors.push("could not check hand-overs: " + (e.codeName || e.name));
     }
-    picks.set(secret, { p, l, reason, login: c.login, twitchId: c.twitchId, game: c.game, botId: c.botId });
   }
   if (!picks.size) return out;
 
@@ -3612,6 +3715,8 @@ async function retireSoldFromBots(cands, poolBySecret) {
       const deployedElsewhere = deployed.has(t.secret);
       await handToRecycler(t.x, left, { deployedElsewhere });
       if (deployedElsewhere) out.foreignOwner++;
+      if (t.x.handoverGame !== undefined) out.handovers++;
+      out.byReason[t.x.reason] = (out.byReason[t.x.reason] || 0) + 1;
       out.retired++;
     } catch (e) {
       out.errors.push((t.x.login || "?") + ": " + e.message);
@@ -5523,6 +5628,7 @@ module.exports = {
   unitShortfall,
   SUCCESSOR_MAX_READS,
   soldRetireReason,
+  handoverRetireReason,
   retireSoldFromBots,
   handSellAccounts,
   removeFromBotConfig,
