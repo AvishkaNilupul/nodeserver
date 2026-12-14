@@ -333,6 +333,32 @@ router.get("/marketplaces/g2g/offers", requireSuperadmin, async (req, res) => {
   }
 });
 
+// The seller login is process-owned. Both CLI tools use this authenticated
+// server, including for the title guard in their read-only previews.
+router.get("/marketplaces/g2g/home-offers", requireSuperadmin, async (req, res) => {
+  try {
+    res.set("Cache-Control", "no-store").json(await require("../utils/autofarmOffers").planHomes());
+  } catch (e) {
+    res.status(500).json({ message: e.message });
+  }
+});
+
+async function g2gRetitle(req, res) {
+  const apply = req.method === "POST";
+  const limit = apply ? req.body?.limit ?? 5 : 5;
+  if (apply && (req.body?.apply !== true || !Number.isSafeInteger(limit) || limit < 1)) {
+    return res.status(400).json({ message: "Explicit apply and a positive integer limit required" });
+  }
+  try {
+    res.set("Cache-Control", "no-store").json(await require("../utils/g2gRetitle").retitle({ apply, limit }));
+  } catch (e) {
+    res.status(500).json({ message: e.message });
+  }
+}
+
+router.get("/marketplaces/g2g/retitle", requireSuperadmin, g2gRetitle);
+router.post("/marketplaces/g2g/retitle", requireSuperadmin, g2gRetitle);
+
 // Update price/stock (etc.) of an existing G2G offer by its offer id. This is
 // the "bulk update" path: G2G's file importer and Open API both refuse to
 // *create* non-instant item offers, but updating an offer that already exists

@@ -253,3 +253,19 @@ test("the row CAS losing ownership restores old text and price without creating 
   assert.equal(w.row.set, "old");
   assert.equal(w.published.length, 0);
 });
+
+test("read-only planner identifies the next G2G action even with the new switch off", async (t) => {
+  const w = world(t, { af: { g2gOneOfferPerGame: false } });
+  const before = structuredClone(w.rows);
+  const plan = await ao.planHomes({ deps: w.deps, now: w.now });
+  assert.equal(plan.enabled, false);
+  assert.equal(plan.dryRun, true);
+  assert.deepEqual(plan.results, [{
+    game, home: { offerId: "G1", rowId: "same", sales: 1, set: "old", status: "active", paused: false },
+    next: { set: "new", action: "rewrite" },
+  }]);
+  assert.deepEqual(w.rows, before);
+  assert.deepEqual(w.calls, []);
+  assert.deepEqual(w.pages, []);
+  assert.deepEqual(w.published, []);
+});

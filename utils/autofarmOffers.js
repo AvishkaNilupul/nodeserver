@@ -1362,6 +1362,55 @@ async function homeDecision(d, shelf, e, made, c, dayStart, selection) {
   return { home, skip: blocked || (home && h.refusal(home, e.setId)) || "" };
 }
 
+// Read-only operator preview. Do not run even a dry maintenance pass here:
+// a pass owns retry memory and the unfinished-publish notification path.
+async function planHomes({ deps, now = Date.now() } = {}) {
+  const d = homeDeps(deps || defaultDeps());
+  const c = cfg();
+  const h = require("./g2gHomeOffers");
+  const eg = require("./g2gEvergreen");
+  const shelf = await h.inventory(d);
+  const entries = (await planCopies({ deps: d, now })).filter((e) => e.market === "g2g");
+  const games = new Map();
+  for (const set of shelf.sets.values()) {
+    const game = eg.setGame(set);
+    const id = d.brandForGame(game)?.brandId;
+    if (id) games.set(id, game);
+  }
+  for (const e of entries) games.set(e.category?.brandId || "unknown:" + e.key, e.game);
+  const start = utcDayStart(now);
+  const records = await copyRecords(d);
+  const made = await copiesMadeSince(d, start) + records.filter((x) => x.rec.at >= start.getTime()).length;
+  const resting = memory.copyPauseUntil > now || records.some((x) => now - x.rec.at < COPY_PAUSE_MS);
+  const off = !c.on || !c.eldoradoOn || !c.g2gOn || !d.ncs.deliveryEnabled() || !c.copyMarkets.includes("g2g");
+  const results = [];
+  for (const [brandId, game] of games) {
+    const selection = await h.choose(d, shelf, brandId);
+    const { home, blocked } = selection;
+    const row = home?.row;
+    const info = {
+      game,
+      home: row ? { offerId: row.externalId, rowId: String(row._id), sales: home.sales,
+        set: String(row.set), status: row.status, paused: !!row.autoPaused } : null,
+      next: { skip: blocked || (off ? "copier or delivery off" : "no new eligible copy") },
+    };
+    results.push(info);
+    if (off || blocked) continue;
+    for (const e of entries) {
+      if ((e.category?.brandId || "unknown:" + e.key) !== brandId) continue;
+      let skip = e.skip || retryReason(e, now) || (resting && "copy pause");
+      if (!skip) skip = (await homeDecision(d, shelf, e, made, c, start, selection)).skip;
+      if (skip) {
+        info.next = { set: e.setId, skip };
+        continue;
+      }
+      info.next = { set: e.setId, action: home ? "rewrite" : "publish" };
+      break;
+    }
+  }
+  return { dryRun: true, enabled: c.g2gOneOfferPerGame, results };
+}
+
 async function copyPass(c, d, out, skip, { dryRun, now }) {
   if (!c.copyMarkets.length) return;
   const records = await copyRecords(d);
@@ -1813,5 +1862,6 @@ module.exports = {
   copyRecord,
   ownSet,
   planCopies,
+  planHomes,
   sweepCopies,
 };
