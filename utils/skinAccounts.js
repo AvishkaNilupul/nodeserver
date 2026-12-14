@@ -251,7 +251,10 @@ async function twitchPair(login, { holdTag = "", adopting = false } = {}) {
     holdTag: existingOwnerHold ? bot.soldToUsername : holdTag,
   };
 }
-async function scan(s, { baseline = false } = {}) {
+async function scan(s, opts) {
+  return (await scanWithProgress(s, opts)).skin;
+}
+async function scanWithProgress(s, { baseline = false } = {}) {
   const bot = await Bot.findById(s.botAccountId).lean();
   if (!bot) fail("Twitch inventory identity is missing");
   const host = require("./botHosts").resolveHost(bot.host || "local");
@@ -302,7 +305,12 @@ async function scan(s, { baseline = false } = {}) {
       },
     },
   );
-  return patch(s, { inventory: inv });
+  // Keep campaign IDs and claim flags for this reconciliation only. The
+  // persisted progress snapshot intentionally omits completed drops.
+  return {
+    skin: await patch(s, { inventory: inv }),
+    inProgress: result.inProgress || [],
+  };
 }
 function sectionFor(s) {
   const sec = content.marketplaceSection(s.profile);
@@ -945,7 +953,8 @@ async function refreshUnlocked(key, { manual = false } = {}) {
       if (remote.sold) return publicRow(await get(key));
       s = remote.skin;
     }
-    s = await scan(s);
+    const scanResult = await scanWithProgress(s);
+    s = scanResult.skin;
     const own = await farm.validateOwnership(s, {
       requireHold: true,
       requireScan: true,
@@ -1023,7 +1032,9 @@ async function refreshUnlocked(key, { manual = false } = {}) {
         );
       }
     }
-    const farmResult = await farm.reconcileFarm(s);
+    const farmResult = await farm.reconcileFarm(s, {
+      inProgress: scanResult.inProgress,
+    });
     if (farmResult?.locationFailure) {
       ownershipFailure = farmResult;
       fail(farmResult.reason);

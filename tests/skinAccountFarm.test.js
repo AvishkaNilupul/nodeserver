@@ -10,6 +10,11 @@ const {
 } = require("../utils/skinAccountFarm");
 
 const NOW = new Date("2026-11-15T05:00:00.000Z");
+const live = {
+  campaignId: "league",
+  game: "Rocket League",
+  startAt: new Date(+NOW - 60000),
+};
 const clone = (value) => structuredClone(value);
 const query = (value) => ({
   lean: async () => clone(value),
@@ -90,6 +95,17 @@ function rig(options = {}) {
     }
   };
   const models = {
+    TwitchCampaign: {
+      find: (filter) => {
+        assert.equal(filter.active, true);
+        assert.equal(filter.status, "ACTIVE");
+        assert.deepEqual(filter.$or, [
+          { endAt: null },
+          { endAt: { $gt: NOW } },
+        ]);
+        return query(options.campaigns || [live]);
+      },
+    },
     SkinAccount: {
       findById: () => query(row),
       find: () => query(options.multiple ? [row, row] : [row]),
@@ -204,7 +220,11 @@ function rig(options = {}) {
     fleet,
     control,
     factory,
-    waker: { readRegistry: async () => options.parked || {} },
+    waker: {
+      readRegistry: async () => options.parked || {},
+      idleNoCampaignSet: async (rows) => rows.filter((c) => !c.subOnly),
+      isGateableGame: () => false,
+    },
     now: () => NOW,
     withFileLock: async (host, file, fn) => fn(),
   });
@@ -510,6 +530,7 @@ test("a parked unchanged skin farm stays waiting for the campaign waker", async 
   ]);
   cfg.FavouriteGames = ["Rocket League"];
   const r = rig({
+    campaigns: [],
     skin: {
       farm: {
         host: "local",
@@ -527,6 +548,107 @@ test("a parked unchanged skin farm stays waiting for the campaign waker", async 
     r.calls.some(([event]) => event === "start"),
     false,
   );
+});
+
+test("recovering a disabled seat repairs the config without undoing an idle park", async () => {
+  const campaigns = [];
+  const r = rig({
+    campaigns,
+    parked: {
+      "local|twitchbotx99": { reason: "idle_no_campaign", parkedAt: NOW },
+    },
+  });
+  const reconcile = () => r.controller.reconcileFarm(r.row);
+  assert.equal((await reconcile()).status, "waiting");
+  for (let i = 0; i < 2; i++) {
+    await r.controller.stopFarm(r.row, "Dependency check failed");
+    assert.equal((await reconcile()).status, "waiting");
+    const settings = r.files.get("local|config_99.json").TwitchSettings;
+    assert.equal(settings.TwitchUsers[0].Enabled, true);
+    assert.equal(settings.ClaimDrops, true);
+    assert.equal(r.row.farm.needsReload, false);
+  }
+  assert.equal(
+    r.calls.some(([event]) => event === "start"),
+    false,
+  );
+  // A campaign discovered late can predate the idle park. No watch time yet.
+  campaigns.push(live);
+  assert.equal((await reconcile()).status, "farming");
+  assert.equal((await reconcile()).status, "farming");
+  assert.equal(r.calls.filter(([event]) => event === "start").length, 1);
+});
+
+test("a finished park survives a reload but a newer campaign wakes immediately", async () => {
+  for (const reason of [
+    "all accounts finished their assigned games",
+    "nothing_left",
+  ]) {
+    const campaigns = [live];
+    const r = rig({
+      campaigns,
+      parked: {
+        "local|twitchbotx99": { reason, parkedAt: new Date(+NOW - 1000) },
+      },
+    });
+    assert.equal((await r.controller.reconcileFarm(r.row)).status, "waiting");
+    r.row.farm.owedHomes = [{ host: "local", file: "config_99.json" }];
+    assert.equal((await r.controller.reconcileFarm(r.row)).status, "waiting");
+    campaigns.push({ ...live, campaignId: "new", startAt: NOW });
+    assert.equal((await r.controller.reconcileFarm(r.row)).status, "farming");
+  }
+});
+
+test("even without a registry entry, only an earnable, unfinished live campaign starts the seat", async () => {
+  const campaigns = [
+    { ...live, campaignId: "other", game: "Other" },
+    { ...live, campaignId: "future", startAt: new Date(+NOW + 60000) },
+    { ...live, campaignId: "subscription", subOnly: true },
+  ];
+  const r = rig({ campaigns });
+  const inProgress = [{ campaignId: live.campaignId, claimed: true }];
+  const reconcile = () => r.controller.reconcileFarm(r.row, { inProgress });
+  assert.equal((await reconcile()).status, "waiting");
+  campaigns.push(live);
+  assert.equal((await reconcile()).status, "waiting");
+  inProgress.push({
+    campaignId: live.campaignId,
+    claimed: false,
+    campaignStatus: "EXPIRED",
+  });
+  assert.equal((await reconcile()).status, "waiting");
+  inProgress[1].campaignStatus = "ACTIVE";
+  assert.equal((await reconcile()).status, "farming");
+});
+
+test("a failed catalog read waits with the seat enabled and retries next tick", async () => {
+  const r = rig();
+  const catalog = r.models.TwitchCampaign;
+  const find = catalog.find;
+  catalog.find = () => {
+    throw new Error("Offline");
+  };
+  assert.equal((await r.controller.reconcileFarm(r.row)).status, "waiting");
+  assert.match(r.row.farm.lastError, /Campaign check/);
+  assert.equal(
+    r.files.get("local|config_99.json").TwitchSettings.TwitchUsers[0].Enabled,
+    true,
+  );
+  catalog.find = find;
+  assert.equal((await r.controller.reconcileFarm(r.row)).status, "farming");
+  assert.equal(r.row.farm.lastError, "");
+});
+
+test("a live campaign respects the farm switch independently of an offer pause", async () => {
+  const r = rig({ skin: { state: "paused", farm: { enabled: false } } });
+  assert.equal((await r.controller.reconcileFarm(r.row)).stopped, true);
+  assert.equal(
+    r.calls.some(([event]) => event === "start"),
+    false,
+  );
+  r.row.farm.enabled = true;
+  assert.equal((await r.controller.reconcileFarm(r.row)).status, "farming");
+  assert.equal(r.row.state, "paused");
 });
 
 test("policy lookup refuses duplicate product identities", async () => {

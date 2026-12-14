@@ -2,6 +2,7 @@
 // creates an AutoFarmTask or RenterAccount: neither owns this product's lifetime.
 const MAX_SALE_AGE_MS = 15 * 60 * 1000;
 const { isDeepStrictEqual } = require("node:util");
+const { isEndedCampaign } = require("./twitchInventory");
 const norm = (value) =>
   String(value || "")
     .trim()
@@ -148,6 +149,7 @@ function createController(overrides = {}) {
           RenterAccount: require("../models/RenterAccount"),
           RenterBotStack: require("../models/RenterBotStack"),
           AutoFarmTask: require("../models/AutoFarmTask"),
+          TwitchCampaign: require("../models/TwitchCampaign"),
         },
         hosts: overrides.hosts || require("./botHosts"),
         fleet: overrides.fleet || require("./fleetIntegrity"),
@@ -568,6 +570,39 @@ function createController(overrides = {}) {
       };
     }
   }
+  async function hasWork(game, parked, inProgress = []) {
+    const { models, waker, now } = deps();
+    // Leave broadcast and manual parks to the fleet waker and its Scout.
+    if (
+      parked &&
+      (/idle_no_stream|manual/i.test(parked.reason) ||
+        waker.isGateableGame(game))
+    )
+      return false;
+    const at = now();
+    const live = await models.TwitchCampaign.find(
+      {
+        active: true,
+        status: "ACTIVE",
+        $or: [{ endAt: null }, { endAt: { $gt: at } }],
+      },
+      { campaignId: 1, game: 1, startAt: 1 },
+    ).lean();
+    // An idle park had no farmable campaign at all, so even one discovered
+    // late counts. Trust a finished park for older campaigns unless this
+    // account's latest scan actually shows work left in one of them.
+    const finished = /finished|nothing_left/i.test(parked?.reason);
+    const candidates = live.filter((c) => {
+      if (norm(c.game) !== game || c.startAt > at) return false;
+      // Twitch lists a campaign only after watching starts. An empty scan
+      // must never suppress the first wake, even for a repeated reward.
+      const drops = inProgress.filter((d) => d.campaignId === c.campaignId);
+      if (drops.length)
+        return drops.some((d) => !d.claimed && !isEndedCampaign(d));
+      return !finished || !c.startAt || c.startAt > new Date(parked.parkedAt);
+    });
+    return (await waker.idleNoCampaignSet(candidates)).length > 0;
+  }
   async function reconcileInternal(input, opts) {
     const { hosts, factory, withFileLock, models, waker } = deps();
     let skin = await refresh(input);
@@ -718,25 +753,28 @@ function createController(overrides = {}) {
       );
     }
     await checkOwnership(skin, accountData);
-    let status;
+    let status,
+      lastError = "";
     await hosts.withContainerLock(host, home.container, async () => {
-      const current = await refresh(skin);
-      const allowed = derivePolicy(current, deps().now());
-      if (!allowed.allowed) throw new Error(allowed.reason);
       const states = await hosts.dockerPs(host);
       const running = states[home.container]?.state === "running";
       const registry = await waker.readRegistry({ strict: true });
       const parked = registry[`${home.host}|${home.container}`];
-      if (
-        !running &&
-        parked &&
-        !changed &&
-        !targetOwedReload &&
-        !opts.forceStart
-      ) {
+      // Recovery can re-enable a disabled seat. A stopped process will read
+      // the repaired config at its next start, so reload debt alone isn't work.
+      if (!running) {
         status = "waiting";
-        return;
+        try {
+          if (!(await hasWork(policy.allowedGame, parked, opts.inProgress)))
+            return;
+        } catch {
+          // A catalog outage is not an ownership failure. Retry next tick.
+          lastError = "Campaign check unavailable; retrying on the next check";
+          return;
+        }
       }
+      const allowed = derivePolicy(await refresh(skin), deps().now());
+      if (!allowed.allowed) throw new Error(allowed.reason);
       if (running && (changed || targetOwedReload))
         await hosts.dockerContainer(host, "restart", home.container, {
           notAStart: true,
@@ -771,7 +809,7 @@ function createController(overrides = {}) {
       status,
       owedHomes: [],
       needsReload: false,
-      lastError: "",
+      lastError,
     });
     return {
       ok: true,

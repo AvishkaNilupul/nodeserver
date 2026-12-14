@@ -51,8 +51,8 @@ farm.validateOwnership = async (skin, options) => {
     ? { ok: false, reason: ownershipError, unreadableHomes }
     : { ok: true, homes: [] };
 };
-farm.reconcileFarm = async (skin) => {
-  calls.push({ event: "farm", skinId: String(skin._id) });
+farm.reconcileFarm = async (skin, { inProgress } = {}) => {
+  calls.push({ event: "farm", skinId: String(skin._id), inProgress });
   if (farmError) {
     await Skin.updateOne(
       { _id: skin._id },
@@ -697,6 +697,7 @@ test("product scans atomically reserve new rewards and refresh real farm progres
   const current = {
     name: "Next Sport Drop",
     game: "Rocket League",
+    campaignId: "live",
     campaign: "Live Campaign",
     required: 60,
     current: 30,
@@ -736,6 +737,11 @@ test("product scans atomically reserve new rewards and refresh real farm progres
     Drop.updateOne = originalUpdate;
   }
   assert.equal(heldInsertObserved, true);
+  assert.deepEqual(
+    calls.findLast((call) => call.event === "farm").inProgress,
+    snapshot.inProgress,
+    "Wake decisions see the full scan, including claimed drops",
+  );
   const fresh = await Drop.findOne({
     account: p.bot._id,
     benefitId: "fresh-reward",
