@@ -2231,6 +2231,8 @@ async function markFunpayCommissioned(opts = {}) {
 }
 
 module.exports = {
+  // Current-state atomic updates for credential compare-and-set rotations.
+  updateSettings,
   loadSettings,
   saveSettings,
   getFunpayResale,
