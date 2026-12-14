@@ -1,7 +1,8 @@
-/* global fetch */
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const { once } = require("node:events");
+const { IncomingMessage, ServerResponse } = require("node:http");
+const { PassThrough } = require("node:stream");
 const express = require("express");
 const { createRouter } = require("../routes/marketInboxRoutes");
 const { createInbox, queryFor, InboxError } = require("../utils/marketInbox");
@@ -46,12 +47,28 @@ test("only valid platform, scope and bounded reply data reach a worker", () => {
   });
   assert.deepEqual(queryFor("ggsel", "list", { unread: true }), { days: null, page: 1, unread: true });
   assert.deepEqual(queryFor("ggsel", "thread", { thread: "123" }), { days: 14, page: 1, order: 123 });
+  assert.deepEqual(queryFor("playerauctions", "list", {}), { days: 14, page: 1 });
+  assert.deepEqual(queryFor("playerauctions", "list", { unread: true, cursor: 5 }), {
+    days: null,
+    page: 5,
+    unread: true,
+  });
+  assert.deepEqual(queryFor("playerauctions", "thread", { thread: "123" }), {
+    days: 14,
+    page: 1,
+    thread: 123,
+  });
   for (const args of [
     ["constructor", "list", {}],
     ["ggsel", "__proto__", {}],
     ["g2g", "list", { send: "yes" }],
     ["ggsel", "list", { cursor: 26 }],
     ["ggsel", "thread", { thread: "01" }],
+    ["playerauctions", "list", { cursor: 6 }],
+    ["playerauctions", "list", { cursor: 1.5 }],
+    ["playerauctions", "thread", { thread: "01" }],
+    ["playerauctions", "thread", { thread: "1e3" }],
+    ["playerauctions", "thread", { thread: "123", isFromSystem: true }],
     ["g2g", "list", []],
     ["eldorado", "thread", { thread: "../test" }],
     ["g2g", "thread", { thread, reply }],
@@ -62,6 +79,55 @@ test("only valid platform, scope and bounded reply data reach a worker", () => {
     ]),
   ])
     assert.throws(() => queryFor(...args), { code: "invalid" });
+});
+
+test("PlayerAuctions detail invalidates unread lists and binds review to masked history", async () => {
+  const market = "playerauctions";
+  let lists = 0,
+    sends = 0,
+    historyHash = "a";
+  const call = createInbox({
+    worker: async (m, q) => {
+      assert.equal(m, market);
+      if (!q.thread) {
+        lists++;
+        return { status: "ok", threads: [], nextPage: 3, unreadNonOrder: 2 };
+      }
+      assert.equal(q.thread, 123);
+      if (q.send) {
+        assert.equal(q.send, "f".repeat(20));
+        sends++;
+        return { status: "sent" };
+      }
+      const messages = [{ who: "seller", text: "[private details hidden]" }];
+      return {
+        status: q.reply ? "preview" : "ok",
+        preview: "f".repeat(20),
+        threads: [{ thread: 123, replyLimit: 300, messages, historyHash }],
+      };
+    },
+  });
+  const thread = "123";
+  const list = () => call(market, "list", { unread: true }, "one");
+  assert.equal((await list()).cursor, 3);
+  assert.equal((await list()).unreadNonOrder, 2);
+  assert.equal(lists, 1);
+  const opened = await call(market, "thread", { thread }, "one");
+  assert.equal(opened.replyLimit, 300);
+  assert.equal(opened.historyHash, undefined);
+  await list();
+  assert.equal(lists, 2);
+  const review = () => call(market, "preview", { thread, reply, revision: opened.revision }, "one");
+  historyHash = "b";
+  await assert.rejects(review(), { code: "changed" });
+  historyHash = "a";
+  const { ticket } = await review();
+  const send = () => call(market, "send", { thread, reply, ticket }, "one");
+  assert.equal(sends, 0);
+  assert.equal((await send()).sent, true);
+  await assert.rejects(send(), { code: "changed" });
+  assert.equal(sends, 1);
+  assert.match(new InboxError("too_long").message, /shorten/i);
 });
 
 test("concurrent list requests coalesce, expire, hide worker fields and invalidate on send", async () => {
@@ -129,18 +195,40 @@ test("HTML and JSON use the admin session and 2FA, protect origin and disable ca
     next();
   });
   app.use(createRouter(fixture().call));
-  const server = app.listen(0, "127.0.0.1");
-  await once(server, "listening");
-  t.after(() => server.close());
-  const root = "http://127.0.0.1:" + server.address().port;
+  // Exercise Express (including sendFile) entirely in memory, without a listener.
+  const root = "http://inbox.test";
+  async function request(url, headers, body) {
+    const socket = new PassThrough();
+    const req = new IncomingMessage(socket);
+    req.method = body ? "POST" : "GET";
+    req.url = url;
+    req.headers = { host: "inbox.test", ...headers };
+    if (body) {
+      req.headers["content-length"] = String(Buffer.byteLength(body));
+      req.push(body);
+    }
+    req.push(null);
+    req.complete = true;
+    const res = new ServerResponse(req);
+    res.assignSocket(socket);
+    const done = once(res, "finish");
+    app(req, res);
+    await done;
+    const data = socket.read().toString().split("\r\n\r\n")[1];
+    return { status: res.statusCode, headers: res.getHeaders(), json: () => JSON.parse(data) };
+  }
   const read = (headers = {}) =>
-    fetch(root + "/market-inbox/g2g/list", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "X-Market-Inbox": "1", Origin: root, ...headers },
-      body: JSON.stringify({ input: {} }),
-    });
-  const page = () =>
-    fetch(root + "/market-inbox.html", { redirect: "manual", headers: { Accept: "text/html" } });
+    request(
+      "/market-inbox/g2g/list",
+      {
+        "content-type": "application/json",
+        "x-market-inbox": "1",
+        origin: root,
+        ...headers,
+      },
+      JSON.stringify({ input: {} }),
+    );
+  const page = () => request("/market-inbox.html", { accept: "text/html" });
   assert.equal((await page()).status, 302);
   assert.equal((await read()).status, 401);
   admin = { role: "admin", tfa: true };
@@ -149,12 +237,12 @@ test("HTML and JSON use the admin session and 2FA, protect origin and disable ca
   admin = { role: "superadmin" };
   assert.equal((await read().then((r) => r.json())).code, "enroll_2fa");
   admin.tfa = true;
-  assert.equal((await read({ Origin: "https://other.example" })).status, 403);
-  assert.equal((await read({ "Sec-Fetch-Site": "same-site" })).status, 403);
-  assert.equal((await read({ "X-Market-Inbox": "" })).status, 403);
+  assert.equal((await read({ origin: "https://other.example" })).status, 403);
+  assert.equal((await read({ "sec-fetch-site": "same-site" })).status, 403);
+  assert.equal((await read({ "x-market-inbox": "" })).status, 403);
   for (const r of [await page(), await read()]) {
     assert.equal(r.status, 200);
-    assert.match(r.headers.get("Cache-Control"), /no-store/);
+    assert.match(r.headers["cache-control"], /no-store/);
   }
 });
 

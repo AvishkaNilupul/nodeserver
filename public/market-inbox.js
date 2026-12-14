@@ -2,7 +2,12 @@
   "use strict";
   const $ = (id) => document.getElementById(id);
   const main = document.querySelector("main");
-  const markets = { g2g: "G2G", eldorado: "Eldorado", ggsel: "GGSel" };
+  const markets = {
+    g2g: "G2G",
+    eldorado: "Eldorado",
+    ggsel: "GGSel",
+    playerauctions: "PlayerAuctions",
+  };
   const sources = Object.keys(markets);
   const entries = new Map(),
     drafts = new Map(),
@@ -93,6 +98,7 @@
     meta.append(marketBadge(t));
     if (drafts.has(key(t))) meta.append(node("span", "tag waiting", "Draft"));
     else if (isWaiting(t)) meta.append(node("span", "tag waiting", "Buyer last"));
+    else if (t.status === "seen") meta.append(node("span", "tag", "Seen"));
     else if (t.status === "promotion" || t.status === "purchase")
       meta.append(node("span", "tag", t.status));
     else if (t.last?.who === "seller") meta.append(node("span", "tag", "You replied"));
@@ -105,7 +111,7 @@
       loading = sources.some((m) => states[m]?.loading);
     $("scope").textContent =
       (mode === "unread"
-        ? "Unread · G2G and Eldorado up to 90 days · GGSel all dates"
+        ? "Unread · G2G and Eldorado up to 90 days · GGSel all dates · PlayerAuctions latest 250"
         : "Last 14 days") +
       " · " +
       threads.length +
@@ -142,9 +148,15 @@
       if (source !== "all" && source !== m) continue;
       if (s.cursor && !s.loading)
         $("more").append(button("More " + markets[m], () => load(m, s.cursor)));
-      if (s.limited) $("more").append(node("div", "", "G2G · Latest 100 private chats"));
-      if (s.unreadNonOrder)
-        $("more").append(node("div", "", "GGSel · " + s.unreadNonOrder + " unread outside order chats"));
+      const pa = m === "playerauctions";
+      if (s.limited) {
+        const scope = pa ? "Latest 250 inbox entries" : "Latest 100 private chats";
+        $("more").append(node("div", "", markets[m] + " · " + scope));
+      }
+      if (s.unreadNonOrder) {
+        const kind = pa ? " unread system messages" : " unread outside order chats";
+        $("more").append(node("div", "", markets[m] + " · " + s.unreadNonOrder + kind));
+      }
     }
     const list = $("list");
     list.replaceChildren(...threads.map(row));
@@ -177,10 +189,11 @@
         cursor: data.cursor,
         at: data.checkedAt,
         limited: data.limited,
-        unreadNonOrder: data.unreadNonOrder,
+        unreadNonOrder:
+          data.unreadNonOrder + (m === "playerauctions" && cursor ? states[m].unreadNonOrder || 0 : 0),
       };
     } catch (e) {
-      if (stamp === epoch) states[m] = { cursor, error: e.message };
+      if (stamp === epoch) states[m] = { ...states[m], loading: false, cursor, error: e.message };
     }
     if (stamp === epoch) render();
   }
@@ -195,15 +208,19 @@
     $("notice").className = ok ? "ok" : "";
   }
   function controls() {
+    const limit = active?.replyLimit || 2000;
+    const value = $("reply").value;
     $("reply").disabled = !active || busy;
+    $("reply").maxLength = limit;
     $("reload").disabled = busy;
-    $("review").disabled = !active || busy || !$("reply").value.trim();
-    $("length").textContent = $("reply").value.length + " / 2,000";
+    $("review").disabled = !active || busy || !value.trim() || value.length > limit;
+    $("length").textContent = value.length + " / " + limit.toLocaleString("en-US");
     $("review").firstChild.nodeValue = busy ? (review ? "Sending…" : "Checking…") : "Review reply ";
     $("back").disabled = busy;
     $("refresh").disabled = busy || sources.some((m) => states[m]?.loading);
   }
   function peer(t) {
+    $("paReadNote").hidden = t.market !== "playerauctions";
     $("buyer").textContent = label(t);
     $("source").replaceChildren(marketBadge(t));
     $("order").textContent =
@@ -352,8 +369,8 @@
   };
   $("search").oninput = render;
   $("refresh").onclick = () => {
-    // Keep a draft tied to its own conversation while reloading both panes.
-    if (active) open(active);
+    // PA detail marks read. Only reload it from the conversation itself.
+    if (active && active.market !== "playerauctions") open(active);
     refresh();
   };
   for (const b of $("tabs").children)

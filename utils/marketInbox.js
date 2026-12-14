@@ -7,6 +7,7 @@ const patterns = {
   g2g: /^[a-f0-9]{16}$/,
   eldorado: /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/,
   ggsel: /^[1-9]\d{0,14}$/,
+  playerauctions: /^[1-9]\d{0,14}$/,
 };
 const errors = {
   invalid: "Check the conversation and reply text.",
@@ -16,6 +17,7 @@ const errors = {
   duplicate: "That text is already the latest seller reply.",
   cannot_reply: "This chat is not available for a private reply.",
   contact_details: "Remove links and contact details before replying.",
+  too_long: "Shorten the reply to fit this chat’s character limit.",
   wrong_order: "The conversation and order do not match.",
   chat_not_ready: "This order has no chat yet.",
   not_found: "The chat is no longer available in this inbox.",
@@ -91,27 +93,31 @@ function queryFor(market, action, input) {
   };
   ensure(Object.hasOwn(allowed, action) && Object.keys(input).every((k) => allowed[action].includes(k)));
   const q = { days: 14 };
-  if (market === "ggsel") q.page = 1;
+  const pageLimit = market === "ggsel" ? 25 : market === "playerauctions" ? 5 : 0;
+  if (pageLimit) q.page = 1;
   if (action === "list") {
     ensure(input.unread === undefined || typeof input.unread === "boolean");
     if (input.unread) {
       q.unread = true;
-      q.days = market === "ggsel" ? null : 90;
+      q.days = pageLimit ? null : 90;
     }
     if (input.cursor !== undefined) {
       ensure(Number.isSafeInteger(input.cursor) && input.cursor > 0);
       if (market === "eldorado") {
         ensure(input.cursor <= Date.now() + 60000);
         q.before = input.cursor;
-      } else if (market === "ggsel" && input.cursor <= 25) q.page = input.cursor;
+      } else if (input.cursor <= pageLimit) q.page = input.cursor;
       else throw new InboxError("invalid");
     }
     return q;
   }
   ensure(typeof input.thread === "string" && patterns[market].test(input.thread));
   if (market === "ggsel") q.order = Number(input.thread);
+  else if (market === "playerauctions") q.thread = Number(input.thread);
   else q.thread = input.thread;
   if (action !== "thread") {
+    if (market === "playerauctions" && typeof input.reply === "string")
+      ensure(input.reply.trim().length <= 1000, "too_long");
     ensure(
       typeof input.reply === "string" &&
         input.reply.trim() &&
@@ -145,7 +151,16 @@ function publicThread(t, market) {
       ? {
           messages: t.messages,
           limited: !!t.historyLimitReached,
-          revision: digest([market, thread, t.order, t.product, t.participants, t.buyer, last]),
+          ...(market === "playerauctions" ? { replyLimit: t.replyLimit } : {}),
+          revision: digest([
+            market,
+            thread,
+            t.order,
+            t.product,
+            t.participants,
+            t.buyer,
+            t.historyHash || last,
+          ]),
         }
       : {}),
   };
@@ -157,8 +172,11 @@ function createInbox({ worker = invoke, clock = Date.now } = {}) {
     tickets = new Map(),
     sending = new Set();
   // One worker at a time per seller session. A slow marketplace must not
-  // block the other two. Do not queue a write behind a slow request.
+  // block the others. Do not queue a write behind a slow request.
   const queues = new Map();
+  function invalidate(market) {
+    for (const [k, v] of cache) if (v.market === market) cache.delete(k);
+  }
   function execute(market, query) {
     const queue = queues.get(market) || { tail: Promise.resolve(), count: 0 };
     ensure(queue.count < (query.send ? 1 : 4), "busy");
@@ -170,7 +188,11 @@ function createInbox({ worker = invoke, clock = Date.now } = {}) {
         ensure(clock() - queuedAt < 10000, "busy");
         return worker(market, query);
       })
-      .finally(() => queue.count--);
+      .finally(() => {
+        queue.count--;
+        // PA detail can mark the conversation read, even during a preview.
+        if (market === "playerauctions" && query.thread) invalidate(market);
+      });
     queue.tail = result.catch(() => {});
     return result;
   }
@@ -218,7 +240,7 @@ function createInbox({ worker = invoke, clock = Date.now } = {}) {
         return { sent: true, at: r.at };
       } finally {
         sending.delete(channel);
-        for (const [k, v] of cache) if (v.market === market) cache.delete(k);
+        invalidate(market);
       }
     }
     const r = await execute(market, q);

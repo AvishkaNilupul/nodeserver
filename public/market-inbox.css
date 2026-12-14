@@ -530,6 +530,11 @@ p {
   color: #086755;
   background: #d4f3eb;
 }
+.badge.playerauctions,
+.avtr.playerauctions {
+  color: #9a3412;
+  background: #ffedd5;
+}
 .tag.waiting {
   color: var(--deep);
   font-weight: 550;
@@ -574,6 +579,12 @@ p {
 }
 #order {
   user-select: all;
+}
+#paReadNote {
+  margin: 0;
+  padding: 6px 12px;
+  text-align: center;
+  background: var(--tint);
 }
 #history {
   padding: 8px 24px 18px;
