@@ -269,3 +269,103 @@ test("read-only planner identifies the next G2G action even with the new switch 
   assert.deepEqual(w.pages, []);
   assert.deepEqual(w.published, []);
 });
+
+test("read-only plan shows paid and overlapping shelf refusals without attempting a rewrite", async (t) => {
+  const w = world(t, { af: { g2gOneOfferPerGame: false } });
+  w.hooks.paid = () => [{ offerId: "G1" }];
+  const preview = async () => (await ao.planHomes({ deps: w.deps, now: w.now })).results[0].next;
+  assert.match((await preview()).skip, /paid order/);
+  delete w.hooks.paid;
+  w.sets.push({ ...w.set("other", "Shield"), items: [reward("Shield")] });
+  w.rows.push({ ...w.source, _id: "other", set: "other", marketplace: "playerauctions" });
+  assert.match((await preview()).skip, /overlaps/);
+  assert.deepEqual(w.calls, []);
+});
+
+test("an order arriving during the PUT rolls back the home before cutover", async (t) => {
+  const w = world(t);
+  w.hooks.put = () => { w.hooks.paid = () => [{ offerId: "G1" }]; };
+  assert.match((await w.run()).errors[0], /paid order/);
+  assert.equal(w.row.set, "old");
+  assert.equal(w.remote.title, "Old bundle");
+  assert.deepEqual(w.calls, ["mark", "down", "put", "put", "clear"]);
+});
+
+test("evergreen and recovery stay out while a home writer holds this offer", async (t) => {
+  const w = world(t);
+  let other;
+  w.hooks.put = async () => {
+    other = await eg.rewriteOffer({ ...w.deps, settings }, { kind: "upgrade", offerId: "G1" }, w.sets[1]);
+    await eg.recoverParked(w.deps, w.now + day);
+  };
+  assert.equal((await w.run()).copies[0].rewritten, true);
+  assert.equal(other.skipped, "offer busy");
+  assert.equal(w.calls.filter((x) => x === "put").length, 1);
+});
+
+test("source or target movement during the write never relists stale stock", async (t) => {
+  const w = world(t);
+  w.hooks.put = () => { w.sets[1].items[0].name = "Another spelling"; };
+  assert.match((await w.run()).errors[0], /at cutover/);
+  assert.equal(w.row.set, "old");
+  assert.equal(w.remote.title, "Old bundle");
+  assert.ok(!w.calls.includes("up"));
+});
+
+test("source disappearing during quantity stops the converted home off sale", async (t) => {
+  const w = world(t);
+  w.hooks.quantity = () => { w.source.status = "delisted"; };
+  assert.match((await w.run()).errors[0], /before relist/);
+  assert.equal(w.row.set, "new");
+  assert.match(w.row.lastError, /STOPPED/);
+  assert.equal(w.remote.status, "delisted");
+  assert.ok(!w.calls.includes("up"));
+});
+
+test("a lost relist response stays marked until recovery verifies live content", async (t) => {
+  const w = world(t);
+  w.hooks.live = () => { throw Error("timeout"); };
+  assert.match((await w.run()).errors[0], /unanswered/);
+  assert.match(w.row.lastError, /rewriting/);
+  w.remote.description = "wrong";
+  await eg.recoverParked(w.deps, w.now + day);
+  assert.match(w.row.lastError, /STOPPED/);
+  assert.equal(w.remote.status, "delisted");
+});
+
+test("sweep spares protected rows and preserves the first sale even before conversion", async (t) => {
+  const w = world(t, { row: { note: ao.COPY_MARK, noclaimStock: true, autoClaimSet: false } });
+  const sweep = () => ao.sweepCopies({ deps: w.deps });
+  const old = structuredClone(w.row);
+  for (const fields of [{ origin: "manual" }, { rentFarm: true }, { accountOffer: "account" },
+    { bulkOfferId: "bulk" }, { lastError: "evergreen: STOPPED" }, { lastError: "copy: rewriting" },
+    { title: "different than G2G" }]) {
+    Object.assign(w.row, fields);
+    assert.deepEqual(await sweep(), []);
+    for (const k of Object.keys(fields)) w.row[k] = old[k];
+  }
+  assert.deepEqual(w.calls, []);
+  assert.equal((await sweep()).length, 1);
+  assert.deepEqual(w.row.g2gCopyHistory, [{ set: "old", at: old.createdAt }]);
+  assert.equal(w.row.status, "delisted");
+});
+
+test("G2G publisher stamps a new automatic copy at creation, a form field cannot opt in", async (t) => {
+  const nl = require("../utils/noclaimListings");
+  const Listing = require("../models/MarketplaceListing");
+  const mp = require("../utils/marketplaces");
+  const rows = [];
+  t.mock.method(settings, "getNoclaimShopSettings", () => ({ enabled: true, autoDeliver: true }));
+  t.mock.method(ncs, "stockForListing", async () => 2);
+  t.mock.method(ncs, "stockForSet", async () => ({ free: 4 }));
+  t.mock.method(mp, "g2gPublish", async () => ({ externalId: "G" + rows.length }));
+  t.mock.method(Listing, "create", async (row) => { rows.push(row); return { ...row, _id: rows.length }; });
+  const context = { set: { _id: "s", stockSource: "noclaim", items: [reward("Sword")] },
+    title: "Drops", description: "House", priceUsd: 1, body: { g2gAutoCopy: true, g2g: { qty: 4 } } };
+  assert.ok((await nl.publishNoclaim("g2g", context)).success);
+  assert.ok((await nl.publishNoclaim("g2g", { ...context, g2gAutoCopy: true })).success);
+  assert.equal(rows[0].origin, "manual");
+  assert.equal(rows[1].origin, "auto");
+  assert.equal(rows[1].qtyTarget, 2);
+  assert.ok(rows[1].note.includes(ao.COPY_MARK));
+});

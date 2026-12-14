@@ -668,6 +668,13 @@ async function candidateSets(d, game, { labels, onG2g, listed, want, minStock })
 // delisted one is looked up in the account's delisted list — which gives its
 // title and price, and nothing else. A live read also carries G2G's OWN count
 // of the offer's sales and ratings.
+function categoryFields(o) {
+  const brandId = o.brand_id || o.brandId;
+  const serviceId = o.service_id || o.serviceId;
+  const currency = o.offer_currency || o.currency;
+  return { ...(brandId && { brandId }), ...(serviceId && { serviceId }), ...(currency && { currency }) };
+}
+
 async function offerOnG2g(d, offerId) {
   try {
     const o = (await d.mp.g2gGetOffer(offerId)) || {};
@@ -679,6 +686,7 @@ async function offerOnG2g(d, offerId) {
       qty: Number(o.actual_qty),
       sold: Number(o.total_success_order) || 0,
       ratings: Number(o.total_rating) || 0,
+      ...categoryFields(o),
     };
   } catch (e) {
     // Only "not found" means "off sale". Any other failure of the direct read
@@ -688,7 +696,7 @@ async function offerOnG2g(d, offerId) {
     try {
       const off = await d.mp.g2gListOffers({ pageSize: 100, maxPages: 10, status: d.mp.G2G_STATUS.DELISTED });
       const hit = (off || []).find((o) => str(o.offerId) === str(offerId));
-      if (hit) return { status: "delisted", title: str(hit.title), price: Number(hit.unitPrice), description: null, qty: null };
+      if (hit) return { status: "delisted", title: str(hit.title), price: Number(hit.unitPrice), description: null, qty: null, ...categoryFields(hit) };
       return { status: "unreadable (" + str(e && e.message) + ")" };
     } catch (e2) {
       return { status: "unreadable (" + str(e2 && e2.message) + ")" };
@@ -797,18 +805,19 @@ async function retireOffer(d, offerId, why, ctx = {}) {
 // last write, after the live offer has been read.
 async function rewriteOffer(d, action, set, ctx = {}) {
   const af = d.settings?.getAutoFarm?.() || {};
-  if (action.kind === "home" || af.g2gOneOfferPerGame === true || af.g2gTitleV2 === true) {
-    return guard.write(action.offerId, () => rewriteLocked(d, action, set, ctx));
+  if (action.kind === "home" || af.g2gOneOfferPerGame === true || af.g2gTitleV2 === true || guard.writing(action.offerId)) {
+    return guard.write(action.offerId, () => rewriteLocked(d, action, set, ctx, true));
   }
   return rewriteLocked(d, action, set, ctx);
 }
 
-async function rewriteLocked(d, action, set, ctx) {
+async function rewriteLocked(d, action, set, ctx, guarded = false) {
   const offerId = str(action.offerId);
   const now = ctx.now || Date.now();
   if (!set || !set._id) return { error: "the target set is gone" };
   const row = await d.MarketplaceListing.findOne({ marketplace: "g2g", externalId: offerId }).lean();
   if (!row) return { error: "no listing row" };
+  if (guarded && guard.protectedReason(row)) return { skipped: guard.protectedReason(row) };
   const f = rowFacts(row, null);
   const home = action.kind === "home" ? require("./g2gHomeOffers") : null;
   const upgrade = home ? row.status === "active" && !row.autoPaused : action.kind !== "rescue";
@@ -827,12 +836,14 @@ async function rewriteLocked(d, action, set, ctx) {
   }
 
   if (home) {
+    if (guard.textSignature(target) !== guard.textSignature(set)) return { skipped: "target text changed" };
     const why = await home.ready(d, row, target, action);
     if (why) return { skipped: why };
   }
 
   // What G2G shows before anything is touched — and what an undo puts back.
   const seen = await offerOnG2g(d, offerId);
+  if (home && home.wrongMarket(d, seen, action.brandId)) return { skipped: "G2G category or currency differs" };
   if (!upgrade && seen.status !== "delisted") return { skipped: "G2G shows it " + seen.status + " — left for the stock sync" };
   if (upgrade && seen.status !== "live") return { skipped: "G2G shows it " + seen.status + ", not on sale — left alone" };
   // The row is our copy; the owner can edit an offer on g2g.com or through the
@@ -879,13 +890,13 @@ async function rewriteLocked(d, action, set, ctx) {
   const marker = PARK_MARK + new Date().toISOString() + " | was $" + priceNow +
     (home ? " | home" : "") + " | -> set " + str(target._id);
   const marked = await d.MarketplaceListing.updateOne(
-    home ? guard.snapshot(row) :
+    guarded ? guard.snapshot(row) :
       { _id: row._id, set: row.set, status: "active", autoPaused: !!row.autoPaused, lastError: str(row.lastError) },
     { $set: { lastError: marker } },
   );
   if (!marked || marked.modifiedCount !== 1) return { skipped: "the row changed since the plan" };
   const mine = { _id: row._id, status: row.status, lastError: marker };
-  if (home) Object.assign(mine, { marketplace: "g2g", externalId: offerId, origin: "auto" });
+  if (guarded) Object.assign(mine, { marketplace: "g2g", externalId: offerId, origin: "auto" });
   // Take the mark off (with whatever else the row must say), if it is still ours.
   const clear = async (extra) => {
     const r = await d.MarketplaceListing.updateOne(mine, { $set: { lastError: "", ...extra } }).catch(() => null);
@@ -960,6 +971,7 @@ async function rewriteLocked(d, action, set, ctx) {
       if (!off.ok) return await undo("could not take it off sale first");
       // An order placed in its last seconds on sale shows now.
       if ((await paidOffers(d)).has(offerId)) {
+        if (home) return undo("a paid order arrived as it was taken down");
         await d.mp.g2gRelist(offerId);
         const back = await waitFor(d, offerId, (x) => x.status === "live");
         // Not shown on sale again yet: paused, so the stock sync relists it.
@@ -967,7 +979,7 @@ async function rewriteLocked(d, action, set, ctx) {
         return { skipped: "a paid order arrived as it was taken down — " + (back.ok ? "back on sale, untouched" : "untouched; the stock sync relists it") };
       }
     }
-    if (home && (!home.flags(d) || await home.held(d) || !await home.sourcePresent(d, target._id))) {
+    if (home && !await home.stillEligible(d, target)) {
       return undo("copy no longer eligible");
     }
     // 3. The new text and price, read back from G2G.
@@ -978,6 +990,10 @@ async function rewriteLocked(d, action, set, ctx) {
       inFlight = false;
       const took = await waitFor(d, offerId, (x) => x.status === "delisted" && sameTitle(x.title, title) && samePrice(x.price, price), TEXT_TRIES);
       if (!took.ok) return await undo("the new title and price did not show on G2G");
+    }
+    if (home) {
+      if ((await paidOffers(d)).has(offerId)) return undo("a paid order arrived before cutover");
+      if (!await home.stillEligible(d, target)) return undo("copy no longer eligible at cutover");
     }
     // 4. Only now the row follows. The mark stays on: the stock sync is still
     //    kept out until the live offer has been read. `rebundledAt` is what
@@ -991,7 +1007,7 @@ async function rewriteLocked(d, action, set, ctx) {
     };
     committing = true;
     const cas = await d.MarketplaceListing.updateOne(
-      { ...mine, set: row.set, ...(home ? { title: row.title, note: row.note ?? null } : {}) },
+      guarded ? { ...guard.snapshot(row, { marked: true }), ...mine } : { ...mine, set: row.set },
       {
         $set: {
           set: target._id,
@@ -1050,20 +1066,24 @@ async function rewriteLocked(d, action, set, ctx) {
   }
   if (!(stock > 0)) return later("no stock counted yet — the stock sync brings it back");
   done.stock = stock;
+  let relisting = false;
   try {
-    if (home && (!home.flags(d) || await home.held(d) || !await home.sourcePresent(d, target._id))) {
+    if (home && !await home.stillEligible(d, target)) {
       return stop("copy eligibility changed before relist");
     }
     await d.mp.g2gSetQuantity(offerId, stock);
-    if (home && (!home.flags(d) || !await d.MarketplaceListing.exists({ ...mine, set: target._id }))) {
+    if (home && (!await home.stillEligible(d, target) || !await d.MarketplaceListing.exists(guard.snapshot(fresh)))) {
       return stop("home changed before relist");
     }
+    relisting = true;
     await d.mp.g2gRelist(offerId);
   } catch (e) {
+    if (home && relisting) return { error: "home relist unanswered — left marked for recovery" };
     return later("the relist failed (" + str(e && e.message) + ") — the stock sync brings it back");
   }
   // 6. What buyers see now: the live offer, read directly.
   const live = await waitFor(d, offerId, (x) => x.status === "live");
+  if (home && !live.ok) return { error: "home live read unconfirmed — left marked for recovery" };
   if (!live.ok) return later("G2G did not show it on sale yet — the stock sync relists it");
   const wrong = action.sameBundle
     ? ""
@@ -1118,10 +1138,11 @@ async function recoverParked(d, now = Date.now()) {
   const out = [];
   for (const row of rows) {
     const home = row.lastError.includes("| home |");
+    if (guard.writing(row.externalId)) continue;
     const at = timeOf(str(row.lastError).slice(PARK_MARK.length).split(" ")[0]);
     if (at && now - at < PARK_STALE_MS) continue; // a rewrite may be running
     const offerId = str(row.externalId);
-    const mine = { _id: row._id, status: row.status, lastError: row.lastError, set: row.set };
+    const mine = home ? guard.snapshot(row) : { _id: row._id, status: row.status, lastError: row.lastError, set: row.set };
     // The price that goes back with the row's text. A row that had already
     // MOVED carries the new bundle's own price. One that had not is still the
     // old offer, and what G2G showed for it is in the mark — the row's copy
@@ -1150,6 +1171,10 @@ async function recoverParked(d, now = Date.now()) {
         const down = await d.mp.g2gDelist(offerId).then(() => true, () => false);
         await stop("an interrupted rewrite left it ON SALE with a text that is not its row's — " + (down ? "taken off sale" : "and it could NOT be taken off sale: delist it on G2G now") + "; check it on G2G");
       }
+      continue;
+    }
+    if (home && [title, row.description].some((s) => require("./g2gChatText").hasWebAddress(s || ""))) {
+      await stop("recovery text contains an address — check the offer by hand");
       continue;
     }
     let wrote = false;

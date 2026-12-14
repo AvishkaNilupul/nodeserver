@@ -1263,13 +1263,12 @@ async function copiesMadeSince(d, since) {
 // Only rows this lister made (COPY_MARK). Returns what came down.
 async function sweepCopies({ deps, now = Date.now(), limit = 2 } = {}) {
   const d = deps || defaultDeps();
-  const protect = cfg().g2gOneOfferPerGame;
+  const homes = cfg().g2gOneOfferPerGame;
   const rows = (
     (await d.MarketplaceListing.find(
       // Shelf copies only: a held unit shares nobody's shelf, and comes off
       // by its own rules (noclaimListings' expiry and health steps).
       { marketplace: { $in: SHELF_MARKETS }, noclaimStock: true, status: "active" },
-      protect ? undefined : { set: 1, marketplace: 1, externalId: 1, note: 1, title: 1 },
     ).lean()) || []
   ).filter((r) => str(r.note).includes(COPY_MARK));
   if (!rows.length) return [];
@@ -1286,39 +1285,36 @@ async function sweepCopies({ deps, now = Date.now(), limit = 2 } = {}) {
   let tries = 0;
   for (const r of rows) {
     if (kept.has(str(r.set))) continue;
-    if (protect && (require("./g2gOfferGuard").protectedReason(r) || !require("./g2gHomeOffers").copy(r))) continue;
+    // A converted home retains its protection even after rollback. The
+    // legacy path stays as it was for rows that predate either switch.
+    const protect = r.marketplace === "g2g" && (homes || r.g2gCopyHistory?.length);
+    if (protect && !require("./g2gHomeOffers").sweepable(r)) continue;
     if (tries >= limit) break;
     tries++;
-    const sweep = async () => {
-      if (protect) {
-        const guard = require("./g2gOfferGuard");
-        const seen = await require("./g2gEvergreen").offerOnG2g(homeDeps(d), r.externalId);
-        if (!["live", "delisted"].includes(seen.status) ||
-            !require("./g2gEvergreen").sameTitle(seen.title, r.title) ||
-            !await d.MarketplaceListing.exists(guard.snapshot(r))) return false;
-      }
-      await d.delistCopy(r.marketplace, str(r.externalId));
-      const suffix = " — taken down " + new Date(now).toISOString().slice(0, 16).replace("T", " ") + "Z" + SWEPT_MARK;
-      const result = await d.MarketplaceListing.updateOne(
-        protect ? require("./g2gOfferGuard").snapshot(r) : { _id: r._id, status: "active" },
-        {
-          $set: {
-            status: "delisted", autoPaused: false, lastError: "",
-            note: protect ? str(r.note).slice(0, 600 - suffix.length) + suffix : (str(r.note) + suffix).slice(0, 600),
-          },
-        },
-      );
-      return !protect || result?.modifiedCount === 1;
-    };
     try {
-      const done = protect ? await require("./g2gOfferGuard").write(r.externalId, sweep) : await sweep();
-      if (done !== true) continue;
+      if (protect) {
+        const swept = await require("./g2gHomeOffers").sweep(homeDeps(d), r, now);
+        if (swept !== true) continue;
+      } else {
+        await d.delistCopy(r.marketplace, str(r.externalId));
+      }
     } catch (e) {
       // Still on sale: the stock sync keeps its quantity honest, and the next
       // pass tries again. The market is not answering — the others wait too.
       console.error("autofarmOffers: copy " + r.marketplace + " " + r.externalId + " could not be taken down:", e && e.message);
       break;
     }
+    if (!protect) await d.MarketplaceListing.updateOne(
+      { _id: r._id, status: "active" },
+      {
+        $set: {
+          status: "delisted",
+          autoPaused: false,
+          lastError: "",
+          note: (str(r.note) + " — taken down " + new Date(now).toISOString().slice(0, 16).replace("T", " ") + "Z" + SWEPT_MARK).slice(0, 600),
+        },
+      },
+    );
     down.push({ market: r.marketplace, externalId: str(r.externalId), title: str(r.title) });
     try {
       Promise.resolve(
@@ -1356,6 +1352,7 @@ async function homeDecision(d, shelf, e, made, c, dayStart, selection) {
   const h = require("./g2gHomeOffers");
   if (made + h.copyAdjustment(shelf, dayStart) >= c.copiesPerDay) return { skip: "daily limit reached" };
   if (h.busy(shelf)) return { skip: "G2G rewrite marked or stopped" };
+  if (shelf.rows.some((r) => str(r.set) === e.setId)) return { skip: "target already listed" };
   if (h.previous(shelf, e.setId)) return { skip: "already copied on a home" };
   if (await h.held(d)) return { skip: "unfinished copy HOLD" };
   const { home, blocked } = selection || await h.choose(d, shelf, e.category.brandId);
@@ -1384,6 +1381,7 @@ async function planHomes({ deps, now = Date.now() } = {}) {
   const resting = memory.copyPauseUntil > now || records.some((x) => now - x.rec.at < COPY_PAUSE_MS);
   const off = !c.on || !c.eldoradoOn || !c.g2gOn || !d.ncs.deliveryEnabled() || !c.copyMarkets.includes("g2g");
   const results = [];
+  let paid;
   for (const [brandId, game] of games) {
     const selection = await h.choose(d, shelf, brandId);
     const { home, blocked } = selection;
@@ -1400,6 +1398,17 @@ async function planHomes({ deps, now = Date.now() } = {}) {
       if ((e.category?.brandId || "unknown:" + e.key) !== brandId) continue;
       let skip = e.skip || retryReason(e, now) || (resting && "copy pause");
       if (!skip) skip = (await homeDecision(d, shelf, e, made, c, start, selection)).skip;
+      if (home && !skip) {
+        try {
+          skip = await h.ready(d, row, e.set, h.move(row, e), { preview: true });
+          if (!skip) {
+            paid ||= await eg.paidOffers(d);
+            if (paid.has(str(row.externalId))) skip = "a paid order is waiting on this offer";
+          }
+        } catch (err) {
+          skip = "home preflight failed: " + err.message;
+        }
+      }
       if (skip) {
         info.next = { set: e.setId, skip };
         continue;
@@ -1450,7 +1459,8 @@ async function copyPass(c, d, out, skip, { dryRun, now }) {
           const hd = homeDeps(d);
           const h = require("./g2gHomeOffers");
           if (!h.flags(hd)) return { skipped: "G2G delivery or copy disabled" };
-          const decision = await homeDecision(hd, await h.inventory(hd), e, made, c, dayStart);
+          const count = await copiesMadeSince(hd, dayStart) + records.filter((x) => x.rec.at >= dayStart.getTime()).length;
+          const decision = await homeDecision(hd, await h.inventory(hd), e, count, c, dayStart);
           if (decision.skip) return { skipped: decision.skip };
           return copyOne(e, c, hd, dryRun, now, decision.home);
         };
@@ -1668,13 +1678,16 @@ async function copyOne(e, c, d, dryRun, now = Date.now(), home = null) {
 // "" when none could be built.
 function offerText(d, market, game, campaign, items, goneAt, v2 = null) {
   const max = COPY_TITLE_MAX[market] || TITLE_MAX;
-  const drops = [];
-  for (const it of items || []) {
-    for (let i = 0; i < copiesOf(it); i++) drops.push({ name: it.name, game: it.game, itemKey: it.itemKey, imageURL: it.image });
+  let { title, description } = v2 || {};
+  if (!v2) {
+    const drops = [];
+    for (const it of items || []) {
+      for (let i = 0; i < copiesOf(it); i++) drops.push({ name: it.name, game: it.game, itemKey: it.itemKey, imageURL: it.image });
+    }
+    const ual = d.ual();
+    title = fullTitle(game, campaign, items, max) || str(ual.listingTitle(game, drops, null)).slice(0, max);
+    description = str(ual.listingDescription(game, drops, market, null));
   }
-  const ual = d.ual();
-  const title = v2 ? v2.title : fullTitle(game, campaign, items, max) || str(ual.listingTitle(game, drops, null)).slice(0, max);
-  let description = v2 ? v2.description : str(ual.listingDescription(game, drops, market, null));
   if (Number.isFinite(goneAt)) {
     // A day before the copies are due to leave, to the minute and in UTC —
     // the moment the offer itself comes off sale, so the line is never in the

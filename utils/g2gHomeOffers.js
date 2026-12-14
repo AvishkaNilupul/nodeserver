@@ -2,7 +2,7 @@
 
 const eg = require("./g2gEvergreen");
 const guard = require("./g2gOfferGuard");
-const { COPY_MARK } = require("./autofarmOffers");
+const { COPY_MARK, SWEPT_MARK } = require("./autofarmOffers");
 
 function copy(row) {
   return row.noclaimStock === true && !row.autoClaimSet && String(row.note).includes(COPY_MARK);
@@ -21,6 +21,32 @@ function candidate(row) {
   return !guard.protectedReason(row) && (copy(row) || (row.autoClaimSet === true && !row.noclaimStock));
 }
 
+function sweepable(row) {
+  return row.status === "active" && copy(row) && !guard.protectedReason(row);
+}
+
+async function sweep(d, row, now) {
+  return guard.write(row.externalId, async () => {
+    if (!sweepable(row)) return false;
+    const seen = await eg.offerOnG2g(d, row.externalId);
+    if (!["live", "delisted"].includes(seen.status) || !eg.sameTitle(seen.title, row.title)) return false;
+    const match = guard.snapshot(row);
+    if (await d.MarketplaceListing.exists({ marketplace: "g2g", _id: { $ne: row._id }, externalId: row.externalId }) ||
+        await d.MarketplaceListing.exists({ marketplace: "eldorado", set: row.set, status: "active", noclaimStock: true }) ||
+        !await d.MarketplaceListing.exists(match)) return false;
+    if (seen.status === "live") await d.delistCopy("g2g", String(row.externalId));
+    const suffix = " — taken down " + new Date(now).toISOString().slice(0, 16).replace("T", " ") + "Z" + SWEPT_MARK;
+    const note = String(row.note).slice(0, 600 - suffix.length) + suffix;
+    const fields = { status: "delisted", autoPaused: false, lastError: "", note };
+    // A sold copy can lose its source before its first rewrite.
+    if (!row.g2gCopyHistory?.length && sales(row).sales) {
+      fields.g2gCopyHistory = [{ set: row.set, at: row.createdAt }];
+    }
+    const result = await d.MarketplaceListing.updateOne(match, { $set: fields });
+    return result?.modifiedCount === 1;
+  });
+}
+
 // Read ALL rows for identity checks. Delivery looks up externalId without status.
 async function inventory(d) {
   const rows = await d.MarketplaceListing.find({ marketplace: "g2g" }).lean();
@@ -30,7 +56,7 @@ async function inventory(d) {
   for (const row of rows) {
     if (ids.has(row.externalId)) duplicates.add(row.externalId);
     ids.add(row.externalId);
-    if (row.set && !guard.protectedReason(row)) keys.add(String(row.set));
+    if (row.set) keys.add(String(row.set));
   }
   const sets = keys.size ? await d.DropSet.find({ _id: { $in: [...keys] } },
     { items: 1, coverGame: 1, stockSource: 1, name: 1, note: 1 }).lean() : [];
@@ -56,9 +82,16 @@ async function choose(d, shelf, brandId) {
     const seen = await eg.offerOnG2g(d, row.externalId);
     if (!["live", "delisted"].includes(seen.status) || !seen.title) return { blocked: "home unreadable on G2G" };
     if (!eg.sameTitle(seen.title, row.title)) continue;
+    if (wrongMarket(d, seen, brandId)) return { blocked: "G2G category or currency differs" };
     return { home: entry };
   }
   return {};
+}
+
+function wrongMarket(d, seen, brandId) {
+  return (seen.brandId && String(seen.brandId) !== String(brandId)) ||
+    (seen.serviceId && d.mp.G2G_ITEMS_SERVICE && seen.serviceId !== d.mp.G2G_ITEMS_SERVICE) ||
+    (seen.currency && String(seen.currency).toUpperCase() !== "USD");
 }
 
 function sourcePresent(d, set) {
@@ -113,8 +146,14 @@ async function overlaps(d, target, row) {
   });
 }
 
-async function ready(d, row, target, action) {
-  if (!flags(d)) return "home rewrites or delivery switched off";
+async function stillEligible(d, target) {
+  if (!flags(d) || await held(d) || !await sourcePresent(d, target._id)) return false;
+  const fresh = await d.DropSet.findById(target._id).lean();
+  return !!fresh && guard.textSignature(target) === guard.textSignature(fresh);
+}
+
+async function ready(d, row, target, action, { preview = false } = {}) {
+  if (!preview && !flags(d)) return "home rewrites or delivery switched off";
   if (!candidate(row) || !sales(row).sales || String(row._id) !== action.rowId ||
       row.title !== action.fromTitle || row.status !== action.fromStatus) return "home changed";
   const why = refusal({ row }, target._id);
@@ -159,11 +198,17 @@ function copyAdjustment(shelf, start) {
   return extra;
 }
 
+function move(row, e) {
+  return {
+    kind: "home", offerId: row.externalId, rowId: String(row._id), fromSet: row.set,
+    fromTitle: row.title, fromStatus: row.status, brandId: e.category.brandId,
+  };
+}
+
 async function rewrite(d, home, e, summary, description) {
   const { row } = home;
   const action = {
-    kind: "home", offerId: row.externalId, rowId: String(row._id), fromSet: row.set,
-    fromTitle: row.title, fromStatus: row.status, brandId: e.category.brandId,
+    ...move(row, e),
     title: summary.title, description, price: summary.price, quantity: summary.quantity,
   };
   const result = await eg.rewriteOffer(d, action, e.set);
@@ -184,5 +229,5 @@ async function rewrite(d, home, e, summary, description) {
   return { ...summary, ...result, listingId: action.rowId, externalId: action.offerId, quantity: result.stock };
 }
 
-module.exports = { copy, sales, candidate, inventory, choose, sourcePresent, flags, busy,
-  previous, refusal, conversion, held, ready, rewrite, copyAdjustment };
+module.exports = { copy, sales, candidate, sweepable, sweep, inventory, choose, sourcePresent, flags, busy,
+  previous, refusal, conversion, held, ready, rewrite, copyAdjustment, move, stillEligible, wrongMarket };

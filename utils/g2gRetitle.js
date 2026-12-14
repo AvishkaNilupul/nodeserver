@@ -14,8 +14,7 @@ function enabled(d) {
 async function changeTitle(d, row, set, title) {
   const id = row.externalId;
   const fresh = await d.DropSet.findById(set._id).lean();
-  if (!fresh || eg.setGame(fresh) !== eg.setGame(set) ||
-      eg.itemsSignature(fresh.items) !== eg.itemsSignature(set.items)) return { skipped: "set changed" };
+  if (!fresh || guard.textSignature(fresh) !== guard.textSignature(set)) return { skipped: "set changed" };
   const before = await eg.offerOnG2g(d, id);
   const skip = remoteReason(row, before);
   if (skip) return { skipped: skip };

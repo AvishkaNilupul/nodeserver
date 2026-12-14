@@ -19,14 +19,23 @@ function protectedReason(row) {
 
 // Use the same identity + snapshot at the mark and at the title-only CAS.
 // Match missing legacy fields as missing. Never coerce missing origin to auto.
-function snapshot(row) {
+function snapshot(row, { marked = false } = {}) {
   const query = {};
   for (const key of ["_id", "marketplace", "externalId", "origin", "status", "set", "title",
     "note", "autoPaused", "lastError", "updatedAt", "rentFarm", "bulkOfferId", "bulkPackSize",
     "accountOffer", "unclaimedGame", "funpaySource", "autoClaimSet", "noclaimStock"]) {
     query[key] = row[key] ?? null;
   }
+  // The mark itself updates the timestamp.
+  if (marked) delete query.updatedAt;
   return query;
+}
+
+// Unlike an inventory comparison, a text change depends on item order,
+// exact spelling and game as well as keys and quantities.
+function textSignature(set) {
+  return JSON.stringify([set.coverGame, set.stockSource,
+    (set.items || []).map((it) => [it.game, it.itemKey, it.name, Number(it.qty) || 1])]);
 }
 
 // Durable evergreen marks protect a row across restarts. In the server also
@@ -57,4 +66,5 @@ async function write(id, fn) {
   }
 }
 
-module.exports = { protectedReason, snapshot, enterReader, write };
+module.exports = { protectedReason, snapshot, textSignature, enterReader, write,
+  writing: (id) => writers.has(String(id)) };
