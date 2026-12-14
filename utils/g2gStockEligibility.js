@@ -194,7 +194,11 @@ function proofIdentityError(reason) {
 // original handover. Missing identity or two aliases of one account cannot
 // establish delivery of two distinct accounts.
 async function assertDistinctArchiveIdentities(listing, units, {deps} = {}) {
-  if (listing?.accountOffer || listing?.noclaimStock || listing?.unclaimedGame) return true;
+  // Archive receipts survive a home conversion. Only new ledger orders
+  // carry contentId instead of archive accountId. Preserve alias checks for
+  // the earlier orders, including a malformed receipt missing an identity.
+  const archiveHistory = listing?.g2gCopyHistory?.length && units.some(u => u.accountId || !u.contentId);
+  if (listing?.accountOffer || (listing?.noclaimStock && !archiveHistory) || listing?.unclaimedGame) return true;
   const ids = (units || []).map(u => str(u.accountId));
   if (ids.some(id => !id)) throw proofIdentityError("an archived handover has no account identity; original manual evidence is required");
   const accounts = await readIdentityAccounts(dependencies(deps), [...new Set(ids)]);

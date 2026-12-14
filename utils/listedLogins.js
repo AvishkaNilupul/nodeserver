@@ -18,7 +18,12 @@ const MarketplaceListing = require("../models/MarketplaceListing");
 async function loginsOnActiveListings() {
   const listed = new Set();
   const rows = await MarketplaceListing.find(
-    { status: "active" },
+    // A G2G home between bundles leaves its old stock split (delisted),
+    // but keeps exactly the same sold-account exclusion as when active.
+    { $or: [
+      { status: "active" },
+      { marketplace: "g2g", status: "delisted", origin: "auto", "g2gCopyHistory.0": { $exists: true } },
+    ] },
     { accountLogin: 1, units: 1 },
   ).lean();
   for (const r of rows) {
