@@ -279,7 +279,9 @@ async function history(api, id) {
   );
   // A question asked on an offer before any sale has no order yet.
   const hasOrder = validId(orderId) || (typeof orderId === "string" && /^[1-9]\d{0,14}$/.test(orderId));
-  check(hasOrder || ((orderId == null || orderId === 0) && data.objectIdType !== "Order"));
+  // PA spells the type "order" (seen live 2026-12-14); compare case-blind.
+  const isOrder = String(data.objectIdType || "").toLowerCase() === "order";
+  check(hasOrder || ((orderId == null || orderId === 0) && !isOrder));
   check(Array.isArray(comments) && comments.length);
   const rows = comments.map((c) => {
     check(typeof c?.memberName === "string" && typeof c.content === "string");

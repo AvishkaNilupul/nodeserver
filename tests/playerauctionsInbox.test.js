@@ -203,10 +203,16 @@ test("PA's own zone-less times read as US Pacific, daylight saving included", as
 });
 
 test("a pre-sale offer question opens without an order; an order thread must name one", async () => {
-  const offer = { ...thread(), objectIdType: "Offer", orderId: 0 };
-  const f = fixture([ok(offer), ok({ ...offer, orderId: null }), ok({ ...thread(), objectIdType: "Order", orderId: 0 })]);
+  const offer = { ...thread(), objectIdType: "offer", orderId: 0 };
+  const f = fixture([
+    ok(offer),
+    ok({ ...offer, orderId: null }),
+    ok({ ...thread(), objectIdType: "order", orderId: 0 }),
+    ok({ ...thread(), objectIdType: "Order", orderId: null }),
+  ]);
   assert.equal((await f.run(open)).threads[0].order, null);
   assert.equal((await f.run(open)).threads[0].order, null);
+  await assert.rejects(f.run(open), /incomplete/);
   await assert.rejects(f.run(open), /incomplete/);
 });
 
