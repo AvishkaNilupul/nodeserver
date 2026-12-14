@@ -355,17 +355,52 @@ test("G2G publisher stamps a new automatic copy at creation, a form field cannot
   const Listing = require("../models/MarketplaceListing");
   const mp = require("../utils/marketplaces");
   const rows = [];
+  const af = { g2gOneOfferPerGame: false };
+  t.mock.method(settings, "getAutoFarm", () => af);
   t.mock.method(settings, "getNoclaimShopSettings", () => ({ enabled: true, autoDeliver: true }));
   t.mock.method(ncs, "stockForListing", async () => 2);
   t.mock.method(ncs, "stockForSet", async () => ({ free: 4 }));
   t.mock.method(mp, "g2gPublish", async () => ({ externalId: "G" + rows.length }));
+  t.mock.method(Listing, "exists", async ({ externalId }) => externalId === "G2");
   t.mock.method(Listing, "create", async (row) => { rows.push(row); return { ...row, _id: rows.length }; });
   const context = { set: { _id: "s", stockSource: "noclaim", items: [reward("Sword")] },
     title: "Drops", description: "House", priceUsd: 1, body: { g2gAutoCopy: true, g2g: { qty: 4 } } };
   assert.ok((await nl.publishNoclaim("g2g", context)).success);
+  assert.match((await nl.publishNoclaim("g2g", { ...context, g2gAutoCopy: true })).message, /switched off/);
+  af.g2gOneOfferPerGame = true;
   assert.ok((await nl.publishNoclaim("g2g", { ...context, g2gAutoCopy: true })).success);
+  assert.match((await nl.publishNoclaim("g2g", { ...context, g2gAutoCopy: true })).message, /existing offer id/);
+  assert.equal(rows.length, 2);
   assert.equal(rows[0].origin, "manual");
   assert.equal(rows[1].origin, "auto");
   assert.equal(rows[1].qtyTarget, 2);
   assert.ok(rows[1].note.includes(ao.COPY_MARK));
+});
+
+test("both G2G switches leave the Gameflip copy request unchanged", async (t) => {
+  const w = world(t, { af: { autofarmOfferCopyMarkets: ["gameflip"], g2gOneOfferPerGame: false } });
+  w.holdings[0].items[0].waves = [{ campaign: "Winter", qty: 2 }];
+  w.deps.vaultMinLifeMs = () => day;
+  w.deps.vaultAllowed = () => true;
+  w.deps.buildCover = async () => "fixture";
+  w.deps.unlink = async () => {};
+  await w.run();
+  assert.equal(w.published[0].market, "gameflip");
+  const before = structuredClone(w.published[0]);
+  w.af.g2gOneOfferPerGame = true;
+  w.af.g2gTitleV2 = true;
+  await w.run();
+  assert.deepEqual(w.published[1], before);
+  assert.equal(w.calls.length, 0);
+});
+
+test("title v2 alone keeps ordinary G2G publication and its claim deadline", async (t) => {
+  const w = world(t, { af: { g2gTitleV2: true, g2gOneOfferPerGame: false } });
+  w.holdings[0].items[0].waves = [{ campaign: "Winter", qty: 2 }];
+  await w.run();
+  const { input } = w.published[0];
+  assert.equal(input.g2gAutoCopy, undefined);
+  assert.match(input.title, /^Twitch Drops \| 3 Items/);
+  assert.match(input.description, /claim these before .* UTC\./);
+  assert.equal(w.calls.length, 0);
 });

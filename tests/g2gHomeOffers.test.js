@@ -65,3 +65,38 @@ test("the server cannot acquire a writer during delivery, stock sync or another 
   await assert.rejects(guard.write("A", () => { throw Error("fail"); }));
   assert.equal(await guard.write("A", () => 2), 2);
 });
+
+test("the actual listing schema retains archive receipts and order progress in copy mode", async () => {
+  const Listing = require("../models/MarketplaceListing");
+  const ncs = require("../utils/noclaimStock");
+  const id = () => new (require("mongoose").Types.ObjectId)();
+  const archived = new Listing({
+    marketplace: "g2g", origin: "auto", autoClaimSet: true, set: id(),
+    externalId: "G", title: "Drops", status: "active", accountLogin: "Alice",
+    units: [{ login: "Alice", accountId: "id", orderId: "Order", deliveredAt: new Date(), g2gHandoverHash: "abc" }],
+    g2gOrderProgress: [{ orderId: "Order", purchasedQty: 1 }],
+  });
+  const before = archived.toObject();
+  assert.equal(before.g2gCopyHistory, undefined);
+  const target = { _id: id(), items: [{ name: "Sword", game: "Game", qty: 2 }] };
+  const at = new Date();
+  archived.$set(home.conversion(before, target, at, ncs));
+  await archived.validate();
+  const saved = archived.toObject();
+  for (const key of ["_id", "externalId", "accountLogin", "units", "g2gOrderProgress"]) {
+    assert.deepEqual(saved[key], before[key]);
+  }
+  assert.deepEqual(saved.g2gCopyHistory, [{ set: target._id, at }]);
+  assert.equal(saved.autoClaimSet, false);
+  assert.equal(saved.noclaimStock, true);
+  assert.deepEqual(saved.rebundledAt, at);
+});
+
+test("a known brand, item service or currency mismatch cannot be a home", async () => {
+  const offer = row("A", 1, 1);
+  for (const extra of [{ brand_id: "Other" }, { service_id: "Account" }, { offer_currency: "EUR" }]) {
+    const d = { ...deps, mp: { ...deps.mp, G2G_ITEMS_SERVICE: "Drops",
+      g2gGetOffer: async () => ({ ...await deps.mp.g2gGetOffer("A"), ...extra }) } };
+    assert.match((await home.choose(d, shelf(offer), "Game")).blocked, /category or currency/);
+  }
+});

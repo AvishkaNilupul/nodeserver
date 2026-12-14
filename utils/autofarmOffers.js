@@ -1287,7 +1287,8 @@ async function sweepCopies({ deps, now = Date.now(), limit = 2 } = {}) {
     if (kept.has(str(r.set))) continue;
     // A converted home retains its protection even after rollback. The
     // legacy path stays as it was for rows that predate either switch.
-    const protect = r.marketplace === "g2g" && (homes || r.g2gCopyHistory?.length);
+    const protect = r.marketplace === "g2g" && (homes || r.g2gCopyHistory?.length ||
+      /^evergreen: .*\| home |^evergreen: STOPPED — home /.test(r.lastError));
     if (protect && !require("./g2gHomeOffers").sweepable(r)) continue;
     if (tries >= limit) break;
     tries++;
@@ -1628,7 +1629,7 @@ async function copyOne(e, c, d, dryRun, now = Date.now(), home = null) {
   await unlock();
   // What tells this row from one the owner published by hand (sweepCopies).
   let tagged = autoCopy && str(r.note).includes(COPY_MARK);
-  for (let i = 0; i < 2 && !tagged; i++) {
+  for (let i = 0; !autoCopy && i < 2 && !tagged; i++) {
     try {
       await d.MarketplaceListing.updateOne({ _id: r.id }, { $set: { note: (str(r.note) || "no-claim auto-delivery") + COPY_MARK } });
       tagged = true;
