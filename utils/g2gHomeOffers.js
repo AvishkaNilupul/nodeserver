@@ -100,6 +100,40 @@ function sourcePresent(d, set) {
   });
 }
 
+// Quantity can be unavailable at cutover, or a restart can leave the
+// verified row off sale. Finish that move with the same live read as the
+// original writer. Called only under the stock worker's offer guard.
+async function resume(d, row, stock) {
+  const id = row.externalId;
+  // A hydrated stock row can include defaults absent from the original
+  // document. Build the conditional write from a fresh lean read.
+  const fresh = await d.MarketplaceListing.findById(row._id).lean();
+  if (!fresh || !sweepable(fresh) || !fresh.autoPaused || fresh.externalId !== id ||
+      String(fresh.set) !== String(row.set) || fresh.title !== row.title ||
+      fresh.price !== row.price || fresh.description !== row.description) throw Error("paused home changed");
+  const seen = await eg.offerOnG2g(d, id);
+  const matches = (x) => eg.sameTitle(x.title, row.title) && eg.samePrice(x.price, row.price);
+  if (seen.status !== "delisted" || !matches(seen)) throw Error("paused home differs on G2G — check by hand");
+  await d.mp.g2gSetQuantity(id, stock);
+  const match = guard.snapshot(fresh);
+  if (!eg.g2gIsLive(d) || !d.ncs.deliveryEnabled() || !await sourcePresent(d, row.set) ||
+      !await d.MarketplaceListing.exists(match)) throw Error("home or source changed before relist");
+  try {
+    await d.mp.g2gRelist(id);
+  } catch {
+    // The response may have been lost. Only a live read proves success.
+  }
+  const live = await eg.waitFor(d, id, (x) => x.status === "live");
+  if (live.ok && matches(live.seen) && eg.sameDescription(live.seen.description, row.description)) {
+    const saved = await d.MarketplaceListing.updateOne(match, { $set: { autoPaused: false, qtyTarget: stock } }).catch(() => null);
+    if (saved?.modifiedCount === 1) return;
+  }
+  const down = await d.mp.g2gDelist(id).then(() => true, () => false);
+  const error = eg.STOP_MARK + "home relist could not be verified" + (down ? " — taken down" : " — delist by hand");
+  await d.MarketplaceListing.updateOne(match, { $set: { lastError: error } });
+  throw Error(error);
+}
+
 function flags(d) {
   return d.settings.getAutoFarm()?.g2gOneOfferPerGame === true && eg.g2gIsLive(d) && d.ncs.deliveryEnabled();
 }
@@ -229,5 +263,5 @@ async function rewrite(d, home, e, summary, description) {
   return { ...summary, ...result, listingId: action.rowId, externalId: action.offerId, quantity: result.stock };
 }
 
-module.exports = { copy, sales, candidate, sweepable, sweep, inventory, choose, sourcePresent, flags, busy,
+module.exports = { copy, sales, candidate, sweepable, sweep, inventory, choose, sourcePresent, resume, flags, busy,
   previous, refusal, conversion, held, ready, rewrite, copyAdjustment, move, stillEligible, wrongMarket };

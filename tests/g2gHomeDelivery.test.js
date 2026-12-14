@@ -9,7 +9,7 @@ const { assertDistinctArchiveIdentities } = require("../utils/g2gStockEligibilit
 const { loginsOnActiveListings } = require("../utils/listedLogins");
 const at = Date.UTC(2026, 11, 15);
 const listing = {
-  _id: "row", set: "new", marketplace: "g2g", externalId: "offer", origin: "auto",
+  _id: "row", set: "new", marketplace: "g2g", externalId: "offer", origin: "auto", title: "New drops",
   noclaimStock: true, rebundledAt: new Date(at), g2gCopyHistory: [{ set: "new", at: new Date(at) }],
   units: [{ login: "Alice", orderId: "earlier", accountId: "archive" }],
 };

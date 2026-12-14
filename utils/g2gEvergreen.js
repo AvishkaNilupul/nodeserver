@@ -862,8 +862,10 @@ async function rewriteLocked(d, action, set, ctx, guarded = false) {
   // An upgrade and a same-bundle move leave the price where it is: more items,
   // or the same ones, for what the offer costs now.
   const price = !home && (action.sameBundle || upgrade) ? priceNow : round2(action.price);
-  if (home) {
-    if (!(seen.price > 0) || action.sameBundle || !Number.isFinite(price)) return { skipped: "invalid home rewrite" };
+  if (home && (!(seen.price > 0) || action.sameBundle || !Number.isFinite(price))) {
+    return { skipped: "invalid home rewrite" };
+  }
+  if (guarded) {
     const { hasWebAddress } = require("./g2gChatText");
     if ([title, description, old.title, old.description].some(hasWebAddress)) return { skipped: "unsafe listing address" };
   }
@@ -1137,7 +1139,7 @@ async function recoverParked(d, now = Date.now()) {
   const rows = await markedRows(d, PARK_RE);
   const out = [];
   for (const row of rows) {
-    const home = row.lastError.includes("| home |");
+    const home = guard.homeMark(row.lastError);
     if (guard.writing(row.externalId)) continue;
     const at = timeOf(str(row.lastError).slice(PARK_MARK.length).split(" ")[0]);
     if (at && now - at < PARK_STALE_MS) continue; // a rewrite may be running
@@ -1166,7 +1168,8 @@ async function recoverParked(d, now = Date.now()) {
       if (row.status === "active" && sameTitle(seen.title, title) &&
           (!home || !movedAlready || (ok(seen) && sameDescription(seen.description, row.description)))) {
         const r = await d.MarketplaceListing.updateOne(mine, { $set: { lastError: "", autoPaused: false } }).catch(() => null);
-        out.push({ offerId, title, reopened: !!(r && r.modifiedCount === 1), why: "an interrupted rewrite that had not started — still on sale, untouched" });
+        out.push({ offerId, title, reopened: !!(r && r.modifiedCount === 1),
+          why: home && movedAlready ? "verified the rewritten home on sale" : "an interrupted rewrite that had not started — still on sale, untouched" });
       } else {
         const down = await d.mp.g2gDelist(offerId).then(() => true, () => false);
         await stop("an interrupted rewrite left it ON SALE with a text that is not its row's — " + (down ? "taken off sale" : "and it could NOT be taken off sale: delist it on G2G now") + "; check it on G2G");
@@ -1202,7 +1205,7 @@ async function recoverParked(d, now = Date.now()) {
 async function markedRows(d, re) {
   const rows = await d.MarketplaceListing.find({ marketplace: "g2g", lastError: re }).lean();
   return (rows || []).filter((r) => {
-    const home = /\| home \||^evergreen: STOPPED — home /.test(r.lastError);
+    const home = guard.homeMark(r.lastError);
     if (!home) return r.status === "active";
     return !guard.protectedReason({ ...r, lastError: "" });
   });
@@ -1220,11 +1223,15 @@ async function stoppedRows(d) {
 async function reopenStopped(d, offerId) {
   const row = await d.MarketplaceListing.findOne({ marketplace: "g2g", externalId: offerId }).lean();
   if (!row) return { error: "no listing row" };
-  const closed = row.status === "delisted" && str(row.lastError).startsWith(STOP_MARK + "home ");
+  const home = guard.homeMark(row.lastError);
+  if (home && guard.protectedReason({ ...row, lastError: "" })) return { skipped: "protected home row" };
+  const closed = row.status === "delisted" && home;
   if ((!closed && row.status !== "active") || !STOP_RE.test(str(row.lastError))) return { skipped: "not a stopped row (" + row.status + (row.lastError ? ", " + str(row.lastError).slice(0, 60) : "") + ")" };
   const seen = await offerOnG2g(d, offerId);
   if (!readable(seen)) return { error: "G2G shows it " + seen.status };
-  if (!sameTitle(seen.title, row.title) || !samePrice(seen.price, row.price)) {
+  if (closed && seen.status !== "delisted") return { error: "closed home is still on sale" };
+  if (!sameTitle(seen.title, row.title) || !samePrice(seen.price, row.price) ||
+      (home && seen.status === "live" && !sameDescription(seen.description, row.description))) {
     return {
       error:
         'G2G shows "' + seen.title + '" at $' + seen.price + ', the row delivers "' + row.title + '" at $' + row.price +
@@ -1232,7 +1239,7 @@ async function reopenStopped(d, offerId) {
     };
   }
   const r = await d.MarketplaceListing.updateOne(
-    { _id: row._id, status: row.status, lastError: row.lastError },
+    home ? guard.snapshot(row) : { _id: row._id, status: row.status, lastError: row.lastError },
     { $set: { lastError: "", autoPaused: !closed && seen.status !== "live" } },
   );
   return r && r.modifiedCount === 1 ? { reopened: true, onSale: seen.status === "live" } : { error: "the row changed meanwhile" };
@@ -1606,6 +1613,7 @@ module.exports = {
   planGame,
   setGame,
   sameDescription,
+  samePrice,
   sameTitle,
   waitFor,
   // reading the shelf

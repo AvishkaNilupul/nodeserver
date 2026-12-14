@@ -2,6 +2,10 @@
 
 const { titlePackSize } = require("./bulkPacks/packMath");
 
+function homeMark(error) {
+  return /^evergreen: rewriting .*\| home \||^evergreen: STOPPED — home /.test(error);
+}
+
 function protectedReason(row) {
   if (row.marketplace !== "g2g") return "other marketplace";
   if (row.rentFarm || /\bAutomatic\s+Farming\b/i.test(row.title)) return "rent-farm";
@@ -66,5 +70,5 @@ async function write(id, fn) {
   }
 }
 
-module.exports = { protectedReason, snapshot, textSignature, enterReader, write,
+module.exports = { protectedReason, homeMark, snapshot, textSignature, enterReader, write,
   writing: (id) => writers.has(String(id)) };

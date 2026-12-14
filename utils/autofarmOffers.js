@@ -1287,8 +1287,8 @@ async function sweepCopies({ deps, now = Date.now(), limit = 2 } = {}) {
     if (kept.has(str(r.set))) continue;
     // A converted home retains its protection even after rollback. The
     // legacy path stays as it was for rows that predate either switch.
-    const protect = r.marketplace === "g2g" && (homes || r.g2gCopyHistory?.length ||
-      /^evergreen: .*\| home |^evergreen: STOPPED — home /.test(r.lastError));
+    const protect = r.marketplace === "g2g" &&
+      (homes || r.g2gCopyHistory?.length || require("./g2gOfferGuard").homeMark(r.lastError));
     if (protect && !require("./g2gHomeOffers").sweepable(r)) continue;
     if (tries >= limit) break;
     tries++;

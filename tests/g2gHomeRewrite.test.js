@@ -404,3 +404,50 @@ test("title v2 alone keeps ordinary G2G publication and its claim deadline", asy
   assert.match(input.description, /claim these before .* UTC\./);
   assert.equal(w.calls.length, 0);
 });
+
+test("a paused conversion checks the remote title before resuming and verifies the live description", async (t) => {
+  const w = world(t);
+  w.deps.realStockFor = async () => 0;
+  assert.equal((await w.run()).copies[0].relisted, false);
+  assert.equal(w.row.autoPaused, true);
+  const { resume } = require("../utils/g2gHomeOffers");
+  const run = () => resume({ ...w.deps, settings }, w.row, 3);
+  w.remote.title = "Changed by hand";
+  await assert.rejects(run(), /differs/);
+  assert.ok(!w.calls.includes("up"));
+  w.remote.title = w.row.title;
+  w.deps.mp.g2gSetQuantity = async (_, n) => w.calls.push("resume " + n);
+  w.hooks.live = () => { w.remote.description = "wrong"; };
+  await assert.rejects(run(), /STOPPED/);
+  assert.equal(w.remote.status, "delisted");
+  assert.match(w.row.lastError, /STOPPED/);
+});
+
+test("stock sync can finish a delayed home relist after the copier switch is turned back off", async (t) => {
+  const w = world(t);
+  w.deps.realStockFor = async () => 0;
+  await w.run();
+  w.af.g2gOneOfferPerGame = false;
+  w.deps.mp.g2gSetQuantity = async (_, n) => w.calls.push("resume " + n);
+  await require("../utils/g2gHomeOffers").resume({ ...w.deps, settings }, w.row, 3);
+  assert.ok(w.calls.includes("resume 3"));
+  assert.equal(w.row.qtyTarget, 3);
+  assert.equal(w.row.autoPaused, false);
+  assert.equal(w.remote.status, "live");
+});
+
+test("ordinary evergreen rewrite also uses v2 instead of the absorbed set's legacy title", async (t) => {
+  const w = world(t, { af: { g2gTitleV2: true, g2gOneOfferPerGame: false } });
+  const target = w.sets[1];
+  target.stockSource = "archive";
+  w.deps.mp.g2gSetQuantity = async () => {};
+  const result = await eg.rewriteOffer({ ...w.deps, settings }, {
+    kind: "upgrade", offerId: "G1", fromSet: "old", title: "Legacy", description: "Already prefixed",
+    price: 1, bundlePrice: 1,
+  }, target);
+  assert.equal(result.relisted, true);
+  assert.match(w.remote.title, /^Twitch Drops \| 3 Items/);
+  assert.equal(w.row.autoClaimSet, true);
+  assert.equal(w.row.description, "House");
+  assert.equal(w.row.g2gCopyHistory, undefined);
+});

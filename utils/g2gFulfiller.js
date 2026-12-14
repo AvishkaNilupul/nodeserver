@@ -837,7 +837,9 @@ function orderPredatesRewrite(listing, order) {
   if (!(listing.autoClaimSet && listing.set) && !listing.g2gCopyHistory?.length &&
       getAutoFarm()?.g2gOneOfferPerGame !== true) return "";
   const rewritten = new Date(listing.rebundledAt).getTime();
-  if (!Number.isFinite(rewritten)) return "";
+  if (!Number.isFinite(rewritten)) {
+    return listing.g2gCopyHistory?.length ? "home rewrite time unreadable — check the original order by hand" : "";
+  }
   // Payment can settle after a bundle change. On a copied offer require an
   // actual placement time (or the timestamp embedded in G2G's order id).
   const placed = orderPlacedAt(order, !listing.g2gCopyHistory?.length && !listing.noclaimStock);
@@ -936,7 +938,7 @@ async function deliverUnderGuard(order, { dryRun }) {
 
   // A crash can leave a home between the off-sale PUT and the row CAS.
   // Hold before recording allocation progress, including on a retry.
-  if (/^evergreen: .*\| home |^evergreen: STOPPED — home /.test(listing.lastError)) {
+  if (offerGuard.homeMark(listing.lastError)) {
     return { orderId, error: "G2G home rewrite unfinished; delivery held" };
   }
   if (listing.g2gCopyHistory?.length) {
@@ -2079,6 +2081,10 @@ async function syncStock() {
     }
     let real = null;
     const home = row.noclaimStock && row.g2gCopyHistory?.length;
+    if (home && offerGuard.protectedReason(row)) {
+      changes.push({ offer: row.externalId, skipped: offerGuard.protectedReason(row) });
+      return;
+    }
     try {
       // A recovered home may still be active and paused after the source
       // moved. Do not put its old shelf back on sale before the next sweep.
@@ -2203,6 +2209,11 @@ async function syncStock() {
         const bringBack = !!(row.autoPaused && bulkLive);
         if (!bringBack && !reassert && lastQtyWritten.get(offerKey) === real) {
           changes.push({ offer: row.externalId, unchanged: real });
+        } else if (home && bringBack) {
+          const eg = require("./g2gEvergreen");
+          await require("./g2gHomeOffers").resume({ ...eg.realDeps(), ncs: require("./noclaimStock") }, row, real);
+          lastQtyWritten.set(offerKey, real);
+          changes.push({ offer: row.externalId, set: real, relisted: true });
         } else {
           await mp.g2gSetQuantity(row.externalId, real);
           lastQtyWritten.set(offerKey, real);
