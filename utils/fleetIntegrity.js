@@ -68,7 +68,11 @@ async function readManagedHomes() {
   const blindFiles = [];
   for (const h of hosts.listHosts()) {
     const host = hosts.resolveHost(h.id);
-    if (!host) continue;
+    if (!host) {
+      unreadable.push(h.id + ": host not configured");
+      blindHosts.push(h.id);
+      continue;
+    }
     let files;
     try {
       files = (await hosts.readdir(host, { retries: 1 })).filter((f) => CONFIG_RE.test(f));
@@ -161,21 +165,37 @@ const lastAlert = new Map(); // key -> ms
 
 const tail = (secret) => "…" + String(secret).slice(-4);
 
+function checkedUsers(cfg) {
+  const users = cfg && cfg.TwitchSettings && cfg.TwitchSettings.TwitchUsers;
+  if (!Array.isArray(users) || users.some((u) => !u || typeof u.ClientSecret !== "string" || !u.ClientSecret.trim())) {
+    throw new Error("invalid bot config or missing ClientSecret");
+  }
+  return users;
+}
+
 // One read of every no-claim bot config: Map(ClientSecret -> { botId, login,
 // game }). Every entry counts, switched on or not — an account listed in a
 // no-claim config is that farm's. Throws unless the whole tree was read: the
 // trailer proves the output was not cut, and a config that does not parse
-// could hold anything. No no-claim host on this install, or no bots directory
-// on it, is an empty farm, not a failed read.
-async function readNoclaimHomes() {
+// could hold anything. Strict callers require a configured, nonempty fleet
+// and valid user arrays. A locked top-up can take its target from this read.
+async function readNoclaimHomes({ strict = false, configs = null } = {}) {
   const fleet = require("./noclaimFleet");
   const homes = new Map();
-  if (!hosts.resolveHost(fleet.HOST_ID)) return homes;
+  if (!hosts.resolveHost(fleet.HOST_ID)) {
+    if (strict) throw new Error("no-claim host not configured");
+    return homes;
+  }
   const dir = hosts.shq(fleet.BOTS_DIR);
+  // Glob bot directories first: expanding */Configuration/config.json
+  // silently omits inaccessible subdirectories. Retired placeholders and
+  // newly marked personal bots have no Configuration directory yet.
+  const check = strict
+    ? `[ -x "$d" ] || exit 1; [ -e "$d/Configuration" ] || continue; [ -f "$f" ] || exit 1; `
+    : `[ -f "$f" ] || continue; `;
   const out = await fleet.sh(
-    `if [ ! -d ${dir} ]; then echo "__NODIR__"; fi; n=0; ` +
-      `for f in ${dir}/*/Configuration/config.json; do [ -f "$f" ] || continue; ` +
-      `n=$((n+1)); echo "__CFG__$f"; cat "$f"; echo; done; echo "__END__$n"`,
+    `n=0; for d in ${dir}/*; do [ -d "$d" ] || continue; f="$d/Configuration/config.json"; ` +
+      check + `n=$((n+1)); echo "__CFG__$f"; cat "$f" || exit 1; echo; done; echo "__END__$n"`,
     { timeout: 45000 },
   );
   const text = String(out || "");
@@ -183,6 +203,7 @@ async function readNoclaimHomes() {
   if (!end) throw new Error("the no-claim configs were not read to the end");
   const chunks = text.slice(0, end.index).split("__CFG__").slice(1);
   if (chunks.length !== Number(end[1])) throw new Error("the no-claim config read is incomplete");
+  if (strict && !chunks.length) throw new Error("no no-claim configs found");
   for (const chunk of chunks) {
     const nl = chunk.indexOf("\n");
     const path = (nl < 0 ? chunk : chunk.slice(0, nl)).trim();
@@ -194,8 +215,9 @@ async function readNoclaimHomes() {
     } catch {
       throw new Error("no-claim bot " + botId + "'s config did not parse");
     }
+    if (configs) configs.set(botId, cfg);
     const games = Array.isArray(cfg && cfg.FavouriteGames) ? cfg.FavouriteGames : [];
-    for (const u of usersOf(cfg)) {
+    for (const u of strict ? checkedUsers(cfg) : usersOf(cfg)) {
       const s = String((u && u.ClientSecret) || "").trim();
       if (!s) continue;
       const own = Array.isArray(u.FavouriteGames) && u.FavouriteGames.length ? u.FavouriteGames : games;
@@ -203,6 +225,21 @@ async function readNoclaimHomes() {
     }
   }
   return homes;
+}
+
+// Recycling needs proof of absence, including disabled entries. Never use
+// the claim caches, their stale fallback, or the enabled-only mirror here.
+async function recycleHomes() {
+  const [noclaim, managed] = await Promise.all([
+    readNoclaimHomes({ strict: true }),
+    readManagedHomes(),
+  ]);
+  if (managed.unreadable.length) throw new Error("managed bot configs unreadable");
+  const secrets = new Set(noclaim.keys());
+  for (const h of managed.homes) {
+    for (const u of checkedUsers(h.cfg)) secrets.add(u.ClientSecret.trim());
+  }
+  return secrets;
 }
 
 // The no-claim homes, at most `maxAgeMs` old. When the tree cannot be read the
@@ -405,7 +442,7 @@ async function reportFencedRows(side, fence) {
     if (!rows.length) return 0;
     const where = (r) => {
       const s = String(r.clientSecret || "").trim();
-      if (side === "managed") {
+      if (side === "managed" || fence.homes?.has(s)) {
         const h = fence.homes && fence.homes.get(s);
         return h ? "no-claim bot " + h.botId : "a no-claim bot";
       }
@@ -459,6 +496,7 @@ module.exports = {
   readAllHomes,
   oneAccountOneBot,
   readNoclaimHomes,
+  recycleHomes,
   noclaimHomes,
   holdNoclaimEnabled,
   guardManagedWrite,

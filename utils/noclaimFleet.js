@@ -410,6 +410,10 @@ async function claimForGame(game, count, { actor = "noclaim" } = {}) {
   // unclaimed stock this farm sells. Thrown (nothing claimed yet) when the
   // regular configs on the fleet host cannot be read.
   const fence = await fleetIntegrity().claimFence("noclaim");
+  // A drifted pool row may already have a standalone home. Include personal,
+  // parked and disabled entries, and never fall back to the minute-old cache.
+  fence.homes = await fleetIntegrity().readNoclaimHomes({ strict: true });
+  fence.exclude = [...new Set([...fence.exclude, ...fence.homes.keys()])];
   await fleetIntegrity().reportFencedRows("noclaim", fence);
   // The ready query, with the fence folded into its own token rule.
   const ready = () => {
@@ -437,6 +441,8 @@ async function claimForGame(game, count, { actor = "noclaim" } = {}) {
         continue;
       }
       claimed.push(doc);
+      // Two pool rows can share one token.
+      fence.exclude.push(doc.clientSecret);
       try {
         guard.noteClaimed(doc);
       } catch (e) {
@@ -700,6 +706,13 @@ async function writeBotConfig(id, accounts, game) {
   assertNoClaimGame(game);
   // Nothing is written when one of them already farms in a regular bot.
   await assertNotInManagedBot(accounts);
+  const homes = await fleetIntegrity().readNoclaimHomes({ strict: true });
+  const held = accounts.filter((a) => homes.has(String(a.clientSecret || "").trim()));
+  if (held.length) {
+    const err = httpError(409, "Account already in a no-claim bot — refusing duplicate config");
+    err.heldIds = held.map((a) => String(a._id));
+    throw err;
+  }
   const config = buildConfig(accounts, game);
   try {
     await sh(
@@ -893,6 +906,11 @@ async function createBot({ game, count, actor = "noclaim" } = {}) {
   try {
     await writeBotConfig(id, claimed, g);
   } catch (err) {
+    if (err.heldIds) {
+      // Nothing written. Only return accounts with no existing home.
+      await release(claimed.filter((d) => !err.heldIds.includes(String(d._id))), { actor });
+      throw err;
+    }
     let now = null;
     let why = "";
     try {
@@ -1064,9 +1082,8 @@ function logStateUnknown({ actor, id, game, docs, why }) {
 //
 // What it returns tells the caller what it may put back (2026-10-03, defect 1):
 //   { added, total, presentIds, absentIds[, writeError][, restartError] }
-// presentIds = the given docs whose ClientSecret is in the config after the
-// call — newly added OR already there (an account already in this bot IS in
-// this bot, and stays claimed); absentIds = the rest, the only ones a caller may
+// presentIds = docs held by any no-claim config, including a sibling that
+// made us skip a duplicate. absentIds = the rest, the only ones a caller may
 // release. The old caller released `claimed.slice(added)`, which after a skipped
 // duplicate was the wrong rows: in-config accounts marked available.
 //   * A restart that fails after the write is not an error: the accounts are in
@@ -1085,20 +1102,12 @@ async function topUpBot(id, accounts, game, { restart = true } = {}) {
     // out (it comes back in `absentIds`, like any row the config does not
     // hold). Thrown before any write when that cannot be known.
     const elsewhere = new Set((await inManagedBot(docs)).map((h) => h.secret));
-    const raw = await sh(`cat ${hosts.shq(file)}`, { timeout: 20000 });
-    let cfg;
-    try {
-      cfg = JSON.parse(raw);
-    } catch (e) {
-      const err = new Error(
-        `bot ${id} config is not valid JSON (${e.message}) — refusing to append`,
-      );
-      err.status = 409;
-      throw err;
-    }
-    const ts = cfg.TwitchSettings || (cfg.TwitchSettings = {});
-    const users = Array.isArray(ts.TwitchUsers) ? ts.TwitchUsers : (ts.TwitchUsers = []);
-    const have = new Set(users.map((u) => String((u && u.ClientSecret) || "")).filter(Boolean));
+    const configs = new Map();
+    const homes = await fleetIntegrity().readNoclaimHomes({ strict: true, configs });
+    const cfg = configs.get(String(id));
+    if (!cfg) throw httpError(409, `bot ${id} config missing — refusing to append`);
+    const users = cfg.TwitchSettings.TwitchUsers;
+    const have = new Set(users.map((u) => u.ClientSecret));
     // Farm the game the CONFIG already declares, not the caller's label: a
     // bot's own FavouriteGames is what its container is actually watching, and a
     // mismatched per-user list would quietly farm nothing.
@@ -1107,15 +1116,25 @@ async function topUpBot(id, accounts, game, { restart = true } = {}) {
       : game
         ? [game]
         : [];
+    // The allocator releases absentIds. A secret held by a sibling must
+    // stay claimed even when our write fails and we re-read the destination.
+    const held = new Set();
+    const split = (secrets) => splitBySecret(docs, new Set([...secrets, ...held]));
     const fresh = [];
     for (const a of docs) {
       const secret = String(a.clientSecret || "");
+      const home = homes.get(secret.trim());
+      if (home) {
+        held.add(secret);
+        console.warn(`noclaimFleet: skipped top-up of bot ${id} — account already in bot ${home.botId}`);
+        continue;
+      }
       if (!secret || have.has(secret) || elsewhere.has(secret.trim())) continue;
       users.push(userEntry(a, games));
       have.add(secret);
       fresh.push(secret);
     }
-    if (!fresh.length) return { added: 0, total: users.length, ...splitBySecret(docs, have) };
+    if (!fresh.length) return { added: 0, total: users.length, ...split(have) };
 
     const text = JSON.stringify(cfg, null, 2);
     try {
@@ -1142,7 +1161,7 @@ async function topUpBot(id, accounts, game, { restart = true } = {}) {
       const out = {
         added: landed,
         total: now.total,
-        ...splitBySecret(docs, now.secrets),
+        ...split(now.secrets),
         writeError: writeErr.message || String(writeErr),
       };
       if (landed && restart) {
@@ -1151,7 +1170,7 @@ async function topUpBot(id, accounts, game, { restart = true } = {}) {
       }
       return out;
     }
-    const out = { added: fresh.length, total: users.length, ...splitBySecret(docs, have) };
+    const out = { added: fresh.length, total: users.length, ...split(have) };
     if (restart) {
       const why = await restartBotIfRunning(id);
       if (why) out.restartError = why;
