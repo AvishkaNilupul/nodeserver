@@ -380,6 +380,9 @@ const AUTO_FARM_DEFAULTS = {
   // game we can still deliver, so its sold count and its rating stay on the
   // shelf instead of dying with the bundle. OFF until switched on.
   g2gEvergreen: false,
+  // Independent G2G-only switches. Neither edits existing titles on activation.
+  g2gTitleV2: false,
+  g2gOneOfferPerGame: false,
   // RAM saver (Raspberry Pi): pack new accounts into free seats of already-
   // running auto-bots (per-account FavouriteGames) before creating another
   // container, and delete a bot's container+compose service once its campaign

@@ -505,6 +505,14 @@ function realDeps() {
   };
 }
 
+async function bundleText(d, set, game, action = {}) {
+  if (d.settings?.getAutoFarm?.()?.g2gTitleV2 === true) {
+    return require("./g2gOfferText").offerText(game, set.items, d.ual?.());
+  }
+  if (action.title && action.description) return { title: action.title, description: action.description };
+  return d.text(set, game);
+}
+
 // G2G delivery and its stock sync really running: an offer put on sale, or
 // left "for the stock sync", is only safe when both are.
 function g2gIsLive(d) {
@@ -819,9 +827,7 @@ async function rewriteOffer(d, action, set, ctx = {}) {
   const game = setGame(target);
   const text = action.sameBundle
     ? { title: row.title, description: old.description }
-    : action.title && action.description
-      ? { title: action.title, description: action.description }
-      : d.text(target, game);
+    : await bundleText(d, target, game, action);
   const title = str(text.title).trim().slice(0, 128);
   const description = str(text.description || text.title);
   // An upgrade and a same-bundle move leave the price where it is: more items,
@@ -1148,7 +1154,7 @@ async function publishOffer(d, action, set, ctx = {}) {
   const brand = d.brandForGame(game);
   if (!brand) return { error: "no G2G brand for " + game };
   if (d.isNoClaimGame && d.isNoClaimGame(game)) return { skipped: game + " is a no-claim game — sold from the no-claim farm, never from the archive" };
-  const text = d.text(set, game);
+  const text = await bundleText(d, set, game);
   const price = round2(action.price);
   if (!(price > 0) || price < (Number(d.floor) || 0)) return { error: "no usable price" };
   let stock = 0;

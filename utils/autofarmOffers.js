@@ -99,7 +99,7 @@ const COPY_MARKETS = ["g2g", "gameflip"];
 // decides whether, and for how long it may be), so no shelf is shared.
 const COPY_KIND = { g2g: "claim", gameflip: "vault" };
 const SHELF_MARKETS = COPY_MARKETS.filter((m) => COPY_KIND[m] === "claim");
-const COPY_TITLE_MAX = { g2g: 128, gameflip: 120 };
+const COPY_TITLE_MAX = { g2g: require("./g2gOfferText").TITLE_MAX, gameflip: 120 };
 // Gameflip refuses a listing without a photo.
 const COPY_NEEDS_COVER = { gameflip: true };
 // On the row of every copy this makes: what tells it from a listing the owner
@@ -208,6 +208,7 @@ function cfg() {
     // G2G orders really delivered, and its stock really kept in step — the
     // switches utils/g2gFulfiller reads (its dry-run ships ON).
     g2gOn: af.g2gAutoDeliver === true && af.g2gDeliverDryRun === false && af.g2gSyncStock !== false,
+    g2gTitleV2: af.g2gTitleV2 === true,
     copyMinHolders: Math.floor(clampNum(af.autofarmOfferCopyMinHolders, 6, 2, 80)),
     // A market that HOLDS accounts (Gameflip): how many units one chain sells
     // (one live listing at a time, the rest queued), and how many free
@@ -1398,7 +1399,10 @@ async function copyPass(c, d, out, skip, { dryRun, now }) {
 // Publish one copy: the SAME set as the Eldorado offer, on `e.market`.
 async function copyOne(e, c, d, dryRun, now = Date.now()) {
   const set = e.set;
-  const { title, description } = offerText(d, e.market, e.game, e.campaign, set.items || [], e.goneAt);
+  const v2 = e.market === "g2g" && c.g2gTitleV2
+    ? await require("./g2gOfferText").offerText(e.game, set.items || [], d.ual())
+    : null;
+  const { title, description } = offerText(d, e.market, e.game, e.campaign, set.items || [], e.goneAt, v2);
   if (!title.trim()) throw new Error("no title for the bundle");
   const { engine, basis } = await enginePrice(d, e.market, e.game, (set.items || []).length);
   const price = copyPrice(engine, e.eldoradoPrice, e.market, c);
@@ -1550,15 +1554,15 @@ async function copyOne(e, c, d, dryRun, now = Date.now()) {
 
 // The title and description of an offer for `items` on `market`. The title is
 // "" when none could be built.
-function offerText(d, market, game, campaign, items, goneAt) {
+function offerText(d, market, game, campaign, items, goneAt, v2 = null) {
   const max = COPY_TITLE_MAX[market] || TITLE_MAX;
   const drops = [];
   for (const it of items || []) {
     for (let i = 0; i < copiesOf(it); i++) drops.push({ name: it.name, game: it.game, itemKey: it.itemKey, imageURL: it.image });
   }
   const ual = d.ual();
-  const title = fullTitle(game, campaign, items, max) || str(ual.listingTitle(game, drops, null)).slice(0, max);
-  let description = str(ual.listingDescription(game, drops, market, null));
+  const title = v2 ? v2.title : fullTitle(game, campaign, items, max) || str(ual.listingTitle(game, drops, null)).slice(0, max);
+  let description = v2 ? v2.description : str(ual.listingDescription(game, drops, market, null));
   if (Number.isFinite(goneAt)) {
     // A day before the copies are due to leave, to the minute and in UTC —
     // the moment the offer itself comes off sale, so the line is never in the
