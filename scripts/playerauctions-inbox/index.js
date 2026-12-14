@@ -116,10 +116,49 @@ function connect(http, cookie, { clock = Date.now, pause = delay } = {}) {
   };
 }
 
-// VERIFY LIVE: confirm sendTimeString format and time zone on both inbox rows
-// and comments. Never let the host's local time zone supply a missing offset.
+// PA sends inbox rows and comments as "Dec-13-2026 10:41:22 PM" with no zone
+// (seen live 2026-12-14). PA labels its own server times "(PST)", so the wall
+// time is read as US Pacific, daylight saving included. Never let the host's
+// local time zone supply the missing offset.
+const PA_ZONE = "America/Los_Angeles";
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const zoneClock = new Intl.DateTimeFormat("en-US", {
+  timeZone: PA_ZONE,
+  hourCycle: "h23",
+  year: "numeric",
+  month: "numeric",
+  day: "numeric",
+  hour: "numeric",
+  minute: "numeric",
+  second: "numeric",
+});
+// How far PA's wall clock is ahead of UTC at instant ms (negative: behind).
+function zoneOffset(ms) {
+  const p = Object.fromEntries(zoneClock.formatToParts(ms).map((x) => [x.type, x.value]));
+  const wall = Date.UTC(+p.year, +p.month - 1, +p.day, +p.hour % 24, +p.minute, +p.second);
+  return wall - Math.floor(ms / 1000) * 1000;
+}
+
+function parsePaTime(value) {
+  const match = /^([A-Z][a-z]{2})-(\d\d?)-(\d{4}) (0?[1-9]|1[0-2]):([0-5]\d):([0-5]\d) ([AP]M)$/.exec(value);
+  if (!match) return null;
+  const month = MONTHS.indexOf(match[1]);
+  check(month >= 0);
+  const [year, day, minute, second] = [+match[3], +match[2], +match[5], +match[6]];
+  const hour = (+match[4] % 12) + (match[7] === "PM" ? 12 : 0);
+  const wall = Date.UTC(year, month, day, hour, minute, second);
+  const date = new Date(wall);
+  check(date.getUTCFullYear() === year && date.getUTCMonth() === month && date.getUTCDate() === day);
+  // Two passes settle the offset across a daylight-saving change.
+  let ms = wall - zoneOffset(wall);
+  ms = wall - zoneOffset(ms);
+  return ms;
+}
+
 function parseTime(value) {
   check(typeof value === "string");
+  const pa = parsePaTime(value);
+  if (pa !== null) return pa;
   const match =
     /^(\d{4}-\d\d-\d\d)[T ]([01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,3})?(?:Z|[+-](?:(?:0\d|1[0-3]):[0-5]\d|14:00))$/.exec(
       value,
@@ -238,7 +277,9 @@ async function history(api, id) {
       buyerName.trim() &&
       buyerName !== sellerName,
   );
-  check(validId(orderId) || (typeof orderId === "string" && /^[1-9]\d{0,14}$/.test(orderId)));
+  // A question asked on an offer before any sale has no order yet.
+  const hasOrder = validId(orderId) || (typeof orderId === "string" && /^[1-9]\d{0,14}$/.test(orderId));
+  check(hasOrder || ((orderId == null || orderId === 0) && data.objectIdType !== "Order"));
   check(Array.isArray(comments) && comments.length);
   const rows = comments.map((c) => {
     check(typeof c?.memberName === "string" && typeof c.content === "string");
@@ -254,8 +295,9 @@ async function history(api, id) {
   // Preserve the API's order for comments within the same timestamp.
   rows.sort((a, b) => a.at.localeCompare(b.at));
   const replyLimit = data.isBuy === false ? 1000 : 300;
-  const identity = [sellerName, buyerName, id, String(orderId), replyLimit];
-  return { identity, rows, replyLimit, orderId, buyerName, subject: data.subject };
+  const order = hasOrder ? String(orderId) : null;
+  const identity = [sellerName, buyerName, id, order, replyLimit];
+  return { identity, rows, replyLimit, orderId: order, buyerName, subject: data.subject };
 }
 
 async function detail(q, api) {

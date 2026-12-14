@@ -176,6 +176,40 @@ test("sendTimeString needs an explicit offset and a real date on rows and commen
   await assert.rejects(f.run(unread), /incomplete/);
 });
 
+test("PA's own zone-less times read as US Pacific, daylight saving included", async () => {
+  const at = (s) => new Date(parseTime(s)).toISOString();
+  assert.equal(parseTime("Dec-13-2026 04:00:00 PM"), now);
+  assert.equal(at("Dec-14-2026 12:00:00 AM"), "2026-12-14T08:00:00.000Z");
+  assert.equal(at("Dec-14-2026 12:30:05 PM"), "2026-12-14T20:30:05.000Z");
+  assert.equal(at("Jul-01-2026 05:00:00 PM"), "2026-07-02T00:00:00.000Z");
+  assert.equal(at("Mar-08-2026 03:30:00 AM"), "2026-03-08T10:30:00.000Z");
+  assert.equal(at("Mar-07-2026 11:30:00 PM"), "2026-03-08T07:30:00.000Z");
+  assert.equal(at("Nov-01-2026 12:30:00 AM"), "2026-11-01T07:30:00.000Z");
+  for (const s of [
+    "Feb-29-2026 01:00:00 PM",
+    "Dec-14-2026 13:00:00 PM",
+    "Dec-14-2026 00:00:00 AM",
+    "Dez-14-2026 01:00:00 PM",
+    "Dec-14-2026 01:00:00",
+    "dec-14-2026 01:00:00 PM",
+  ])
+    assert.throws(() => parseTime(s), /incomplete/, s);
+  const paTime = "Dec-13-2026 03:59:00 PM";
+  const live = thread();
+  live.comments = live.comments.map((c) => ({ ...c, sendTimeString: paTime }));
+  const f = fixture([ok({ count: 1, items: [item(1, { sendTimeString: paTime })] }), ok(live)]);
+  assert.equal((await f.run(recent)).threads[0].last.at, "2026-12-13T23:59:00.000Z");
+  assert.equal((await f.run(open)).threads[0].messages[0].at, "2026-12-13T23:59:00.000Z");
+});
+
+test("a pre-sale offer question opens without an order; an order thread must name one", async () => {
+  const offer = { ...thread(), objectIdType: "Offer", orderId: 0 };
+  const f = fixture([ok(offer), ok({ ...offer, orderId: null }), ok({ ...thread(), objectIdType: "Order", orderId: 0 })]);
+  assert.equal((await f.run(open)).threads[0].order, null);
+  assert.equal((await f.run(open)).threads[0].order, null);
+  await assert.rejects(f.run(open), /incomplete/);
+});
+
 test("missing, malformed, expired and nearly expired access JWTs never reach HTTP", async () => {
   assert.deepEqual(tokenExpiry(cookie()), { access: now + 600000, refresh: now + 86400e3 });
   for (const saved of ["", "Production_access_token=a.b.c", cookie(now - 1000), cookie(now + 30000)]) {
