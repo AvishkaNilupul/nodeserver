@@ -209,6 +209,7 @@ function cfg() {
     // switches utils/g2gFulfiller reads (its dry-run ships ON).
     g2gOn: af.g2gAutoDeliver === true && af.g2gDeliverDryRun === false && af.g2gSyncStock !== false,
     g2gTitleV2: af.g2gTitleV2 === true,
+    g2gOneOfferPerGame: af.g2gOneOfferPerGame === true,
     copyMinHolders: Math.floor(clampNum(af.autofarmOfferCopyMinHolders, 6, 2, 80)),
     // A market that HOLDS accounts (Gameflip): how many units one chain sells
     // (one live listing at a time, the rest queued), and how many free
@@ -494,6 +495,7 @@ function defaultDeps() {
     // { PAUSED_ERROR, MIN_ACCOUNTS, RECENT_SALE_MS, lastDeliveredAt } — rule 6.
     rotation: () => require("./noclaimOfferRotation"),
     // Rule 8: { serviceId, brandId } of the game on G2G, or null (never a guess).
+    evergreen: () => require("./g2gEvergreen").realDeps(),
     g2gCategory: (game) => {
       const g = require("./g2gGames");
       const brand = g.brandForGame(game);
@@ -1261,12 +1263,13 @@ async function copiesMadeSince(d, since) {
 // Only rows this lister made (COPY_MARK). Returns what came down.
 async function sweepCopies({ deps, now = Date.now(), limit = 2 } = {}) {
   const d = deps || defaultDeps();
+  const protect = cfg().g2gOneOfferPerGame;
   const rows = (
     (await d.MarketplaceListing.find(
       // Shelf copies only: a held unit shares nobody's shelf, and comes off
       // by its own rules (noclaimListings' expiry and health steps).
       { marketplace: { $in: SHELF_MARKETS }, noclaimStock: true, status: "active" },
-      { set: 1, marketplace: 1, externalId: 1, note: 1, title: 1 },
+      protect ? undefined : { set: 1, marketplace: 1, externalId: 1, note: 1, title: 1 },
     ).lean()) || []
   ).filter((r) => str(r.note).includes(COPY_MARK));
   if (!rows.length) return [];
@@ -1283,27 +1286,39 @@ async function sweepCopies({ deps, now = Date.now(), limit = 2 } = {}) {
   let tries = 0;
   for (const r of rows) {
     if (kept.has(str(r.set))) continue;
+    if (protect && (require("./g2gOfferGuard").protectedReason(r) || !require("./g2gHomeOffers").copy(r))) continue;
     if (tries >= limit) break;
     tries++;
-    try {
+    const sweep = async () => {
+      if (protect) {
+        const guard = require("./g2gOfferGuard");
+        const seen = await require("./g2gEvergreen").offerOnG2g(homeDeps(d), r.externalId);
+        if (!["live", "delisted"].includes(seen.status) ||
+            !require("./g2gEvergreen").sameTitle(seen.title, r.title) ||
+            !await d.MarketplaceListing.exists(guard.snapshot(r))) return false;
+      }
       await d.delistCopy(r.marketplace, str(r.externalId));
+      const suffix = " — taken down " + new Date(now).toISOString().slice(0, 16).replace("T", " ") + "Z" + SWEPT_MARK;
+      const result = await d.MarketplaceListing.updateOne(
+        protect ? require("./g2gOfferGuard").snapshot(r) : { _id: r._id, status: "active" },
+        {
+          $set: {
+            status: "delisted", autoPaused: false, lastError: "",
+            note: protect ? str(r.note).slice(0, 600 - suffix.length) + suffix : (str(r.note) + suffix).slice(0, 600),
+          },
+        },
+      );
+      return !protect || result?.modifiedCount === 1;
+    };
+    try {
+      const done = protect ? await require("./g2gOfferGuard").write(r.externalId, sweep) : await sweep();
+      if (done !== true) continue;
     } catch (e) {
       // Still on sale: the stock sync keeps its quantity honest, and the next
       // pass tries again. The market is not answering — the others wait too.
       console.error("autofarmOffers: copy " + r.marketplace + " " + r.externalId + " could not be taken down:", e && e.message);
       break;
     }
-    await d.MarketplaceListing.updateOne(
-      { _id: r._id, status: "active" },
-      {
-        $set: {
-          status: "delisted",
-          autoPaused: false,
-          lastError: "",
-          note: (str(r.note) + " — taken down " + new Date(now).toISOString().slice(0, 16).replace("T", " ") + "Z" + SWEPT_MARK).slice(0, 600),
-        },
-      },
-    );
     down.push({ market: r.marketplace, externalId: str(r.externalId), title: str(r.title) });
     try {
       Promise.resolve(
@@ -1322,6 +1337,29 @@ async function sweepCopies({ deps, now = Date.now(), limit = 2 } = {}) {
     }
   }
   return down;
+}
+
+function homeDeps(d) {
+  return { ...d.evergreen?.(), ...d, settings, brandForGame: d.g2gCategory };
+}
+
+function retryReason(e, now) {
+  const id = e.setId + "|" + e.market;
+  if ((memory.copyRetryAt.get(id) || 0) > now) return "waiting after a failed publish";
+  if ((memory.copyTries.get(id) || 0) >= MAX_TRIES_PER_DAY) return "failed " + MAX_TRIES_PER_DAY + " times today";
+  return "";
+}
+
+// Only the G2G branch reads the extra history. The vault path keeps the
+// original plan, create count, eligibility, text and one-attempt budget.
+async function homeDecision(d, shelf, e, made, c, dayStart, selection) {
+  const h = require("./g2gHomeOffers");
+  if (made + h.copyAdjustment(shelf, dayStart) >= c.copiesPerDay) return { skip: "daily limit reached" };
+  if (h.busy(shelf)) return { skip: "G2G rewrite marked or stopped" };
+  if (h.previous(shelf, e.setId)) return { skip: "already copied on a home" };
+  if (await h.held(d)) return { skip: "unfinished copy HOLD" };
+  const { home, blocked } = selection || await h.choose(d, shelf, e.category.brandId);
+  return { home, skip: blocked || (home && h.refusal(home, e.setId)) || "" };
 }
 
 async function copyPass(c, d, out, skip, { dryRun, now }) {
@@ -1343,12 +1381,9 @@ async function copyPass(c, d, out, skip, { dryRun, now }) {
       skip("copy: " + e.skip);
       continue;
     }
-    if ((memory.copyRetryAt.get(id) || 0) > now) {
-      skip("copy: waiting after a failed publish");
-      continue;
-    }
-    if ((memory.copyTries.get(id) || 0) >= MAX_TRIES_PER_DAY) {
-      skip("copy: failed " + MAX_TRIES_PER_DAY + " times today");
+    const retry = retryReason(e, now);
+    if (retry) {
+      skip("copy: " + retry);
       continue;
     }
     // Today's copies, and today's publishes that may be live: both are offers
@@ -1361,7 +1396,24 @@ async function copyPass(c, d, out, skip, { dryRun, now }) {
       break;
     }
     try {
-      out.copies.push(await copyOne(e, c, d, dryRun, now));
+      if (e.market === "g2g" && c.g2gOneOfferPerGame) {
+        const attempt = async () => {
+          const hd = homeDeps(d);
+          const h = require("./g2gHomeOffers");
+          if (!h.flags(hd)) return { skipped: "G2G delivery or copy disabled" };
+          const decision = await homeDecision(hd, await h.inventory(hd), e, made, c, dayStart);
+          if (decision.skip) return { skipped: decision.skip };
+          return copyOne(e, c, hd, dryRun, now, decision.home);
+        };
+        const result = await require("./g2gOfferGuard").write("copier", attempt);
+        if (result.skipped) {
+          skip("copy: " + result.skipped);
+          continue;
+        }
+        out.copies.push(result);
+      } else {
+        out.copies.push(await copyOne(e, c, d, dryRun, now));
+      }
       if (!dryRun) break; // one copy a pass
     } catch (err) {
       const msg = (err && err.message) || String(err);
@@ -1397,7 +1449,8 @@ async function copyPass(c, d, out, skip, { dryRun, now }) {
 }
 
 // Publish one copy: the SAME set as the Eldorado offer, on `e.market`.
-async function copyOne(e, c, d, dryRun, now = Date.now()) {
+async function copyOne(e, c, d, dryRun, now = Date.now(), home = null) {
+  const autoCopy = e.market === "g2g" && c.g2gOneOfferPerGame;
   const set = e.set;
   const v2 = e.market === "g2g" && c.g2gTitleV2
     ? await require("./g2gOfferText").offerText(e.game, set.items || [], d.ual())
@@ -1415,6 +1468,15 @@ async function copyOne(e, c, d, dryRun, now = Date.now()) {
     items: (set.items || []).length, holders: e.cover, setId: e.setId,
     claimBefore: Number.isFinite(e.goneAt) ? new Date(e.goneAt).toISOString() : null,
   };
+  if (autoCopy) {
+    const { assertNoWebAddress } = require("./g2gChatText");
+    assertNoWebAddress(title);
+    assertNoWebAddress(description);
+  }
+  if (home) {
+    if (dryRun) return { ...summary, dryRun: true, rewrite: home.row.externalId };
+    return require("./g2gHomeOffers").rewrite(d, home, e, summary, description);
+  }
   if (dryRun) return { ...summary, dryRun: true };
   let cover = "";
   if (COPY_NEEDS_COVER[e.market]) {
@@ -1467,6 +1529,7 @@ async function copyOne(e, c, d, dryRun, now = Date.now()) {
   let r;
   try {
     r = await d.nl().publishNoclaim(e.market, {
+      ...(autoCopy ? { g2gAutoCopy: true } : {}),
       set,
       body: { [e.market]: { qty: quantity } },
       title,
@@ -1505,7 +1568,7 @@ async function copyOne(e, c, d, dryRun, now = Date.now()) {
   }
   await unlock();
   // What tells this row from one the owner published by hand (sweepCopies).
-  let tagged = false;
+  let tagged = autoCopy && str(r.note).includes(COPY_MARK);
   for (let i = 0; i < 2 && !tagged; i++) {
     try {
       await d.MarketplaceListing.updateOne({ _id: r.id }, { $set: { note: (str(r.note) || "no-claim auto-delivery") + COPY_MARK } });

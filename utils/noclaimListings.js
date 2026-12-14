@@ -485,6 +485,11 @@ async function publishNoclaim(name, ctx = {}) {
   try {
     if (name === "gameflip") return await publishGameflip(p);
     if (QTY_MARKETS.includes(name)) return await publishVault(name, p);
+    // Internal copier context only. The route supplies its inputs in body.
+    // Stamp ownership atomically with creation, never promote a manual row.
+    if (name === "g2g" && c.g2gAutoCopy === true && !c.rowExtra) {
+      p.rowExtra = { origin: "auto", note: "no-claim auto-delivery" + require("./autofarmOffers").COPY_MARK };
+    }
     return await publishClaimAtSale(name, p);
   } catch (e) {
     console.error("no-claim publish to " + name + " failed:", e && e.message);

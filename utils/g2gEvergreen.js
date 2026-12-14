@@ -60,6 +60,10 @@
 //     nothing when a bundle on the shelf could not be counted.
 //   - Kill switch: autoFarm.g2gEvergreen (the server pass runs only when true).
 
+// The opt-in copier also borrows this transaction for a sold G2G home.
+// It supplies the exact copy price and text and takes permanent ownership at
+// the row CAS. Only this action can reopen a previously delisted copy.
+const guard = require("./g2gOfferGuard");
 const MIN_STOCK = 5;
 const MIN_PAUSED_MS = 30 * 60 * 1000;
 // A game with nothing else to move to is not looked at again for this long.
@@ -792,25 +796,39 @@ async function retireOffer(d, offerId, why, ctx = {}) {
 // puts back on its old text at the next pass. The mark comes off in the very
 // last write, after the live offer has been read.
 async function rewriteOffer(d, action, set, ctx = {}) {
+  const af = d.settings?.getAutoFarm?.() || {};
+  if (action.kind === "home" || af.g2gOneOfferPerGame === true || af.g2gTitleV2 === true) {
+    return guard.write(action.offerId, () => rewriteLocked(d, action, set, ctx));
+  }
+  return rewriteLocked(d, action, set, ctx);
+}
+
+async function rewriteLocked(d, action, set, ctx) {
   const offerId = str(action.offerId);
   const now = ctx.now || Date.now();
   if (!set || !set._id) return { error: "the target set is gone" };
   const row = await d.MarketplaceListing.findOne({ marketplace: "g2g", externalId: offerId }).lean();
   if (!row) return { error: "no listing row" };
   const f = rowFacts(row, null);
-  const upgrade = action.kind !== "rescue";
-  if (row.status !== "active") return { skipped: "row is " + row.status };
-  if (!f.managed) return { skipped: "not an offer this file may rewrite (" + f.shape + ", origin " + (str(row.origin) || "none") + ")" };
+  const home = action.kind === "home" ? require("./g2gHomeOffers") : null;
+  const upgrade = home ? row.status === "active" && !row.autoPaused : action.kind !== "rescue";
+  if (!home && row.status !== "active") return { skipped: "row is " + row.status };
+  if (!home && !f.managed) return { skipped: "not an offer this file may rewrite (" + f.shape + ", origin " + (str(row.origin) || "none") + ")" };
   if (f.busy) return { skipped: "it is being rewritten, or was stopped on: " + str(row.lastError).slice(0, 80) };
   if (str(row.set) !== str(action.fromSet)) return { skipped: "the row moved to another set since the plan" };
   if (f.mid) return { skipped: "an order is mid hand-over on it" };
-  if (!upgrade && !row.autoPaused) return { skipped: "back on sale since the plan" };
+  if (!home && !upgrade && !row.autoPaused) return { skipped: "back on sale since the plan" };
   if (upgrade && row.autoPaused) return { skipped: "paused since the plan" };
 
   // The bundle as it is now: a set edited since the plan is another bundle.
   const target = await d.DropSet.findById(set._id).lean();
   if (!target || itemsSignature(target.items) !== (action.sig || itemsSignature(set.items))) {
     return { skipped: "the bundle's set changed since the plan" };
+  }
+
+  if (home) {
+    const why = await home.ready(d, row, target, action);
+    if (why) return { skipped: why };
   }
 
   // What G2G shows before anything is touched — and what an undo puts back.
@@ -825,20 +843,25 @@ async function rewriteOffer(d, action, set, ctx = {}) {
   const old = { title: row.title, description: seen.description != null ? seen.description : str(row.description || row.title), price: priceNow };
 
   const game = setGame(target);
-  const text = action.sameBundle
+  const text = home ? action : action.sameBundle
     ? { title: row.title, description: old.description }
     : await bundleText(d, target, game, action);
   const title = str(text.title).trim().slice(0, 128);
   const description = str(text.description || text.title);
   // An upgrade and a same-bundle move leave the price where it is: more items,
   // or the same ones, for what the offer costs now.
-  const price = action.sameBundle || upgrade ? priceNow : round2(action.price);
+  const price = !home && (action.sameBundle || upgrade) ? priceNow : round2(action.price);
+  if (home) {
+    if (!(seen.price > 0) || action.sameBundle || !Number.isFinite(price)) return { skipped: "invalid home rewrite" };
+    const { hasWebAddress } = require("./g2gChatText");
+    if ([title, description, old.title, old.description].some(hasWebAddress)) return { skipped: "unsafe listing address" };
+  }
   if (!title) return { error: "no title for the new bundle" };
   if (!(price > 0) || price < (Number(d.floor) || 0)) return { error: "no usable price for the new bundle" };
   // The bundle's own price must be within what the offer costs on G2G NOW (a
   // same-bundle move has no other price to compare).
   const own = round2(action.bundlePrice != null ? action.bundlePrice : action.price);
-  if (!action.sameBundle && own > priceNow + PRICE_EPS) {
+  if (!home && !action.sameBundle && own > priceNow + PRICE_EPS) {
     return { skipped: "the offer costs $" + priceNow + " on G2G, less than this bundle's $" + own + " — a price for the owner to set" };
   }
 
@@ -853,13 +876,16 @@ async function rewriteOffer(d, action, set, ctx = {}) {
 
   // 1. Mark the row. The time is this second's, not the pass's: it is what
   //    tells a rewrite in progress from one that died.
-  const marker = PARK_MARK + new Date(Date.now()).toISOString() + " | was $" + priceNow + " | -> set " + str(target._id);
+  const marker = PARK_MARK + new Date().toISOString() + " | was $" + priceNow +
+    (home ? " | home" : "") + " | -> set " + str(target._id);
   const marked = await d.MarketplaceListing.updateOne(
-    { _id: row._id, set: row.set, status: "active", autoPaused: !!row.autoPaused, lastError: str(row.lastError) },
+    home ? guard.snapshot(row) :
+      { _id: row._id, set: row.set, status: "active", autoPaused: !!row.autoPaused, lastError: str(row.lastError) },
     { $set: { lastError: marker } },
   );
   if (!marked || marked.modifiedCount !== 1) return { skipped: "the row changed since the plan" };
-  const mine = { _id: row._id, status: "active", lastError: marker };
+  const mine = { _id: row._id, status: row.status, lastError: marker };
+  if (home) Object.assign(mine, { marketplace: "g2g", externalId: offerId, origin: "auto" });
   // Take the mark off (with whatever else the row must say), if it is still ours.
   const clear = async (extra) => {
     const r = await d.MarketplaceListing.updateOne(mine, { $set: { lastError: "", ...extra } }).catch(() => null);
@@ -870,9 +896,12 @@ async function rewriteOffer(d, action, set, ctx = {}) {
   // and when the mark is no longer ours (someone else wrote lastError) it is
   // written on the row as it is, as long as that row is still active.
   const stop = async (why) => {
-    const $set = { lastError: (STOP_MARK + why).slice(0, 400), autoPaused: true };
+    const $set = { lastError: (STOP_MARK + (home ? "home " : "") + why).slice(0, 400), autoPaused: true };
     let r = await d.MarketplaceListing.updateOne(mine, { $set }).catch(() => null);
-    if (!r || r.modifiedCount !== 1) r = await d.MarketplaceListing.updateOne({ _id: row._id, status: "active" }, { $set }).catch(() => null);
+    if (!r || r.modifiedCount !== 1) {
+      const fallback = home ? { ...mine, lastError: { $not: MARK_RE } } : { _id: row._id, status: "active" };
+      r = await d.MarketplaceListing.updateOne(fallback, { $set }).catch(() => null);
+    }
     const held = !!(r && r.modifiedCount === 1);
     // Not active any more = closed by its owner: nothing relists a closed row.
     return { error: why + (held ? "" : " (its row is closed, or could not be written: look at it)"), parked: true, stopped: held };
@@ -896,7 +925,8 @@ async function rewriteOffer(d, action, set, ctx = {}) {
         // Never a word changed on an offer that is on sale.
         if (s.status === "live") {
           await d.mp.g2gDelist(offerId);
-          await waitFor(d, offerId, (x) => x.status === "delisted");
+          const off = await waitFor(d, offerId, (x) => x.status === "delisted");
+          if (home && !off.ok) return stop(error + " — could not confirm delist before undo");
         }
         await d.mp.g2gUpdateOffer(offerId, { title: old.title.slice(0, 128), description: old.description, unitPrice: old.price });
         wrote = true;
@@ -912,7 +942,7 @@ async function rewriteOffer(d, action, set, ctx = {}) {
     if (!restored) return stop(error + " — and the old text could NOT be confirmed back: check the offer on G2G by hand");
     // On sale and untouched: exactly as before. Off sale: handed to the stock
     // sync, which counts the row's own bundle before it relists.
-    const given = await clear({ autoPaused: s.status !== "live" });
+    const given = await clear({ autoPaused: row.status === "active" && s.status !== "live" });
     // The mark was gone: someone else has the row (the owner's Delist closes
     // it). Text and row agree — it is theirs now.
     if (!given) return { error: error + " — the offer has its old text; its row was changed by someone else meanwhile and is left as they made it" };
@@ -920,6 +950,7 @@ async function rewriteOffer(d, action, set, ctx = {}) {
   };
 
   let moved = false;
+  let committing = false;
   let inFlight = false; // the text PUT was sent and has not answered
   try {
     // 2. Off sale before a word changes.
@@ -936,6 +967,9 @@ async function rewriteOffer(d, action, set, ctx = {}) {
         return { skipped: "a paid order arrived as it was taken down — " + (back.ok ? "back on sale, untouched" : "untouched; the stock sync relists it") };
       }
     }
+    if (home && (!home.flags(d) || await home.held(d) || !await home.sourcePresent(d, target._id))) {
+      return undo("copy no longer eligible");
+    }
     // 3. The new text and price, read back from G2G.
     if (!action.sameBundle) {
       sent = true;
@@ -951,8 +985,13 @@ async function rewriteOffer(d, action, set, ctx = {}) {
     //    when the new bundle is another one (a rescue): an upgrade hands over
     //    everything the old text promised, a same-bundle move changes nothing.
     const stamp = new Date(now).toISOString().slice(0, 16).replace("T", " ") + "Z";
+    const changes = home ? home.conversion(row, target, new Date(), d.ncs) : {
+      ...(upgrade || action.sameBundle ? {} : { rebundledAt: new Date(now) }),
+      note: keepNewest(str(row.note) + " — evergreen " + stamp + ": " + action.kind + (action.sameBundle ? " (same bundle)" : "") + " from set " + str(row.set) + " ($" + old.price + ")"),
+    };
+    committing = true;
     const cas = await d.MarketplaceListing.updateOne(
-      { ...mine, set: row.set },
+      { ...mine, set: row.set, ...(home ? { title: row.title, note: row.note ?? null } : {}) },
       {
         $set: {
           set: target._id,
@@ -960,8 +999,7 @@ async function rewriteOffer(d, action, set, ctx = {}) {
           description,
           price,
           autoPaused: true,
-          ...(upgrade || action.sameBundle ? {} : { rebundledAt: new Date(now) }),
-          note: keepNewest(str(row.note) + " — evergreen " + stamp + ": " + action.kind + (action.sameBundle ? " (same bundle)" : "") + " from set " + str(row.set) + " ($" + old.price + ")"),
+          ...changes,
         },
       },
     );
@@ -970,6 +1008,11 @@ async function rewriteOffer(d, action, set, ctx = {}) {
     // A write that threw may still have landed: the row itself says.
     const at = await d.MarketplaceListing.findById(row._id).lean().catch(() => null);
     moved = !!(at && str(at.set) === str(target._id) && at.lastError === marker);
+    if (home && committing && !moved) {
+      // An unanswered Mongo write may still commit. Only recovery may
+      // decide which text to write back after the uncertainty has passed.
+      return { error: "home row write unconfirmed — left marked for recovery" };
+    }
     // The text PUT got no answer (a timeout, a dropped connection): it may
     // still land. Writing the old text back NOW could be overtaken by it, and
     // the read would agree with either. So nothing is undone here: the row
@@ -982,6 +1025,7 @@ async function rewriteOffer(d, action, set, ctx = {}) {
     if (!moved) return undo("the rewrite failed (" + str(e && e.message) + ")");
   }
   if (!moved) return undo("the row changed while rewriting");
+  mine.status = "active";
 
   // 5. Back on sale. Text, price and row agree from here on, so whatever
   //    fails the mark comes off with the row reading "paused by the sync",
@@ -1000,13 +1044,20 @@ async function rewriteOffer(d, action, set, ctx = {}) {
   let stock = null;
   try {
     stock = await d.realStockFor(fresh, ctx.listed || new Set());
+    if (home) stock = Math.min(stock, action.quantity);
   } catch {
     stock = null;
   }
   if (!(stock > 0)) return later("no stock counted yet — the stock sync brings it back");
   done.stock = stock;
   try {
+    if (home && (!home.flags(d) || await home.held(d) || !await home.sourcePresent(d, target._id))) {
+      return stop("copy eligibility changed before relist");
+    }
     await d.mp.g2gSetQuantity(offerId, stock);
+    if (home && (!home.flags(d) || !await d.MarketplaceListing.exists({ ...mine, set: target._id }))) {
+      return stop("home changed before relist");
+    }
     await d.mp.g2gRelist(offerId);
   } catch (e) {
     return later("the relist failed (" + str(e && e.message) + ") — the stock sync brings it back");
@@ -1063,13 +1114,14 @@ function setInMark(mark) {
 // raised is not written down. What cannot be confirmed becomes STOPPED.
 // Returns [{ offerId, reopened, why }].
 async function recoverParked(d, now = Date.now()) {
-  const rows = await d.MarketplaceListing.find({ marketplace: "g2g", status: "active", lastError: PARK_RE }).lean();
+  const rows = await markedRows(d, PARK_RE);
   const out = [];
-  for (const row of rows || []) {
+  for (const row of rows) {
+    const home = row.lastError.includes("| home |");
     const at = timeOf(str(row.lastError).slice(PARK_MARK.length).split(" ")[0]);
     if (at && now - at < PARK_STALE_MS) continue; // a rewrite may be running
     const offerId = str(row.externalId);
-    const mine = { _id: row._id, status: "active", lastError: row.lastError, set: row.set };
+    const mine = { _id: row._id, status: row.status, lastError: row.lastError, set: row.set };
     // The price that goes back with the row's text. A row that had already
     // MOVED carries the new bundle's own price. One that had not is still the
     // old offer, and what G2G showed for it is in the mark — the row's copy
@@ -1079,7 +1131,7 @@ async function recoverParked(d, now = Date.now()) {
     const title = str(row.title);
     const ok = (x) => readable(x) && sameTitle(x.title, title) && samePrice(x.price, price);
     const stop = async (why) => {
-      await d.MarketplaceListing.updateOne(mine, { $set: { lastError: (STOP_MARK + why).slice(0, 400), autoPaused: true } }).catch(() => {});
+      await d.MarketplaceListing.updateOne(mine, { $set: { lastError: (STOP_MARK + (home ? "home " : "") + why).slice(0, 400), autoPaused: true } }).catch(() => {});
       out.push({ offerId, title, reopened: false, why });
     };
     const seen = await offerOnG2g(d, offerId);
@@ -1090,7 +1142,8 @@ async function recoverParked(d, now = Date.now()) {
     if (seen.status === "live") {
       // It died before anything was taken down (the take-down comes before
       // any text): on sale as it was, when it still reads as its row.
-      if (sameTitle(seen.title, title)) {
+      if (row.status === "active" && sameTitle(seen.title, title) &&
+          (!home || !movedAlready || (ok(seen) && sameDescription(seen.description, row.description)))) {
         const r = await d.MarketplaceListing.updateOne(mine, { $set: { lastError: "", autoPaused: false } }).catch(() => null);
         out.push({ offerId, title, reopened: !!(r && r.modifiedCount === 1), why: "an interrupted rewrite that had not started — still on sale, untouched" });
       } else {
@@ -1111,15 +1164,28 @@ async function recoverParked(d, now = Date.now()) {
       await stop("an interrupted rewrite: its row's text could not be put back on G2G — check the offer by hand");
       continue;
     }
-    const r = await d.MarketplaceListing.updateOne(mine, { $set: { lastError: "", autoPaused: true } }).catch(() => null);
-    out.push({ offerId, title, reopened: !!(r && r.modifiedCount === 1), why: "an interrupted rewrite — its row's text is back on G2G, the stock sync relists it" });
+    const active = row.status === "active";
+    const r = await d.MarketplaceListing.updateOne(mine, { $set: { lastError: "", autoPaused: active } }).catch(() => null);
+    out.push({ offerId, title, reopened: !!(r && r.modifiedCount === 1),
+      why: active ? "an interrupted rewrite — its row's text is back on G2G, the stock sync relists it" : "restored the delisted home, kept off sale" });
   }
   return out;
 }
 
+// A swept home can be marked while still delisted. Only its successful
+// conversion CAS ever makes it active. An interrupted one stays closed.
+async function markedRows(d, re) {
+  const rows = await d.MarketplaceListing.find({ marketplace: "g2g", lastError: re }).lean();
+  return (rows || []).filter((r) => {
+    const home = /\| home \||^evergreen: STOPPED — home /.test(r.lastError);
+    if (!home) return r.status === "active";
+    return !guard.protectedReason({ ...r, lastError: "" });
+  });
+}
+
 // Rows left STOPPED: [{ offerId, title, why }]. Read-only.
 async function stoppedRows(d) {
-  const rows = await d.MarketplaceListing.find({ marketplace: "g2g", status: "active", lastError: STOP_RE }).lean();
+  const rows = await markedRows(d, STOP_RE);
   return (rows || []).map((r) => ({ offerId: str(r.externalId), title: str(r.title), why: str(r.lastError).slice(STOP_MARK.length) }));
 }
 
@@ -1129,7 +1195,8 @@ async function stoppedRows(d) {
 async function reopenStopped(d, offerId) {
   const row = await d.MarketplaceListing.findOne({ marketplace: "g2g", externalId: offerId }).lean();
   if (!row) return { error: "no listing row" };
-  if (row.status !== "active" || !STOP_RE.test(str(row.lastError))) return { skipped: "not a stopped row (" + row.status + (row.lastError ? ", " + str(row.lastError).slice(0, 60) : "") + ")" };
+  const closed = row.status === "delisted" && str(row.lastError).startsWith(STOP_MARK + "home ");
+  if ((!closed && row.status !== "active") || !STOP_RE.test(str(row.lastError))) return { skipped: "not a stopped row (" + row.status + (row.lastError ? ", " + str(row.lastError).slice(0, 60) : "") + ")" };
   const seen = await offerOnG2g(d, offerId);
   if (!readable(seen)) return { error: "G2G shows it " + seen.status };
   if (!sameTitle(seen.title, row.title) || !samePrice(seen.price, row.price)) {
@@ -1140,8 +1207,8 @@ async function reopenStopped(d, offerId) {
     };
   }
   const r = await d.MarketplaceListing.updateOne(
-    { _id: row._id, status: "active", lastError: row.lastError },
-    { $set: { lastError: "", autoPaused: seen.status !== "live" } },
+    { _id: row._id, status: row.status, lastError: row.lastError },
+    { $set: { lastError: "", autoPaused: !closed && seen.status !== "live" } },
   );
   return r && r.modifiedCount === 1 ? { reopened: true, onSale: seen.status === "live" } : { error: "the row changed meanwhile" };
 }

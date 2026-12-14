@@ -88,6 +88,52 @@ function refusal(home, setId) {
   return "";
 }
 
+// Any unresolved copy HOLD can be a live offer without a row. Do not
+// depend on the ordinary six-hour backoff or the 200-row reporting limit.
+function held(d) {
+  return d.DropSet.exists({ stockSource: "noclaim", note: /— HOLD: \w+ copy / });
+}
+
+// The stock layer splits only identical sets. Never add this share if a
+// candidate could also fill another active shelf (even in another game).
+async function overlaps(d, target, row) {
+  const others = await d.MarketplaceListing.find({
+    marketplace: { $in: d.ncs.CLAIM_AT_SALE_MARKETS }, status: "active", noclaimStock: true,
+  }, { set: 1 }).lean();
+  const ids = new Set(others.filter((r) => String(r._id) !== String(row._id) &&
+    String(r.set) !== String(target._id)).map((r) => String(r.set)));
+  if (!ids.size) return false;
+  const sets = await d.DropSet.find({ _id: { $in: [...ids] } }, { items: 1 }).lean();
+  if (sets.length !== ids.size) return true;
+  const needs = sets.map((set) => d.ncs.requiredFromSet(set));
+  const candidates = await d.ncs.freeCandidates(target);
+  return candidates.some((a) => {
+    const counts = d.ncs.heldCounts(a.items);
+    return needs.some((required) => d.ncs.covers(counts, required));
+  });
+}
+
+async function ready(d, row, target, action) {
+  if (!flags(d)) return "home rewrites or delivery switched off";
+  if (!candidate(row) || !sales(row).sales || String(row._id) !== action.rowId ||
+      row.title !== action.fromTitle || row.status !== action.fromStatus) return "home changed";
+  const why = refusal({ row }, target._id);
+  if (why) return why;
+  const old = await d.DropSet.findById(row.set).lean();
+  if (!old || !action.brandId || target.stockSource !== "noclaim" ||
+      d.brandForGame(eg.setGame(old))?.brandId !== action.brandId ||
+      d.brandForGame(eg.setGame(target))?.brandId !== action.brandId) return "game or stock source changed";
+  if (await held(d)) return "unfinished copy HOLD";
+  if (!await sourcePresent(d, target._id)) return "source offer moved";
+  if (await d.MarketplaceListing.exists({
+    marketplace: "g2g", _id: { $ne: row._id },
+    $or: [{ externalId: row.externalId }, { set: target._id }],
+  })) return "duplicate offer id or target already listed";
+  if (await overlaps(d, target, row)) return "stock overlaps another shelf";
+  const share = await d.ncs.stockForListing({ _id: row._id, marketplace: "g2g", noclaimStock: true, set: target._id });
+  return share > 0 ? "" : "no share of the target shelf";
+}
+
 // A durable receipt for every set the copier put on this offer. Remember a
 // pre-conversion COPY_MARK create too. Never replace units or order progress.
 function conversion(row, set, now, ncs) {
@@ -101,5 +147,42 @@ function conversion(row, set, now, ncs) {
   };
 }
 
+// The ordinary create count already includes rows created today. Replace
+// that contribution for converted rows by their actual copy timestamps.
+function copyAdjustment(shelf, start) {
+  let extra = 0;
+  for (const r of shelf.rows) {
+    if (!r.g2gCopyHistory?.length) continue;
+    if (new Date(r.createdAt) >= start && copy(r)) extra--;
+    extra += r.g2gCopyHistory.filter((h) => new Date(h.at) >= start).length;
+  }
+  return extra;
+}
+
+async function rewrite(d, home, e, summary, description) {
+  const { row } = home;
+  const action = {
+    kind: "home", offerId: row.externalId, rowId: String(row._id), fromSet: row.set,
+    fromTitle: row.title, fromStatus: row.status, brandId: e.category.brandId,
+    title: summary.title, description, price: summary.price, quantity: summary.quantity,
+  };
+  const result = await eg.rewriteOffer(d, action, e.set);
+  const detail = result.error || result.skipped || result.note || "verified live";
+  const subject = "G2G home " + row.externalId + " → " + e.setId;
+  if (result.error || result.rewritten) {
+    const message = subject + " — " + detail;
+    console.log(message);
+    await Promise.allSettled([
+      Promise.resolve().then(() => d.logEvent({
+        category: "marketplace", action: "g2g_home_rewrite", actor: "autofarmOffers",
+        severity: result.error ? "error" : "info", subject, detail, game: e.game,
+      })),
+      Promise.resolve().then(() => d.sendTelegram(message)),
+    ]);
+  }
+  if (!result.rewritten) throw new Error(detail);
+  return { ...summary, ...result, listingId: action.rowId, externalId: action.offerId, quantity: result.stock };
+}
+
 module.exports = { copy, sales, candidate, inventory, choose, sourcePresent, flags, busy,
-  previous, refusal, conversion };
+  previous, refusal, conversion, held, ready, rewrite, copyAdjustment };
