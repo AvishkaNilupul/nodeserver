@@ -101,3 +101,17 @@ test("headline cosmetics lead, small cosmetics and currency trail, copies are sh
   assert.equal(titleFor("Sea of Thieves", [r("+1 Renown Aug 26"), r("75k Gold"), r("Beachcomber's Bounty Sail"), r("Hat")]),
     "Twitch Drops | 4 Items: Beachcomber's Bounty Sail + Hat +2 more | Sea of Thieves");
 });
+
+test("event names drop the game and 'Twitch Drops', and one item claims no COMPLETE 1/1", () => {
+  const r = (name) => reward(name);
+  const five = ["Artemis Skin", "Raven", "X", "Y", "Z"].map(r);
+  assert.equal(titleFor(game, five, { event: { name: "Brawlhalla Q&B Drops" }, full: true }),
+    "Twitch Drops | Q&B Drops COMPLETE 5/5 | 5 Items: Artemis Skin + Raven +3 more | Brawlhalla");
+  assert.equal(titleFor(game, [r("Raven")], { event: { name: "Summer" }, full: true }),
+    "Twitch Drops | Summer | 1 Item: Raven | Brawlhalla");
+  const both = { event: { name: "Brawlhalla Autumn" }, full: true,
+    events: [{ name: "Brawlhalla Autumn", complete: true }, { name: "Season 9.5 Twitch Drops", complete: true }] };
+  assert.match(titleFor(game, five, both), /^Twitch Drops \| Autumn \+ Season 9\.5 COMPLETE 5\/5 \|/);
+  assert.equal(titleFor(game, [r("Raven")], { event: { name: "Brawlhalla" }, full: true }),
+    "Twitch Drops | 1 Item: Raven | Brawlhalla");
+});

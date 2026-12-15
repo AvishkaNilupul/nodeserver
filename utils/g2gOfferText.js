@@ -11,14 +11,29 @@ const SMALL = /\b(?:sprays?|icons?|banners?|nameplates?|titles?|player cards?|em
 const HEADLINE = /\b(?:skins?|costumes?|outfits?|suits?|armou?rs?|sails?|hulls?|coatings?|wraps?|weapons?|guns?|rifles?|cars?|decals?|mounts?|pets?|collections?|bundles?|packs?)\b/i;
 const rank = (name) => (PROGRESS.test(name) ? 2 : HEADLINE.test(name) ? 0 : SMALL.test(name) ? 2 : 1);
 
-function eventParts(cls, count) {
+// The title already says "Twitch Drops" and ends with the game: an event
+// name repeating either ("Brawlhalla Q&B Drops", "Season 9.5 Twitch Drops")
+// loses those words. A name that is only the game adds nothing: no event part.
+function tidy(name, game) {
+  const esc = (t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  let out = String(name || "").trim();
+  const g = String(game || "").trim();
+  if (g) out = out.replace(new RegExp("^" + esc(g) + "\\b[\\s:–—-]*", "i"), "");
+  out = out.replace(/\btwitch\s+drops\b/gi, " ").replace(/\s+/g, " ").replace(/^[\s:–—-]+|[\s:–—-]+$/g, "");
+  return out;
+}
+
+function eventParts(cls, count, game) {
   if (!cls?.event?.name) return [];
   const multi = cls.events?.length > 1;
   const full = cls.full === true && (!multi || cls.events.every((e) => e.complete === true));
   if (multi && !full) return [];
-  const name = multi ? cls.events.map((e) => e.name).join(" + ") : cls.event.name;
+  const name = (multi ? [...new Set(cls.events.map((e) => tidy(e.name, game)))] : [tidy(cls.event.name, game)])
+    .filter(Boolean).join(" + ");
+  if (!name) return [];
   const wave = !multi && cls.heldLabels?.filter(Boolean).join(" + ");
-  const suffix = full ? " COMPLETE " + count + "/" + count : "";
+  // "COMPLETE 1/1" says nothing a one-item bundle does not already say.
+  const suffix = full && count > 1 ? " COMPLETE " + count + "/" + count : "";
   return (wave ? [name + " " + wave, name] : [name])
     .filter((s) => !hasWebAddress(s) && (full || !/\b(?:all|complete)\b/i.test(s)))
     .map((s) => s + suffix);
@@ -40,7 +55,7 @@ function titleFor(game, items, cls) {
   const best = [...names.keys()].sort((a, b) => rank(a) - rank(b)).slice(0, 2)
     .map((name) => ({ copies: names.get(name), label: (names.get(name) > 1 ? names.get(name) + "× " : "") + name }));
   const size = count + (count === 1 ? " Item" : " Items");
-  for (const event of [...eventParts(cls, count), ""]) {
+  for (const event of [...eventParts(cls, count, game), ""]) {
     for (let n = best.length; n >= 0; n--) {
       const named = best.slice(0, n).reduce((m, b) => m + b.copies, 0);
       const more = count > named ? " +" + (count - named) + " more" : "";

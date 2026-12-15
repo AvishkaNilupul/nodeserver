@@ -172,3 +172,15 @@ test("memoReads shares one delisted-list read across a preview and never caches 
   assert.equal(lists, 2);
   assert.equal(memoReads({}).mp, undefined);
 });
+
+test("only archive rows and copier copies are retitled; owner stock and auto-lister listings are not", async () => {
+  const w = world();
+  w.add();
+  w.add({ autoClaimSet: false, noclaimStock: false, note: "Owner 2026-11-08: finite stock, fixed USD 2.00" });
+  w.add({ autoClaimSet: false, note: "auto-farm: 4 account(s), chat auto-delivery" });
+  w.add({ autoClaimSet: false, noclaimStock: true, note: "no-claim auto-delivery — auto-farm copy" });
+  const data = await retitle({ deps: w.deps });
+  assert.deepEqual(data.results.map((x) => x.skipped || "title"),
+    ["title", "not an archive or copier offer", "not an archive or copier offer", "title"]);
+  assert.deepEqual(w.reads, ["G0", "G3"]);
+});

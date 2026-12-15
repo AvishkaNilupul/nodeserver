@@ -4,7 +4,11 @@
 // arbitrary offer ids nor seller credentials.
 const eg = require("./g2gEvergreen");
 const guard = require("./g2gOfferGuard");
-const { inventory, memoReads } = require("./g2gHomeOffers");
+const { inventory, memoReads, copy } = require("./g2gHomeOffers");
+
+function owned(row) {
+  return (row.autoClaimSet === true && !row.noclaimStock) || copy(row);
+}
 const { offerText } = require("./g2gOfferText");
 
 function enabled(d) {
@@ -68,6 +72,10 @@ async function retitle({ apply = false, limit = 5, deps = eg.realDeps() } = {}) 
     try {
       const set = sets.get(String(row.set));
       let why = guard.protectedReason(row);
+      // Only the offers this system writes: Drop Archive rows and copier
+      // copies. Owner-set stock (e.g. a fixed-price finite offer) and the
+      // auto-lister's account listings keep the titles their owners gave them.
+      if (!why && !owned(row)) why = "not an archive or copier offer";
       // Off sale: no buyer sees it, and a reopen (home rewrite) writes its new
       // title then. Skipping it here also spares a delisted-list read per row.
       if (!why && row.status !== "active") why = "delisted — titled when reopened";
