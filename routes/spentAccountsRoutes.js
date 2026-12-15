@@ -8,6 +8,8 @@ const MarketplaceListing = require("../models/MarketplaceListing");
 const UnclaimedAccount = require("../models/UnclaimedAccount");
 const dropScanner = require("../utils/dropScanner");
 const hosts = require("../utils/botHosts");
+const fleetIntegrity = require("../utils/fleetIntegrity");
+const { isStockNote } = require("../utils/poolStock");
 const settings = require("../utils/settings");
 const twitchInventory = require("../utils/twitchInventory");
 const { normGame } = require("../utils/gameLabel");
@@ -43,16 +45,23 @@ function deliveredAt(drop) {
   return drop.soldAt || drop.awardedAt || drop.firstSeenAt || drop.updatedAt || drop.lastSeenAt || null;
 }
 
-function listingLogins(rows) {
-  const out = new Set();
+function liveStock(rows, headerIds, ledgers, reservations) {
+  const logins = new Set(uniqueLower(reservations));
+  const ids = new Set(uniqueLower(headerIds));
+  const add = (login, id) => {
+    for (const key of uniqueLower(String(login || "").split(/[\s,]+/))) logins.add(key);
+    if (id) ids.add(String(id).trim().toLowerCase());
+  };
   for (const row of rows) {
-    const values = [row.accountLogin, ...(row.units || []).map((unit) => unit.login)];
-    for (const value of values.flatMap((item) => String(item || "").split(/[\s,]+/))) {
-      const login = value.trim().toLowerCase();
-      if (login) out.add(login);
+    // Claim-at-sale offers stay active across many deliveries. Their history
+    // cannot cancel an independent header, vault unit or ledger reservation.
+    add(row.accountLogin, row.accountId);
+    for (const unit of row.units || []) {
+      if (!unit.deliveredAt) add(unit.login, unit.accountId);
     }
   }
-  return out;
+  for (const ledger of ledgers) add(ledger.loginLower || ledger.login, ledger.poolAccountId);
+  return { logins, ids };
 }
 
 // One document per login carrying the drop facts the eligibility rule needs.
@@ -146,14 +155,27 @@ function uniqueLower(values) {
 // unclaimed engine's ledger. Always read fresh — for a farm-spent account this
 // is the ONLY thing standing between still-purchasable stock and the farmer
 // taking it back, so it must never come from a cached snapshot.
-function loadLiveStock() {
-  return Promise.all([
+async function loadLiveStock() {
+  const stock = await Promise.all([
     MarketplaceListing.find(
-      { status: "active", $or: [{ accountLogin: { $ne: "" } }, { "units.0": { $exists: true } }] },
-      { accountLogin: 1, "units.login": 1 },
+      { status: "active" },
+      { accountLogin: 1, accountId: 1, "units.login": 1, "units.accountId": 1, "units.deliveredAt": 1 },
     ).lean(),
-    UnclaimedAccount.distinct("loginLower", { status: "listed" }).catch(() => []),
+    // A direct account attachment survives until sold, even with no login.
+    MarketplaceListing.distinct("accountId", { status: { $ne: "sold" }, accountId: { $gt: "" } }),
+    UnclaimedAccount.find(
+      { $or: [
+        { status: { $in: ["listed", "manual"] } },
+        // Owner claims switch to sold BEFORE delivery.
+        { status: "sold", manualListing: { $gt: "" }, manualDeliveredAt: null },
+      ] },
+      { loginLower: 1, login: 1, poolAccountId: 1 },
+    ).lean(),
+    // The archive rollup drops reservation-only logins. A farm handoff
+    // can still have one of these holds, even without any delivered drops.
+    DropLog.distinct("login", { soldAt: { $ne: null }, soldToUsername: { $in: MARKET_CLAIM_TAGS } }),
   ]);
+  return liveStock(...stock);
 }
 
 // BotAccount.login is stored in the account's own casing (661 of 4692 on prod
@@ -169,10 +191,8 @@ function loadBots(loginsLower) {
   ]);
 }
 
-// `clientSecret` is deliberately NOT projected: it is a long encrypted blob on
-// every one of thousands of pool rows, and Atlas bills this page in bytes
-// returned. The one path that needs it (the farm-spent rescan) reads it for the
-// single account being recycled.
+// Keep tokens out of the list snapshot. Only the scoped recycle gather needs
+// them to check deployment and perform the standalone rescan.
 const POOL_FIELDS = {
   username: 1,
   usernameLower: 1,
@@ -182,8 +202,7 @@ const POOL_FIELDS = {
   soldGames: 1,
   lastCheckStatus: 1,
   listed: 1,
-  // A hand-sold account (buyer holds login AND password) must never go back to
-  // the farm; the eligibility rule rejects it and the row surfaces it as a chip.
+  // A hand sale needs operator review. The recycle click clears this flag.
   manualSold: 1,
 };
 
@@ -200,8 +219,7 @@ async function gatherSpentAccounts(options = {}) {
   let pool;
   let dropRows;
   let botRows;
-  let listingRows;
-  let unclaimedLive;
+  let stock;
   let candidates;
 
   if (scope) {
@@ -210,18 +228,18 @@ async function gatherSpentAccounts(options = {}) {
     // carry capitals and DropLog.login stores them exactly as the pool does.
     pool = await AvailableAccount.find(
       { status: { $in: ["claimed", "available"] }, usernameLower: { $in: scope } },
-      POOL_FIELDS,
+      { ...POOL_FIELDS, clientSecret: 1 },
     ).lean();
     const variants = [...new Set([...scope, ...pool.map((row) => row.username).filter(Boolean)])];
     candidates = scope;
-    [dropRows, botRows, [listingRows, unclaimedLive]] = await Promise.all([
+    [dropRows, botRows, stock] = await Promise.all([
       DropLog.aggregate(dropRollupPipeline(variants)),
       loadBots(scope),
       loadLiveStock(),
     ]);
   } else {
     let soldGameLogins;
-    [dropRows, soldGameLogins, [listingRows, unclaimedLive]] = await Promise.all([
+    [dropRows, soldGameLogins, stock] = await Promise.all([
       DropLog.aggregate(dropRollupPipeline(null)),
       // The other half of the final filter: a farm engine can stamp soldGames on
       // an account that never entered the drop archive at all.
@@ -240,11 +258,6 @@ async function gatherSpentAccounts(options = {}) {
   }
 
   const dropAggBy = new Map(dropRows.map((row) => [row._id, row]));
-  const listed = listingLogins(listingRows);
-  for (const login of unclaimedLive) {
-    const key = String(login || "").trim().toLowerCase();
-    if (key) listed.add(key);
-  }
   const botsBy = new Map();
   for (const bot of botRows) {
     const key = String(bot.login || "").toLowerCase();
@@ -294,7 +307,10 @@ async function gatherSpentAccounts(options = {}) {
     // `listed` flag on the pool row itself. Farm-spent accounts skip the
     // DropLog stock gate, so this is the only thing standing between a
     // still-purchasable account and the farmer taking it back.
-    const onSale = listed.has(key) || account.listed === true;
+    // Listings can name either the pool row or a managed BotAccount.
+    const onSale = account.listed === true || isStockNote(account.claimedNote) ||
+      stock.logins.has(key) || stock.ids.has(String(account._id)) ||
+      bots.some((b) => stock.ids.has(String(b._id)));
     const facts = {
       claimedNote: account.claimedNote,
       farmSpent: isFarmSpentNote(account.claimedNote),
@@ -413,14 +429,29 @@ function matchRow(rows, body) {
   );
 }
 
-// Recycle a single row taken from a gatherSpentAccounts() snapshot. The live
-// rescan and the status:"claimed" guarded update keep this correct even if the
-// snapshot is a few seconds stale, so a batch can share one gather.
-async function recycleRow(row) {
+// Bind the write to the identity and claim checked before the live rescan.
+// A new tenant or listing must not lose the account during a bulk request.
+function recycleFilter(pool) {
+  return {
+    _id: pool._id, status: "claimed", clientSecret: pool.clientSecret,
+    claimedAt: pool.claimedAt ?? null, claimedNote: pool.claimedNote ?? null,
+    manualSold: pool.manualSold ?? null, listed: { $ne: true },
+  };
+}
+
+async function recycleRow(row, homes) {
   if (!row) {
     return { login: "", recycled: false, status: "not_found", reason: "spent account not found" };
   }
   const login = row.username;
+  if (row.recyclable) {
+    const secret = String(row._pool.clientSecret || "").trim();
+    let reason;
+    if (!secret) reason = "no stored token to check bot configs";
+    else if (!homes) reason = "could not verify all bot configs — host or config unreadable, retry later";
+    else if (homes.has(secret)) reason = "still in a bot config (including disabled or personal entries)";
+    if (reason) return { login, recycled: false, status: "not_eligible", reason };
+  }
   if (row.outOfScope || !row.botId) {
     // A no-claim-spent account has no BotAccount to rescan with, but its pool
     // row carries the token it farmed on — verify that token directly instead
@@ -473,7 +504,7 @@ async function recycleRow(row) {
   const prior = Array.isArray(row._pool && row._pool.soldGames) ? row._pool.soldGames : [];
   const soldGames = [...new Set([...prior, ...derived])];
   const update = await AvailableAccount.updateOne(
-    { _id: row._pool._id, status: "claimed" },
+    recycleFilter(row._pool),
     {
       $set: {
         status: "available",
@@ -506,13 +537,7 @@ async function recycleRow(row) {
 // error is NOT branded (fail closed, let the operator retry).
 async function recycleFarmSpentRow(row) {
   const login = row.username;
-  // The list gather skips clientSecret (thousands of encrypted blobs); read it
-  // for just this account, at the moment it is actually needed.
-  const secretRow = await AvailableAccount.findById(row._pool._id, { clientSecret: 1 }).lean();
-  const clientSecret = (secretRow && secretRow.clientSecret) || "";
-  if (!clientSecret) {
-    return { login, recycled: false, status: "rescan_unverified", reason: "no stored token to verify — cannot recycle" };
-  }
+  const clientSecret = row._pool.clientSecret;
   let healthy = false;
   let tokenDead = false;
   let error = "";
@@ -547,7 +572,7 @@ async function recycleFarmSpentRow(row) {
   }
   const soldGames = [...new Set((Array.isArray(row._pool.soldGames) ? row._pool.soldGames : []).filter(Boolean))];
   const update = await AvailableAccount.updateOne(
-    { _id: row._pool._id, status: "claimed" },
+    recycleFilter(row._pool),
     {
       $set: {
         status: "available",
@@ -590,6 +615,19 @@ async function loginsForBodies(bodies) {
   ]);
 }
 
+// A renamed managed account can have a configFile under another login. Keep
+// that blocker alongside the actual files, even if the mirror and files differ.
+async function recycleHomes(rows) {
+  const secrets = rows.filter((r) => r.recyclable).map((r) => r._pool.clientSecret).filter(Boolean);
+  if (!secrets.length) return null;
+  const [homes, deployed] = await Promise.all([
+    fleetIntegrity.recycleHomes(),
+    BotAccount.distinct("clientSecret", { clientSecret: { $in: secrets }, configFile: { $gt: "" } }),
+  ]);
+  for (const secret of deployed) homes.add(secret.trim());
+  return homes;
+}
+
 // The recycle paths gather ONLY the accounts they are about to touch. That is
 // both far cheaper than a full-archive scan and strictly safer than reusing the
 // list snapshot: every guard — on an active listing, still deployed, stock left
@@ -597,12 +635,13 @@ async function loginsForBodies(bodies) {
 async function recycleBodies(bodies) {
   const logins = await loginsForBodies(bodies);
   const rows = logins.length ? await gatherSpentAccounts({ logins }) : [];
+  const homes = await recycleHomes(rows).catch(() => null);
   const results = [];
   for (const body of bodies) {
     const row = matchRow(rows, body);
     results.push(
       row
-        ? await recycleRow(row)
+        ? await recycleRow(row, homes)
         : { login: String((body && body.login) || ""), recycled: false, status: "not_found", reason: "spent account not found" },
     );
   }
