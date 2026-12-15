@@ -1,5 +1,6 @@
 "use strict";
 const SERVER = "https://redeemhub.lets.game";
+let heartbeatBusy = false;
 let running = false,
   active = null,
   lastStatus = "Pair the companion from the Twitch dashboard.";
@@ -148,7 +149,23 @@ async function capture(job, initialIp) {
   }
 }
 async function tick() {
-  if (running) return;
+  if (running) {
+    if (active && !heartbeatBusy) {
+      heartbeatBusy = true;
+      try {
+        const ip = await exitIp();
+        await api("/poll", {
+          exitIp: ip,
+          version: chrome.runtime.getManifest().version,
+        });
+      } catch {
+        /* The capture's main request owns its error handling. */
+      } finally {
+        heartbeatBusy = false;
+      }
+    }
+    return;
+  }
   const { pairingKey } = await chrome.storage.local.get("pairingKey");
   if (!pairingKey) return;
   running = true;

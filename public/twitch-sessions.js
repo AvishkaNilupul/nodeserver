@@ -90,8 +90,14 @@
   function tab(lab) {
     showTab(lab ? "lab" : "vault");
   }
-  $("vaultTab").onclick = () => tab(false);
-  $("labTab").onclick = () => tab(true);
+  $("vaultTab").onclick = () => {
+    tab(false);
+    work(sessionsLoad);
+  };
+  $("labTab").onclick = () => {
+    tab(true);
+    work(testsLoad);
+  };
   async function sessionsLoad() {
     const data = await api(
       "?" + new URLSearchParams({ q: $("search").value.trim(), page }),
@@ -315,7 +321,7 @@
         head,
         element(
           "div",
-          `${row.plan?.publisherName || "Publisher"} · ${row.plan?.before?.link?.game || row.plan?.target?.gameId || "Game"}\nPrepared ${date(row.createdAt)}${row.attemptAt ? " · Attempted " + date(row.attemptAt) : ""}`,
+          `${row.plan?.publisherName || "Publisher"} · ${row.plan?.before?.link?.game || row.plan?.target?.gameId || "Game"}\n${row.actor === "prior_one_account_test" ? "Earlier live test" : "Prepared"} ${date(row.actor === "prior_one_account_test" ? row.attemptAt : row.createdAt)}${row.attemptAt && row.actor !== "prior_one_account_test" ? " · Attempted " + date(row.attemptAt) : ""}`,
           "meta",
         ),
       );

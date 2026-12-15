@@ -52,7 +52,7 @@
       if (pass && !submitted) {
         set(pass, password);
         const button = buttons.find((b) =>
-          /^log\s?in$|^sign\s?in$/i.test(b.textContent.trim()),
+          /^log\s?in$|^sign\s?in$|^submit$/i.test(b.textContent.trim()),
         );
         if (button) {
           submitted = true;
