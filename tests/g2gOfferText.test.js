@@ -19,7 +19,7 @@ const ual = { ...require("../utils/unclaimedAutoList"), catalogForGames: async (
 
 test("full event counts each copy and names real rewards in stable order", async () => {
   const text = await offerText(game, items, ual);
-  assert.equal(text.title, "Twitch Drops | Q&B Wave 2 COMPLETE 5/5 | 5 Items: Artemis Skin + Raven +3 more | Brawlhalla");
+  assert.equal(text.title, "Twitch Drops | Q&B Wave 2 COMPLETE 5/5 | 5 Items: 3× Artemis Skin + Raven +1 more | Brawlhalla");
   assert.match(text.description, /Event: Q&B — Wave 2, complete bundle/);
   assert.match(text.description, /3× Artemis Skin/);
   assert.match(text.description, /message me here on G2G/);
@@ -27,7 +27,7 @@ test("full event counts each copy and names real rewards in stable order", async
 
 test("missing a copy is partial, no catalog means no event", async () => {
   const partial = await offerText(game, [reward("Artemis Skin", 2), ...items.slice(2)], ual);
-  assert.equal(partial.title, "Twitch Drops | Q&B Wave 2 | 3 Items: Artemis Skin + Raven +1 more | Brawlhalla");
+  assert.equal(partial.title, "Twitch Drops | Q&B Wave 2 | 3 Items: 2× Artemis Skin + Raven | Brawlhalla");
   assert.match(partial.description, /partial bundle/);
   const text = await offerText(game, [reward("Raven")], ual, new Map());
   assert.equal(text.title, "Twitch Drops | 1 Item: Raven | Brawlhalla");
@@ -61,8 +61,8 @@ test("whole-name fallbacks shed names then wave then event, boundary inclusive",
   assert.equal(fewer, "Twitch Drops | Summer Week 1 | 2 Items: Golden Compass +1 more | Brawlhalla");
   const huge = "Long Reward ".repeat(20);
   assert.equal(titleFor(game, [reward(huge)], cls), "Twitch Drops | Summer Week 1 | 1 Item | Brawlhalla");
-  assert.match(titleFor(game, items, { ...cls, heldLabels: [huge] }), /Summer \| 5 Items: Artemis Skin/);
-  assert.match(titleFor(game, items, { event: { name: huge } }), /^Twitch Drops \| 5 Items: Artemis Skin/);
+  assert.match(titleFor(game, items, { ...cls, heldLabels: [huge] }), /Summer \| 5 Items: 3× Artemis Skin/);
+  assert.match(titleFor(game, items, { event: { name: huge } }), /^Twitch Drops \| 5 Items: 3× Artemis Skin/);
   assert.equal(titleFor(huge, items), "Twitch Drops | 5 Items");
 });
 
@@ -88,4 +88,16 @@ test("evergreen publish uses v2 without passing the repeated set name as a campa
   assert.match(pub.title, /^Twitch Drops \| Q&B/);
   assert.doesNotMatch(pub.description, /Brawlhalla — Brawlhalla/);
   assert.match(pub.description, /Event: Q&B/);
+});
+
+test("headline cosmetics lead, small cosmetics and currency trail, copies are shown", () => {
+  const r = (name, qty) => reward(name, qty);
+  assert.equal(titleFor("Marvel Rivals", [r("「BUILT DIFFERENT」Emoji"), r("「HOORAY!」Mood"), r("Devil Dinosaur Emote"),
+    r("Devil Dinosaur Costume"), r("Devil Dinosaur Spray")]),
+  "Twitch Drops | 5 Items: Devil Dinosaur Costume + Devil Dinosaur Emote +3 more | Marvel Rivals");
+  assert.equal(titleFor("Doomsday: Last Survivors", [r("Gem", 2)]), "Twitch Drops | 2 Items: 2× Gem | Doomsday: Last Survivors");
+  assert.equal(titleFor("Rocket League", [r("Title (Peak)"), r("Big Splash GE (Cobalt)"), r("Viled Decal"), r("Apex Collection")]),
+    "Twitch Drops | 4 Items: Viled Decal + Apex Collection +2 more | Rocket League");
+  assert.equal(titleFor("Sea of Thieves", [r("+1 Renown Aug 26"), r("75k Gold"), r("Beachcomber's Bounty Sail"), r("Hat")]),
+    "Twitch Drops | 4 Items: Beachcomber's Bounty Sail + Hat +2 more | Sea of Thieves");
 });

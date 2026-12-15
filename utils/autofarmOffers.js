@@ -1363,7 +1363,7 @@ async function homeDecision(d, shelf, e, made, c, dayStart, selection) {
 // Read-only operator preview. Do not run even a dry maintenance pass here:
 // a pass owns retry memory and the unfinished-publish notification path.
 async function planHomes({ deps, now = Date.now() } = {}) {
-  const d = homeDeps(deps || defaultDeps());
+  const d = require("./g2gHomeOffers").memoReads(homeDeps(deps || defaultDeps()));
   const c = cfg();
   const h = require("./g2gHomeOffers");
   const eg = require("./g2gEvergreen");

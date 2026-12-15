@@ -263,5 +263,27 @@ async function rewrite(d, home, e, summary, description) {
   return { ...summary, ...result, listingId: action.rowId, externalId: action.offerId, quantity: result.stock };
 }
 
+// Read-only previews look at many offers. A delisted offer is not readable
+// directly, so each such read pages through the account's delisted list (up to
+// 10 pages). Within ONE preview read that list once, so a preview never fans
+// out hundreds of G2G calls over the single seller login. Never for writers:
+// a rewrite must see G2G as it is now.
+function memoReads(d) {
+  const mp = d && d.mp;
+  if (!mp || typeof mp.g2gListOffers !== "function") return d;
+  const cache = new Map();
+  const g2gListOffers = (opts) => {
+    const key = JSON.stringify(opts || {});
+    if (!cache.has(key)) {
+      cache.set(key, Promise.resolve().then(() => mp.g2gListOffers(opts)).catch((e) => {
+        cache.delete(key);
+        throw e;
+      }));
+    }
+    return cache.get(key);
+  };
+  return { ...d, mp: { ...mp, g2gListOffers } };
+}
+
 module.exports = { copy, sales, candidate, sweepable, sweep, inventory, choose, sourcePresent, resume, flags, busy,
-  previous, refusal, conversion, held, ready, rewrite, copyAdjustment, move, stillEligible, wrongMarket };
+  previous, refusal, conversion, held, ready, rewrite, copyAdjustment, move, stillEligible, wrongMarket, memoReads };

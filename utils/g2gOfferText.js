@@ -3,8 +3,13 @@
 const { hasWebAddress, assertNoWebAddress, prose } = require("./g2gChatText");
 
 const TITLE_MAX = 128;
-const minor = (name) =>
-  /^\+1\b|\b(?:renown|xp|boosts?|gold|coins?|credits?|tokens?|shards?|sprays?|icons?|banners?|nameplates?|titles?|player cards?)\b/i.test(name);
+// Buyer relevance, three tiers, stable within a tier: currency/progress last
+// always; small cosmetics (sprays, emojis, titles…) last unless the name is
+// also a headline cosmetic; skins, costumes, armour, sails… first.
+const PROGRESS = /^\+\d+\b|\b(?:renown|xp|boosts?|gold|coins?|credits?|tokens?|shards?)\b/i;
+const SMALL = /\b(?:sprays?|icons?|banners?|nameplates?|titles?|player cards?|emojis?|moods?|stickers?|avatars?|frames?|signals?)\b/i;
+const HEADLINE = /\b(?:skins?|costumes?|outfits?|suits?|armou?rs?|sails?|hulls?|coatings?|wraps?|weapons?|guns?|rifles?|cars?|decals?|mounts?|pets?|collections?|bundles?|packs?)\b/i;
+const rank = (name) => (PROGRESS.test(name) ? 2 : HEADLINE.test(name) ? 0 : SMALL.test(name) ? 2 : 1);
 
 function eventParts(cls, count) {
   if (!cls?.event?.name) return [];
@@ -19,24 +24,27 @@ function eventParts(cls, count) {
     .map((s) => s + suffix);
 }
 
-// Each named item accounts for one copy. Extra copies count towards "+N more".
-// Stable partition only, so peers always retain their original order.
+// A named item shows its copies ("3× Artemis Skin") and they leave "+N more".
+// Stable sort by tier only, so peers always retain their original order.
 function titleFor(game, items, cls) {
-  const names = new Set();
+  const names = new Map(); // name -> copies
   let count = 0;
   for (const item of items || []) {
     const qty = Math.floor(Number(item.qty));
-    count += Number.isFinite(qty) && qty > 0 ? qty : 1;
+    const copies = Number.isFinite(qty) && qty > 0 ? qty : 1;
+    count += copies;
     const name = String(item.name || "").trim();
-    if (name && !hasWebAddress(name)) names.add(name);
+    if (name && !hasWebAddress(name)) names.set(name, (names.get(name) || 0) + copies);
   }
   if (!count || !game?.trim() || hasWebAddress(game)) throw new Error("No safe G2G game or items");
-  const best = [...names].sort((a, b) => Number(minor(a)) - Number(minor(b))).slice(0, 2);
+  const best = [...names.keys()].sort((a, b) => rank(a) - rank(b)).slice(0, 2)
+    .map((name) => ({ copies: names.get(name), label: (names.get(name) > 1 ? names.get(name) + "× " : "") + name }));
   const size = count + (count === 1 ? " Item" : " Items");
   for (const event of [...eventParts(cls, count), ""]) {
     for (let n = best.length; n >= 0; n--) {
-      const more = count > n ? " +" + (count - n) + " more" : "";
-      const list = n ? ": " + best.slice(0, n).join(" + ") + more : "";
+      const named = best.slice(0, n).reduce((m, b) => m + b.copies, 0);
+      const more = count > named ? " +" + (count - named) + " more" : "";
+      const list = n ? ": " + best.slice(0, n).map((b) => b.label).join(" + ") + more : "";
       const title = ["Twitch Drops", event, size + list, game.trim()].filter(Boolean).join(" | ");
       if (title.length <= TITLE_MAX) return assertNoWebAddress(title);
     }

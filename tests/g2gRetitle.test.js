@@ -138,3 +138,37 @@ test("server registers superadmin-only previews and an explicit retitle POST", a
   await post.stack[1].handle({ method: "POST", body: { apply: "true", limit: 5 } }, res);
   assert.equal(res.code, 400);
 });
+
+test("preview skips delisted rows without reading G2G for them", async () => {
+  const w = world();
+  w.add();
+  w.add({ status: "delisted" });
+  const data = await retitle({ deps: w.deps });
+  assert.equal(data.results[1].skipped, "delisted — titled when reopened");
+  assert.deepEqual(w.reads, ["G0"]);
+});
+
+test("memoReads shares one delisted-list read across a preview and never caches a failure", async () => {
+  const { memoReads } = require("../utils/g2gHomeOffers");
+  const eg = require("../utils/g2gEvergreen");
+  let lists = 0;
+  let fail = true;
+  const base = {
+    mp: {
+      G2G_STATUS: { DELISTED: "delisted" },
+      g2gGetOffer: async () => { throw Object.assign(new Error("not found"), { status: 404 }); },
+      g2gListOffers: async () => {
+        lists++;
+        if (fail) { fail = false; throw new Error("blip"); }
+        return [{ offerId: "G1", title: "One", unitPrice: 1 }, { offerId: "G2", title: "Two", unitPrice: 2 }];
+      },
+    },
+  };
+  const d = memoReads(base);
+  assert.equal(d.mp.G2G_STATUS.DELISTED, "delisted");
+  assert.match((await eg.offerOnG2g(d, "G1")).status, /unreadable/);
+  assert.equal((await eg.offerOnG2g(d, "G1")).status, "delisted");
+  assert.equal((await eg.offerOnG2g(d, "G2")).title, "Two");
+  assert.equal(lists, 2);
+  assert.equal(memoReads({}).mp, undefined);
+});

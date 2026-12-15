@@ -4,7 +4,7 @@
 // arbitrary offer ids nor seller credentials.
 const eg = require("./g2gEvergreen");
 const guard = require("./g2gOfferGuard");
-const { inventory } = require("./g2gHomeOffers");
+const { inventory, memoReads } = require("./g2gHomeOffers");
 const { offerText } = require("./g2gOfferText");
 
 function enabled(d) {
@@ -48,7 +48,8 @@ function remoteReason(row, seen) {
 
 async function retitle({ apply = false, limit = 5, deps = eg.realDeps() } = {}) {
   if (typeof apply !== "boolean" || !Number.isSafeInteger(limit) || limit < 1) throw Error("Invalid retitle options");
-  const d = deps;
+  // The preview reads G2G once per offer; share the delisted-list read.
+  const d = apply ? deps : memoReads(deps);
   if (apply && !enabled(d)) throw Error("autoFarm.g2gTitleV2 is off");
   const { rows, sets, duplicates } = await inventory(d);
   const ual = d.ual?.() || require("./unclaimedAutoList");
@@ -67,6 +68,9 @@ async function retitle({ apply = false, limit = 5, deps = eg.realDeps() } = {}) 
     try {
       const set = sets.get(String(row.set));
       let why = guard.protectedReason(row);
+      // Off sale: no buyer sees it, and a reopen (home rewrite) writes its new
+      // title then. Skipping it here also spares a delisted-list read per row.
+      if (!why && row.status !== "active") why = "delisted — titled when reopened";
       if (!why && (!set?.items?.length || !eg.setGame(set))) why = "no set";
       if (!why && duplicates.has(id)) why = "duplicate offer id";
       if (!why) why = remoteReason(row, await eg.offerOnG2g(d, id));

@@ -145,7 +145,7 @@ test("real copier converts a selling archive in place at the copy price and spli
   assert.equal(w.rows.filter((x) => x.externalId === "G1").length, 1);
   for (const k of ["units", "accountLogin", "accountId", "externalId", "_id", "g2gOrderProgress", "createdAt"])
     assert.deepEqual(w.row[k], before[k]);
-  assert.equal(w.row.title, "Twitch Drops | 3 Items: Sword + Shield +1 more | Brawlhalla");
+  assert.equal(w.row.title, "Twitch Drops | 3 Items: 2× Sword + Shield | Brawlhalla");
   assert.equal(w.row.price, 1.09);
   assert.equal(w.remote.unit_price, 1.09);
   assert.equal(w.row.qtyTarget, 4);
