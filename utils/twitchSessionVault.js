@@ -71,6 +71,13 @@ function normalizeJar(login, input) {
       path,
       secure: c.secure === true,
       httpOnly: c.httpOnly === true,
+      hostOnly: c.hostOnly === true,
+      session: c.session === true,
+      ...(["no_restriction", "lax", "strict", "unspecified"].includes(
+        c.sameSite,
+      )
+        ? { sameSite: c.sameSite }
+        : {}),
       ...(Number.isFinite(expirationDate) &&
       expirationDate > 0 &&
       expirationDate < 1e11

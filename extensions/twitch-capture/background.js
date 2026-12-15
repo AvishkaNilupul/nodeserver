@@ -1,0 +1,222 @@
+"use strict";
+const SERVER = "https://redeemhub.lets.game";
+let running = false,
+  active = null,
+  lastStatus = "Pair the companion from the Twitch dashboard.";
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+async function api(path, body) {
+  const { pairingKey } = await chrome.storage.local.get("pairingKey");
+  if (!pairingKey) throw new Error("pairing_required");
+  const r = await fetch(SERVER + "/api/twitch-capture-agent" + path, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: "Bearer " + pairingKey,
+    },
+    body: JSON.stringify(body),
+    redirect: "error",
+    signal: AbortSignal.timeout(180000),
+  });
+  const d = await r.json();
+  if (!r.ok || !d.success) throw new Error(d.error || "server_unavailable");
+  return d;
+}
+async function exitIp() {
+  const r = await fetch("https://api.ipify.org?format=json", {
+    cache: "no-store",
+    redirect: "error",
+    signal: AbortSignal.timeout(12000),
+  });
+  if (!r.ok) throw new Error("ip_check_unavailable");
+  const d = await r.json();
+  if (typeof d.ip !== "string" || !/[.:]/.test(d.ip))
+    throw new Error("ip_check_unavailable");
+  return d.ip;
+}
+async function cookies() {
+  return (await chrome.cookies.getAll({ domain: "twitch.tv" })).filter((c) =>
+    ["twitch.tv", "www.twitch.tv", "id.twitch.tv"].includes(
+      c.domain.replace(/^\./, ""),
+    ),
+  );
+}
+async function clearCookies() {
+  for (const c of await cookies()) {
+    try {
+      await chrome.cookies.remove({
+        url: "https://" + c.domain.replace(/^\./, "") + (c.path || "/"),
+        name: c.name,
+        storeId: c.storeId,
+        ...(c.partitionKey ? { partitionKey: c.partitionKey } : {}),
+      });
+    } catch {}
+  }
+}
+async function tabLoaded(id) {
+  const t = await chrome.tabs.get(id);
+  if (t.status === "complete") return;
+  await new Promise((resolve, reject) => {
+    const timeout = setTimeout(() => {
+      chrome.tabs.onUpdated.removeListener(onUpdate);
+      reject(new Error("login_timeout"));
+    }, 30000);
+    function onUpdate(tabId, info) {
+      if (tabId === id && info.status === "complete") {
+        clearTimeout(timeout);
+        chrome.tabs.onUpdated.removeListener(onUpdate);
+        resolve();
+      }
+    }
+    chrome.tabs.onUpdated.addListener(onUpdate);
+  });
+}
+async function capture(job, initialIp) {
+  active = { id: job.id, nonce: job.nonce, tabId: null, challenge: false };
+  await chrome.storage.session.set({
+    active: { id: job.id, login: job.login },
+  });
+  lastStatus = "Signing in: " + job.login;
+  let tab;
+  try {
+    await clearCookies();
+    tab = await chrome.tabs.create({
+      url: "https://www.twitch.tv/login",
+      active: true,
+    });
+    active.tabId = tab.id;
+    await tabLoaded(tab.id);
+    await chrome.scripting.executeScript({
+      target: { tabId: tab.id },
+      files: ["login.js"],
+    });
+    await chrome.tabs.sendMessage(tab.id, {
+      type: "capture_login",
+      login: job.login,
+      password: job.password,
+    });
+    job.password = "";
+    let captured;
+    for (let i = 0; i < 100; i++) {
+      if (active.challenge) throw new Error("login_challenge");
+      const current = await cookies();
+      const login = current
+        .find((c) => c.name === "login")
+        ?.value?.toLowerCase();
+      const auth = current.find((c) => c.name === "auth-token")?.value;
+      if (login && login !== job.login) throw new Error("login_failed");
+      if (login === job.login && auth) {
+        await wait(2500);
+        captured = await cookies();
+        break;
+      }
+      await wait(1000);
+    }
+    if (!captured) throw new Error("login_timeout");
+    const finalIp = await exitIp();
+    if (finalIp !== initialIp) throw new Error("capture_exit_changed");
+    const result = await api("/jobs/" + job.id + "/capture", {
+      nonce: job.nonce,
+      cookies: captured,
+      exitIp: finalIp,
+    });
+    captured = null;
+    lastStatus =
+      "Saved " +
+      result.login +
+      " · " +
+      result.cookieCount +
+      " cookies. Change NordVPN location for the next account.";
+  } catch (e) {
+    const reason = [
+      "login_challenge",
+      "login_failed",
+      "login_timeout",
+    ].includes(e.message)
+      ? e.message
+      : "capture_failed";
+    lastStatus = "Paused: " + reason.replaceAll("_", " ");
+    try {
+      await api("/jobs/" + job.id + "/failed", { nonce: job.nonce, reason });
+    } catch {
+      /* Held server job stays visible for operator review. */
+    }
+  } finally {
+    job.password = "";
+    await clearCookies();
+    active = null;
+    await chrome.storage.session.remove("active");
+    if (tab)
+      try {
+        await chrome.tabs.update(tab.id, {
+          url: "https://www.twitch.tv/login",
+        });
+      } catch {}
+  }
+}
+async function tick() {
+  if (running) return;
+  const { pairingKey } = await chrome.storage.local.get("pairingKey");
+  if (!pairingKey) return;
+  running = true;
+  try {
+    const ip = await exitIp();
+    const d = await api("/poll", {
+      exitIp: ip,
+      version: chrome.runtime.getManifest().version,
+    });
+    if (d.command === "login") await capture(d.job, ip);
+    else
+      lastStatus =
+        {
+          paused: "Paused from dashboard.",
+          idle: "Ready. Add accounts in the dashboard.",
+          change_vpn:
+            "Waiting: change location in NordVPN. The next login needs a different exit IP.",
+          wait_active:
+            "A capture is in progress or needs review. Check the dashboard.",
+        }[d.command] || "Ready";
+  } catch (e) {
+    lastStatus =
+      e.message === "agent_unauthorized"
+        ? "Pairing key is invalid. Pair this browser again."
+        : "Connection unavailable. No new login started.";
+  } finally {
+    running = false;
+  }
+}
+chrome.runtime.onMessage.addListener((message, sender, respond) => {
+  if (
+    message.type === "capture_challenge" &&
+    active &&
+    sender.tab?.id === active.tabId
+  ) {
+    active.challenge = true;
+    respond({ ok: true });
+    return;
+  }
+  if (sender.tab) return;
+  if (message.type === "status") {
+    respond({ status: lastStatus, running, active: !!active });
+    return;
+  }
+  if (message.type === "pair") {
+    if (!/^[a-f0-9]{64}$/.test(message.key || "")) {
+      respond({ ok: false });
+      return;
+    }
+    chrome.storage.local.set({ pairingKey: message.key }).then(() => {
+      respond({ ok: true });
+      tick();
+    });
+    return true;
+  }
+  if (message.type === "check") {
+    tick();
+    respond({ ok: true });
+  }
+});
+chrome.alarms.create("capture-poll", { periodInMinutes: 0.5 });
+chrome.alarms.onAlarm.addListener(() => tick());
+chrome.runtime.onStartup.addListener(() => tick());
+setInterval(tick, 5000);
+tick();

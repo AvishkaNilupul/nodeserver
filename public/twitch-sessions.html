@@ -57,6 +57,14 @@
           Session vault <span id="sessionCount">0</span></button
         ><button
           role="tab"
+          id="captureTab"
+          aria-selected="false"
+          aria-controls="capture"
+        >
+          Capture <span id="captureCount">0</span>
+        </button>
+        <button
+          role="tab"
           id="labTab"
           aria-selected="false"
           aria-controls="lab"
@@ -133,6 +141,62 @@
               <button id="previousPage">Previous</button
               ><button id="nextPage">Next</button>
             </div>
+          </article>
+        </div>
+      </section>
+      <section id="capture" role="tabpanel" aria-labelledby="captureTab" hidden>
+        <div class="grid">
+          <article class="card">
+            <h2>Twitch Capture browser</h2>
+            <p>
+              Use the dedicated Twitch Capture profile on this Mac. NordVPN
+              controls its browser connection.
+            </p>
+            <div id="captureDevice" class="session">Checking companion…</div>
+            <div class="actions">
+              <button id="startCapture" class="primary">Start queue</button
+              ><button id="pauseCapture">Pause after current</button
+              ><button id="refreshCapture">Refresh</button>
+            </div>
+            <p class="fine">
+              Between captures, choose another country or server in NordVPN. The
+              extractor waits until the browser exit IP changes. The first
+              capture can use its current connection.
+            </p>
+            <details>
+              <summary>Set up browser companion</summary>
+              <p class="fine">
+                Install Twitch Capture in this profile, create a pairing key
+                here, copy it, then paste it into the companion's pairing field.
+                Keep NordVPN signed in.
+              </p>
+              <a href="/downloads/twitch-capture.zip">Download companion</a>
+              <div class="actions">
+                <button id="pairCapture">Create pairing key</button
+                ><button id="copyCaptureKey" disabled>Copy pairing key</button>
+              </div>
+            </details>
+          </article>
+          <article class="card">
+            <h2>Capture queue</h2>
+            <p>
+              Enter owned Twitch logins from the server pool, one per line. Up
+              to 10 per batch.
+            </p>
+            <form id="captureQueueForm">
+              <label
+                >Accounts<textarea
+                  id="captureLogins"
+                  rows="4"
+                  placeholder="twitch_login"
+                  autocomplete="off"
+                  spellcheck="false"
+                  required
+                ></textarea></label
+              ><button type="submit" class="primary">Add to queue</button>
+            </form>
+            <div id="captureQueueResult"></div>
+            <div id="captureJobs"></div>
           </article>
         </div>
       </section>

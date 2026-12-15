@@ -81,6 +81,7 @@ const twitchFollowRoutes = require("./routes/twitchFollowRoutes");
 const twitchFollowRunner = require("./utils/twitchFollowRunner");
 const twitchClaimRoutes = require("./routes/twitchClaimRoutes");
 const twitchSessionRoutes = require("./routes/twitchSessionRoutes");
+const twitchCaptureRoutes = require("./routes/twitchCaptureRoutes");
 const digitalOceanRoutes = require("./routes/digitalOceanRoutes");
 const twoFactorRoutes = require("./routes/twoFactorRoutes");
 const settingsRoutes = require("./routes/settingsRoutes");
@@ -277,6 +278,8 @@ app.use(canonicalPath(path.join(__dirname, "public")));
 // express.json (so it can summarize the body); it hooks res 'finish' and is
 // fire-and-forget, so it can never block or break a request. See
 // middleware/auditRequest.js + utils/systemLog.js.
+// Device-key capture traffic carries its own job evidence; omit heartbeat audits.
+app.use("/api/twitch-capture-agent", twitchCaptureRoutes.agent);
 app.use(auditRequest);
 
 // =========================
@@ -893,6 +896,7 @@ app.use(enforce2fa, twitchFollowRoutes);
 // Each route self-guards with requireAdmin — enforce2fa gates it behind 2FA.
 app.use(enforce2fa, twitchClaimRoutes);
 app.use(enforce2fa, twitchSessionRoutes);
+app.use(enforce2fa, twitchCaptureRoutes.admin);
 // DigitalOcean droplet creator API (routes/digitalOceanRoutes.js). Each route
 // self-guards with requireSuperadmin; enforce2fa gates it behind 2FA.
 app.use(enforce2fa, digitalOceanRoutes);

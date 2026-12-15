@@ -37,7 +37,7 @@ Sold accounts qualify only for the owner-confirmed Overwatch drop-access scope,
 with recorded sales older than fourteen days. Other sold scopes are blocked.
 Jobs expire before execution after fifteen minutes. A new jar version invalidates
 unexecuted jobs. One active test per login; no background unlink, scheduled sweep,
-browser credential collection, automatic relist, or production recycler hook.
+automatic relist, or production recycler hook. Browser capture is an explicit, separately paired queue described below.
 
 ## Deployment and rollback
 
@@ -48,3 +48,29 @@ health. Roll back on feature route failures, new crash loops or secret disclosur
 restore backed-up runtime files, remove newly added runtime paths, restart. Keep
 encrypted collections and test evidence; release outstanding holds through the
 lab before disabling it. Do not delete evidence or reset pool ownership fields.
+
+## Capture dashboard and browser companion
+
+A separate capture-only device key pairs one dedicated Twitch Capture browser
+profile. Keys are hashed on the server and shown once to the operator; pairing
+cannot replace a device while its capture is running. The companion stores its
+scoped key, never Twitch passwords or jars. Admin queue/control routes retain the
+normal superadmin and 2FA checks. Device routes authenticate the scoped bearer key
+before handing out one queued account. Heartbeats bypass the request-body audit;
+capture jobs retain the evidence, without values or credentials.
+
+Start and pause controls govern a queue of at most ten new logins per request.
+Each handoff repeats custody checks and holds the exact pool row before returning
+credentials. Normal sign-in challenges stop and pause the queue. A successful
+capture validates the same numeric identity, encrypts its jar, restores only the
+original hold fields, and clears local Twitch cookies. Interrupted jobs remain
+held and visible, with manual close/release after three minutes. A restart cannot
+hand the same credential payload out a second time.
+
+NordVPN's separately installed extension controls browser egress. Its connection
+UI is verified for Japan → United States. It exposes no external rotation API:
+location changes are manual. The companion verifies a different exit IP before
+the next account, and the same exit at capture start/end. This is an IP checkpoint,
+not proof of VPN-provider identity. Raw IPs are transient; retained hashes support
+the checkpoint without storing an IP history. The server itself never changes
+its network route. No automatic country-switching claim is made.

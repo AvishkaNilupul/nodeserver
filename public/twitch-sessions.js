@@ -42,8 +42,8 @@
     b.addEventListener("click", () => work(task, b));
     return b;
   }
-  async function api(path = "", body, method) {
-    const response = await fetch(apiRoot + path, {
+  async function api(path = "", body, method, root = apiRoot) {
+    const response = await fetch(root + path, {
       method: method || (body === undefined ? "GET" : "POST"),
       credentials: "same-origin",
       cache: "no-store",
@@ -81,11 +81,14 @@
       if (button) button.disabled = false;
     }
   }
+  function showTab(id) {
+    for (const name of ["vault", "lab", "capture"]) {
+      $(name).hidden = name !== id;
+      $(name + "Tab").setAttribute("aria-selected", String(name === id));
+    }
+  }
   function tab(lab) {
-    $("vault").hidden = lab;
-    $("lab").hidden = !lab;
-    $("vaultTab").setAttribute("aria-selected", String(!lab));
-    $("labTab").setAttribute("aria-selected", String(lab));
+    showTab(lab ? "lab" : "vault");
   }
   $("vaultTab").onclick = () => tab(false);
   $("labTab").onclick = () => tab(true);
@@ -392,7 +395,121 @@
         await testsLoad();
       });
   };
-  Promise.all([sessionsLoad(), testsLoad()]).catch((e) =>
+  const captureApi = (path = "", body) =>
+    api(path, body, undefined, "/api/twitch-capture");
+  let pairingKey = "";
+  async function captureLoad() {
+    const data = await captureApi(),
+      device = data.device;
+    $("captureCount").textContent = data.jobs.filter((j) => j.active).length;
+    const box = $("captureDevice");
+    box.replaceChildren(
+      element(
+        "div",
+        device.online ? "Companion online" : "Companion offline",
+        device.online ? "ok" : "warn",
+      ),
+      element(
+        "div",
+        `${device.paused ? "Queue paused" : "Queue running"} · ${human(device.status)}\nLast seen: ${date(device.lastSeenAt)}\nIP checkpoint: ${device.exitChanged ? "new exit available" : "waiting for a changed exit"}`,
+        "meta",
+      ),
+    );
+    const jobs = $("captureJobs");
+    jobs.replaceChildren();
+    if (!data.jobs.length)
+      jobs.append(element("div", "No capture jobs yet.", "empty"));
+    for (const row of data.jobs) {
+      const card = element("div", undefined, "session"),
+        head = element("div", undefined, "row-head");
+      head.append(
+        element("span", row.login, "login"),
+        element("span", human(row.state), "state"),
+      );
+      card.append(
+        head,
+        element(
+          "div",
+          `${row.cookieCount ? row.cookieCount + " cookies · " : ""}${date(row.finishedAt || row.startedAt || row.createdAt)}${row.reason ? " · " + human(row.reason) : ""}`,
+          "meta",
+        ),
+      );
+      if (row.active)
+        card.append(
+          action("Close / release hold", async () => {
+            await captureApi(`/jobs/${row._id}/close`, {});
+            await captureLoad();
+          }),
+        );
+      jobs.append(card);
+    }
+  }
+  $("captureTab").onclick = () => {
+    showTab("capture");
+    work(captureLoad);
+  };
+  $("refreshCapture").onclick = () => work(captureLoad);
+  $("startCapture").onclick = () =>
+    work(async () => {
+      await captureApi("/pause", { paused: false });
+      message(
+        "Capture queue started. The next login waits for its IP checkpoint.",
+      );
+      await captureLoad();
+    });
+  $("pauseCapture").onclick = () =>
+    work(async () => {
+      await captureApi("/pause", { paused: true });
+      message("Queue paused. The current capture can finish.");
+      await captureLoad();
+    });
+  $("captureQueueForm").onsubmit = (e) => {
+    e.preventDefault();
+    work(async () => {
+      const logins = $("captureLogins")
+        .value.split(/[\s,]+/)
+        .filter(Boolean);
+      const data = await captureApi("/queue", { logins });
+      const result = $("captureQueueResult");
+      result.replaceChildren();
+      for (const row of data.results)
+        result.append(
+          element(
+            "p",
+            row.login + ": " + (row.success ? "queued" : human(row.error)),
+            row.success ? "fine ok" : "fine error",
+          ),
+        );
+      $("captureLogins").value = "";
+      await captureLoad();
+    }, e.submitter);
+  };
+  $("pairCapture").onclick = () =>
+    work(async () => {
+      const data = await captureApi("/pair", {});
+      pairingKey = data.pairingKey;
+      $("copyCaptureKey").disabled = false;
+      message(
+        "Pairing key created. Copy it into the Twitch Capture companion.",
+      );
+      setTimeout(() => {
+        pairingKey = "";
+        $("copyCaptureKey").disabled = true;
+      }, 60000);
+    });
+  $("copyCaptureKey").onclick = () =>
+    work(async () => {
+      if (!pairingKey) throw new Error("Create a fresh pairing key");
+      await navigator.clipboard.writeText(pairingKey);
+      pairingKey = "";
+      $("copyCaptureKey").disabled = true;
+      message("Pairing key copied. Paste it into the companion.");
+    });
+  setInterval(() => {
+    if (!document.hidden && !busy && !$("capture").hidden)
+      captureLoad().catch(() => {});
+  }, 10000);
+  Promise.all([sessionsLoad(), testsLoad(), captureLoad()]).catch((e) =>
     message(human(e.message), true),
   );
   // Only metadata polls automatically. Twitch verification remains an explicit read.

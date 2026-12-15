@@ -1,0 +1,23 @@
+"use strict";
+const status = document.getElementById("status");
+async function update() {
+  const d = await chrome.runtime.sendMessage({ type: "status" });
+  status.textContent = d.status;
+}
+document.getElementById("pair").onclick = async () => {
+  const input = document.getElementById("key");
+  const r = await chrome.runtime.sendMessage({
+    type: "pair",
+    key: input.value.trim(),
+  });
+  input.value = "";
+  status.textContent = r.ok
+    ? "Paired. Start the queue from the dashboard."
+    : "Invalid pairing key.";
+};
+document.getElementById("check").onclick = async () => {
+  await chrome.runtime.sendMessage({ type: "check" });
+  await update();
+};
+update();
+setInterval(update, 2000);

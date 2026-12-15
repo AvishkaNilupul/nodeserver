@@ -1,0 +1,523 @@
+"use strict";
+const crypto = require("crypto"),
+  net = require("net");
+const box = require("./secretBox");
+const {
+  check,
+  loginName,
+  fingerprint,
+  LabError,
+} = require("./twitchSessionVault");
+const { custody } = require("./twitchReuseCustody");
+const { errorCode } = require("./twitchReuseLab");
+function jobView(row) {
+  return Object.fromEntries(
+    [
+      "_id",
+      "login",
+      "userId",
+      "state",
+      "active",
+      "reason",
+      "cookieCount",
+      "custody",
+      "startedAt",
+      "finishedAt",
+      "holdReleasedAt",
+      "createdAt",
+      "updatedAt",
+    ].map((k) => [k, row[k]]),
+  );
+}
+function createCaptureControl({
+  db,
+  Devices,
+  Jobs,
+  lab,
+  fleet,
+  now = () => new Date(),
+}) {
+  const pools = () => db.collection("availableaccounts");
+  const note = (j) => "twitch-capture:" + j._id;
+  async function ready() {
+    await Promise.all([Devices.init(), Jobs.init(), lab.ready()]);
+    await Devices.updateOne(
+      { _id: "primary" },
+      { $setOnInsert: { paused: true, status: "not_paired" } },
+      { upsert: true },
+    );
+  }
+  async function status() {
+    const d = await Devices.findById("primary").lean();
+    return {
+      device: {
+        paired: !!(await Devices.exists({
+          _id: "primary",
+          tokenHash: { $exists: true },
+        })),
+        paused: d.paused,
+        currentJobId: d.currentJobId,
+        lastSeenAt: d.lastSeenAt,
+        online: d.lastSeenAt && now() - d.lastSeenAt < 45000,
+        status: d.status,
+        exitChanged: d.exitChanged,
+        lastCaptureAt: d.lastCaptureAt,
+        version: d.version,
+      },
+      jobs: (await Jobs.find().sort({ createdAt: -1 }).limit(50).lean()).map(
+        jobView,
+      ),
+    };
+  }
+  async function pair() {
+    check(
+      !(await Jobs.exists({ active: true, state: { $ne: "queued" } })),
+      "capture_running",
+    );
+    const key = crypto.randomBytes(32).toString("hex");
+    await Devices.updateOne(
+      { _id: "primary" },
+      { $set: { tokenHash: fingerprint(key), paused: true, status: "paired" } },
+    );
+    return { pairingKey: key };
+  }
+  async function auth(value) {
+    check(
+      typeof value === "string" && /^Bearer [a-f0-9]{64}$/.test(value),
+      "agent_unauthorized",
+      401,
+    );
+    const d = await Devices.findById("primary")
+      .select("+tokenHash +lastExitHash")
+      .lean();
+    check(
+      d?.tokenHash &&
+        crypto.timingSafeEqual(
+          Buffer.from(d.tokenHash, "hex"),
+          Buffer.from(fingerprint(value.slice(7)), "hex"),
+        ),
+      "agent_unauthorized",
+      401,
+    );
+    return d;
+  }
+  async function setPaused(paused) {
+    check(typeof paused === "boolean", "invalid_pause", 400);
+    await Devices.updateOne(
+      { _id: "primary" },
+      { $set: { paused, status: paused ? "paused" : "ready" } },
+    );
+    return status();
+  }
+  async function enqueue(logins) {
+    check(
+      Array.isArray(logins) && logins.length > 0 && logins.length <= 10,
+      "queue_limit_10",
+      400,
+    );
+    const results = [];
+    for (const name of [...new Set(logins.map(loginName))]) {
+      try {
+        const p = await pools().findOne({ usernameLower: name });
+        check(p, "pool_account_missing");
+        check(!!p.password, "capture_password_unavailable");
+        check(
+          !(await db
+            .collection("twitchreusetests")
+            .findOne({ login: name, active: true })),
+          "active_unlink_test",
+        );
+        await custody(db, p, {
+          fleet: async () => ({ deferredUntilCapture: true }),
+          now: now().getTime(),
+        });
+        const j = await Jobs.create({
+          login: name,
+          userId: String(p.twitchId),
+          poolId: p._id,
+          farmHash: fingerprint(p.clientSecret),
+        });
+        results.push({ login: name, success: true, id: j._id });
+      } catch (e) {
+        results.push({
+          login: name,
+          success: false,
+          error: e.code === 11000 ? "already_queued" : errorCode(e),
+        });
+      }
+    }
+    return { results };
+  }
+  async function getJob(id) {
+    check(
+      typeof id === "string" && /^[a-f0-9]{24}$/i.test(id),
+      "invalid_capture_id",
+      400,
+    );
+    const j = await Jobs.findById(id)
+      .select("+farmHash +holdCipher +nonceHash +exitHash")
+      .lean();
+    check(j, "capture_missing", 404);
+    return j;
+  }
+  async function release(j) {
+    if (!j.holdCipher || j.holdReleasedAt) return;
+    let before;
+    try {
+      before = JSON.parse(box.decrypt(j.holdCipher));
+    } catch {
+      throw new LabError("capture_hold_backup_unreadable");
+    }
+    const set = {},
+      unset = {};
+    for (const k of ["status", "claimedAt", "claimedNote"]) {
+      if (Object.hasOwn(before, k))
+        set[k] =
+          k === "claimedAt" && before[k] ? new Date(before[k]) : before[k];
+      else unset[k] = "";
+    }
+    const p = await pools().findOne({ _id: j.poolId });
+    check(
+      p &&
+        p.usernameLower === j.login &&
+        fingerprint(p.clientSecret) === j.farmHash,
+      "capture_identity_changed",
+    );
+    const r = await pools().updateOne(
+      {
+        _id: j.poolId,
+        clientSecret: p.clientSecret,
+        status: "claimed",
+        claimedNote: note(j),
+      },
+      {
+        ...(Object.keys(set).length ? { $set: set } : {}),
+        ...(Object.keys(unset).length ? { $unset: unset } : {}),
+      },
+    );
+    check(
+      r.matchedCount === 1 ||
+        ["status", "claimedAt", "claimedNote"].every(
+          (k) => JSON.stringify(p[k]) === JSON.stringify(before[k]),
+        ),
+      "capture_hold_changed",
+    );
+    await Jobs.updateOne({ _id: j._id }, { $set: { holdReleasedAt: now() } });
+  }
+  async function close(id, reason = "operator_closed", fromAgent = false) {
+    let j = await getJob(id);
+    check(j.active, "capture_already_closed");
+    check(
+      fromAgent ||
+        !["preparing", "logging_in"].includes(j.state) ||
+        now() - new Date(j.updatedAt) > 180000,
+      "capture_in_progress",
+    );
+    const marked = await Jobs.updateOne(
+      { _id: j._id, active: true, state: j.state, updatedAt: j.updatedAt },
+      { $set: { state: "closing" } },
+    );
+    check(marked.modifiedCount === 1, "capture_changed");
+    try {
+      await release(j);
+    } catch (e) {
+      await Jobs.updateOne(
+        { _id: j._id },
+        { $set: { state: "review", reason: errorCode(e) } },
+      );
+      throw e;
+    }
+    await Jobs.updateOne(
+      { _id: j._id },
+      {
+        $set: {
+          state: j.state === "captured" ? "captured" : "cancelled",
+          active: false,
+          reason,
+          finishedAt: now(),
+        },
+      },
+    );
+    await Devices.updateOne(
+      { _id: "primary", currentJobId: j._id },
+      {
+        $unset: { currentJobId: "" },
+        $set: { paused: true, status: "paused" },
+      },
+    );
+    return status();
+  }
+  async function poll(body) {
+    check(body && net.isIP(body.exitIp), "exit_ip_required", 400);
+    let d = await Devices.findById("primary").select("+lastExitHash").lean();
+    const exitHash = fingerprint(body.exitIp);
+    const changed = !d.lastExitHash || exitHash !== d.lastExitHash;
+    await Devices.updateOne(
+      { _id: "primary" },
+      {
+        $set: {
+          lastSeenAt: now(),
+          version: String(body.version || "").slice(0, 30),
+          exitChanged: changed,
+        },
+      },
+    );
+    if (d.paused) return { command: "paused" };
+    let j = d.currentJobId
+      ? await Jobs.findById(d.currentJobId)
+          .select("+farmHash +holdCipher")
+          .lean()
+      : null;
+    if (j && !j.active) {
+      await Devices.updateOne(
+        { _id: "primary", currentJobId: j._id },
+        { $unset: { currentJobId: "" } },
+      );
+      j = null;
+      d.currentJobId = null;
+    }
+    if (j && j.state !== "queued")
+      return { command: "wait_active", job: jobView(j) };
+    if (!j)
+      j = await Jobs.findOne({ active: true, state: "queued" })
+        .sort({ createdAt: 1 })
+        .select("+farmHash")
+        .lean();
+    if (!j) {
+      await Devices.updateOne({ _id: "primary" }, { $set: { status: "idle" } });
+      return { command: "idle" };
+    }
+    if (!changed) {
+      await Devices.updateOne(
+        { _id: "primary" },
+        { $set: { status: "waiting_vpn" } },
+      );
+      return { command: "change_vpn" };
+    }
+    if (!d.currentJobId) {
+      const reserved = await Devices.updateOne(
+        { _id: "primary", paused: false, currentJobId: null },
+        { $set: { currentJobId: j._id } },
+      );
+      if (!reserved.modifiedCount) return { command: "wait_active" };
+    }
+    const claimed = await Jobs.updateOne(
+      { _id: j._id, active: true, state: "queued" },
+      { $set: { state: "preparing", startedAt: now(), exitHash } },
+    );
+    if (!claimed.modifiedCount) return { command: "wait_active" };
+    try {
+      const p = await pools().findOne({ _id: j.poolId });
+      check(
+        p &&
+          p.usernameLower === j.login &&
+          String(p.twitchId) === j.userId &&
+          fingerprint(p.clientSecret) === j.farmHash,
+        "capture_identity_changed",
+      );
+      check(
+        !(await db
+          .collection("twitchreusetests")
+          .findOne({ login: j.login, active: true })),
+        "active_unlink_test",
+      );
+      const evidence = await custody(db, p, { fleet, now: now().getTime() });
+      check(
+        !(await Devices.exists({ _id: "primary", paused: true })),
+        "capture_paused",
+      );
+      const before = Object.fromEntries(
+        ["status", "claimedAt", "claimedNote"]
+          .filter((k) => Object.hasOwn(p, k))
+          .map((k) => [k, p[k]]),
+      );
+      const holdCipher = box.encrypt(JSON.stringify(before));
+      const backed = await Jobs.updateOne(
+        { _id: j._id, state: "preparing", active: true },
+        { $set: { holdCipher, custody: evidence } },
+      );
+      check(backed.matchedCount === 1, "capture_changed");
+      const held = await pools().updateOne(
+        {
+          _id: p._id,
+          status: "available",
+          clientSecret: p.clientSecret,
+          claimedNote: p.claimedNote ?? { $exists: false },
+          listed: { $ne: true },
+          manualSold: { $ne: true },
+          soldGames: p.soldGames ?? { $exists: false },
+        },
+        { $set: { status: "claimed", claimedAt: now(), claimedNote: note(j) } },
+      );
+      if (!held.matchedCount) {
+        await Jobs.updateOne({ _id: j._id }, { $unset: { holdCipher: "" } });
+        throw new LabError("capture_hold_not_acquired");
+      }
+      const heldPool = await pools().findOne({ _id: p._id });
+      check(
+        heldPool && fingerprint(heldPool.clientSecret) === j.farmHash,
+        "capture_identity_changed",
+      );
+      await custody(db, heldPool, {
+        holdNote: note(j),
+        fleet: async () => evidence.fleet,
+        now: now().getTime(),
+      });
+      const password = box.decrypt(p.password);
+      check(password, "capture_password_unavailable");
+      const nonce = crypto.randomBytes(24).toString("hex");
+      const saved = await Jobs.updateOne(
+        { _id: j._id, active: true, state: "preparing" },
+        { $set: { state: "logging_in", nonceHash: fingerprint(nonce) } },
+      );
+      check(saved.modifiedCount === 1, "capture_changed");
+      await Devices.updateOne(
+        { _id: "primary" },
+        { $set: { status: "logging_in" } },
+      );
+      return {
+        command: "login",
+        job: {
+          id: String(j._id),
+          login: j.login,
+          userId: j.userId,
+          password,
+          nonce,
+        },
+      };
+    } catch (e) {
+      j = await getJob(String(j._id));
+      try {
+        await release(j);
+        await Jobs.updateOne(
+          { _id: j._id },
+          {
+            $set: {
+              state: "failed",
+              active: false,
+              reason: errorCode(e),
+              finishedAt: now(),
+            },
+          },
+        );
+        await Devices.updateOne(
+          { _id: "primary", currentJobId: j._id },
+          {
+            $unset: { currentJobId: "" },
+            $set: { paused: true, status: "paused" },
+          },
+        );
+      } catch {
+        await Jobs.updateOne(
+          { _id: j._id },
+          { $set: { state: "review", reason: "capture_hold_changed" } },
+        );
+      }
+      return { command: "paused", error: errorCode(e) };
+    }
+  }
+  async function complete(id, body) {
+    const j = await getJob(id);
+    check(
+      net.isIP(body.exitIp) && fingerprint(body.exitIp) === j.exitHash,
+      "capture_exit_changed",
+    );
+    check(
+      j.active &&
+        j.state === "logging_in" &&
+        typeof body.nonce === "string" &&
+        fingerprint(body.nonce) === j.nonceHash,
+      "capture_nonce_mismatch",
+    );
+    const p = await pools().findOne({ _id: j.poolId });
+    check(
+      p &&
+        p.status === "claimed" &&
+        p.claimedNote === note(j) &&
+        fingerprint(p.clientSecret) === j.farmHash,
+      "capture_hold_changed",
+    );
+    const imported = await lab.importJars({
+      login: j.login,
+      cookies: body.cookies,
+      capturedAt: now().toISOString(),
+    });
+    check(
+      imported.results[0]?.success,
+      imported.results[0]?.error || "capture_import_failed",
+    );
+    await Jobs.updateOne(
+      { _id: j._id, state: "logging_in" },
+      {
+        $set: {
+          state: "captured",
+          cookieCount: imported.results[0].session.cookieCount,
+        },
+      },
+    );
+    await release(j);
+    await Jobs.updateOne(
+      { _id: j._id },
+      { $set: { active: false, finishedAt: now() } },
+    );
+    await Devices.updateOne(
+      { _id: "primary", currentJobId: j._id },
+      {
+        $unset: { currentJobId: "" },
+        $set: {
+          lastExitHash: j.exitHash,
+          lastCaptureAt: now(),
+          status: "waiting_vpn",
+        },
+      },
+    );
+    return {
+      saved: true,
+      login: j.login,
+      cookieCount: imported.results[0].session.cookieCount,
+    };
+  }
+  async function failed(id, body) {
+    const j = await getJob(id);
+    check(
+      typeof body.nonce === "string" && fingerprint(body.nonce) === j.nonceHash,
+      "capture_nonce_mismatch",
+    );
+    return close(
+      id,
+      [
+        "login_timeout",
+        "login_challenge",
+        "login_failed",
+        "operator_stopped",
+      ].includes(body.reason)
+        ? body.reason
+        : "capture_failed",
+      true,
+    );
+  }
+  return {
+    ready,
+    status,
+    pair,
+    auth,
+    setPaused,
+    enqueue,
+    close,
+    poll,
+    complete,
+    failed,
+  };
+}
+let instance;
+function getCaptureControl() {
+  if (!instance)
+    instance = createCaptureControl({
+      db: require("mongoose").connection.db,
+      Devices: require("../models/TwitchCaptureDevice"),
+      Jobs: require("../models/TwitchCaptureJob"),
+      lab: require("./twitchReuseLab").getLab(),
+    });
+  return instance;
+}
+module.exports = { createCaptureControl, getCaptureControl };

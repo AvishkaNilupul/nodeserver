@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Twitch Capture</title>
+    <style>
+      body {
+        width: 340px;
+        background: #161923;
+        color: #e5e9f3;
+        font: 13px system-ui;
+        padding: 18px;
+        line-height: 1.6;
+      }
+      h1 {
+        font-size: 20px;
+      }
+      p {
+        color: #a7b3cb;
+      }
+      input,
+      button,
+      a {
+        box-sizing: border-box;
+        display: block;
+        width: 100%;
+        padding: 11px;
+        margin: 12px 0;
+        border-radius: 7px;
+      }
+      input {
+        background: #252b3b;
+        color: white;
+        border: 1px solid #46506b;
+      }
+      button,
+      a {
+        background: #7954d2;
+        color: white;
+        border: 0;
+        text-align: center;
+        text-decoration: none;
+        cursor: pointer;
+      }
+      #status {
+        padding: 12px;
+        background: #252b3b;
+        border-radius: 7px;
+      }
+      label {
+        font-size: 11px;
+      }
+    </style>
+  </head>
+  <body>
+    <h1>Twitch Capture</h1>
+    <p>
+      Pair this profile with the server dashboard. Capture jobs use its Twitch
+      cookies and normal sign-in pages.
+    </p>
+    <label
+      >Pairing key<input
+        type="password"
+        id="key"
+        autocomplete="off"
+        placeholder="Paste the one-time dashboard key" /></label
+    ><button id="pair">Pair this browser</button
+    ><button id="check">Check queue & VPN</button>
+    <div id="status" role="status">Ready</div>
+    <a
+      href="https://redeemhub.lets.game/twitch-sessions.html"
+      target="_blank"
+      rel="noreferrer"
+      >Open dashboard</a
+    >
+    <p>
+      Between accounts, switch country or server in the NordVPN extension. The
+      queue waits for a different exit IP.
+    </p>
+    <script src="popup.js"></script>
+  </body>
+</html>
