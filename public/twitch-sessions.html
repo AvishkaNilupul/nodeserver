@@ -1,0 +1,226 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Twitch sessions & reuse</title>
+    <script>
+      try {
+        if (localStorage.getItem("theme") === "dark")
+          document.documentElement.dataset.theme = "dark";
+      } catch {}
+    </script>
+    <link rel="stylesheet" href="/twitch-sessions.css" />
+    <script src="/admin-nav.js" defer></script>
+    <script src="/twitch-sessions.js" defer></script>
+  </head>
+  <body>
+    <aside class="nav">
+      <div class="brand">
+        <b>Redeemer<span>Operations</span></b>
+      </div>
+      <div class="links">
+        <a href="/admin.html">Inbox</a
+        ><a href="/twitch-sessions.html" class="active"
+          >Twitch sessions & reuse</a
+        ><a href="/settings.html">Settings</a>
+      </div>
+      <div class="me">
+        <span id="meName">Admin</span><span id="meRole">Superadmin</span>
+      </div>
+    </aside>
+    <main>
+      <header>
+        <div>
+          <div class="eyebrow">TWITCH / REUSE LAB</div>
+          <h1>Sessions & reuse</h1>
+          <p>
+            Store website sessions and test publisher disconnects, one account
+            at a time.
+          </p>
+        </div>
+        <span class="badge">Production integration off</span>
+      </header>
+      <div class="notice">
+        Twitch unlinking is proven. Relinking a different game account and
+        delivering a new reward still need a test. Same-game reuse stays
+        blocked.
+      </div>
+      <div id="status" role="status" aria-live="polite" hidden></div>
+      <div class="tabs" role="tablist">
+        <button
+          role="tab"
+          id="vaultTab"
+          aria-selected="true"
+          aria-controls="vault"
+        >
+          Session vault <span id="sessionCount">0</span></button
+        ><button
+          role="tab"
+          id="labTab"
+          aria-selected="false"
+          aria-controls="lab"
+        >
+          Reuse tests <span id="testCount">0</span>
+        </button>
+      </div>
+      <section id="vault" role="tabpanel" aria-labelledby="vaultTab">
+        <div class="grid">
+          <article class="card">
+            <div class="section-head">
+              <div>
+                <h2>Import cookies</h2>
+                <p>
+                  Cookie-Editor array or a login-keyed harvester export. Up to
+                  10 accounts per import.
+                </p>
+              </div>
+            </div>
+            <form id="importForm" autocomplete="off">
+              <label
+                >Expected Twitch login
+                <span class="optional">For a single Cookie-Editor array</span
+                ><input
+                  id="importLogin"
+                  placeholder="twitch_login"
+                  maxlength="25"
+                  pattern="[A-Za-z0-9_]+"
+                  autocomplete="off"
+              /></label>
+              <label
+                >Cookie JSON<textarea
+                  id="cookieJson"
+                  rows="7"
+                  placeholder="Paste a Cookie-Editor array or harvester JSON export"
+                  spellcheck="false"
+                  autocomplete="off"
+                  required
+                ></textarea>
+              </label>
+              <div class="actions">
+                <label class="file-label"
+                  >Choose JSON file<input
+                    id="cookieFile"
+                    type="file"
+                    accept=".json,application/json" /></label
+                ><button type="submit" class="primary">Validate & store</button>
+              </div>
+            </form>
+            <p class="fine">
+              Encrypted at rest. Values are never returned by this page. Cookie
+              expiry is an estimate; each validation checks Twitch directly.
+            </p>
+            <div id="importResult"></div>
+          </article>
+          <article class="card vault-list">
+            <div class="section-head">
+              <div>
+                <h2>Stored sessions</h2>
+                <p id="pageInfo">Loading…</p>
+              </div>
+              <button id="refreshSessions">Refresh</button>
+            </div>
+            <form id="searchForm" class="search">
+              <input
+                id="search"
+                placeholder="Filter by login"
+                aria-label="Filter by login"
+                maxlength="25"
+              /><button>Search</button>
+            </form>
+            <div id="sessions"></div>
+            <div class="actions pager">
+              <button id="previousPage">Previous</button
+              ><button id="nextPage">Next</button>
+            </div>
+          </article>
+        </div>
+      </section>
+      <section id="lab" role="tabpanel" aria-labelledby="labTab" hidden>
+        <div class="grid lab-grid">
+          <article class="card">
+            <h2>New unlink test</h2>
+            <p>
+              Inspect the live account, then select its publisher grant and
+              game.
+            </p>
+            <form id="inspectForm" class="search">
+              <input
+                id="testLogin"
+                placeholder="Twitch login"
+                aria-label="Twitch login"
+                maxlength="25"
+                required
+              /><button type="submit">Inspect</button>
+            </form>
+            <div id="inspection"></div>
+            <form id="prepareForm" hidden>
+              <label
+                >Publisher connection<select
+                  id="publisher"
+                  required
+                ></select></label
+              ><label
+                >Claimed game rewards<select id="game" required></select
+              ></label>
+              <p class="fine">
+                A publisher connection can cover several games. The selected
+                grant is the one removed.
+              </p>
+              <button class="primary" type="submit">Prepare test</button>
+            </form>
+          </article>
+          <article class="card">
+            <div class="section-head">
+              <div>
+                <h2>Test history</h2>
+                <p>One attempt per test. Rechecks only read Twitch.</p>
+              </div>
+              <button id="refreshTests">Refresh</button>
+            </div>
+            <div id="tests"></div>
+          </article>
+        </div>
+      </section>
+    </main>
+    <dialog id="executeDialog">
+      <form method="dialog">
+        <h2>Disconnect publisher</h2>
+        <p id="executeSummary"></p>
+        <p>
+          The account will be held while this test checks the exact rewards and
+          other connections. Sale history and the farm token stay intact.
+        </p>
+        <div class="actions">
+          <button value="cancel">Cancel</button
+          ><button id="confirmExecute" value="execute" class="danger">
+            Disconnect once
+          </button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="removeDialog">
+      <form method="dialog">
+        <h2>Delete stored session</h2>
+        <p id="removeSummary"></p>
+        <div class="actions">
+          <button value="cancel">Cancel</button
+          ><button value="remove" class="danger">Delete session</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="closeDialog">
+      <form method="dialog">
+        <h2>Close test & release hold</h2>
+        <p>
+          Release only this test's pool hold. Any unresolved disconnect remains
+          recorded. Same-game reuse stays blocked.
+        </p>
+        <div class="actions">
+          <button value="cancel">Cancel</button
+          ><button value="close" class="danger">Close test</button>
+        </div>
+      </form>
+    </dialog>
+  </body>
+</html>

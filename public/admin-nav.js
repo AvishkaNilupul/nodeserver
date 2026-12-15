@@ -139,6 +139,12 @@
           superOnly: true,
         },
         {
+          href: "/twitch-sessions.html",
+          label: "Twitch sessions & reuse",
+          icon: ICONS.accountPool,
+          superOnly: true,
+        },
+        {
           href: "/twitch-claim.html",
           label: "Claim race",
           icon:

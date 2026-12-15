@@ -80,6 +80,7 @@ const steamSalesRoutes = require("./routes/steamSalesRoutes");
 const twitchFollowRoutes = require("./routes/twitchFollowRoutes");
 const twitchFollowRunner = require("./utils/twitchFollowRunner");
 const twitchClaimRoutes = require("./routes/twitchClaimRoutes");
+const twitchSessionRoutes = require("./routes/twitchSessionRoutes");
 const digitalOceanRoutes = require("./routes/digitalOceanRoutes");
 const twoFactorRoutes = require("./routes/twoFactorRoutes");
 const settingsRoutes = require("./routes/settingsRoutes");
@@ -477,6 +478,10 @@ app.get("/inventory", requireAdmin, enforce2fa, (req, res) => {
 // =========================
 app.get("/superadmin.html", requireSuperadmin, enforce2fa, (req, res) => {
   res.sendFile(path.join(__dirname, "public", "superadmin.html"));
+});
+
+app.get("/twitch-sessions.html", requireSuperadmin, enforce2fa, (_req, res) => {
+  res.set("Cache-Control", "no-store").sendFile(path.join(__dirname, "public", "twitch-sessions.html"));
 });
 
 app.get("/twitch-inventory.html", requireSuperadmin, enforce2fa, (req, res) => {
@@ -887,6 +892,7 @@ app.use(enforce2fa, twitchFollowRoutes);
 // so Twitch's inventory service sees N distinct "devices" landing at once.
 // Each route self-guards with requireAdmin — enforce2fa gates it behind 2FA.
 app.use(enforce2fa, twitchClaimRoutes);
+app.use(enforce2fa, twitchSessionRoutes);
 // DigitalOcean droplet creator API (routes/digitalOceanRoutes.js). Each route
 // self-guards with requireSuperadmin; enforce2fa gates it behind 2FA.
 app.use(enforce2fa, digitalOceanRoutes);
