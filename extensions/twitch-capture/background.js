@@ -4,16 +4,16 @@ let running = false,
   active = null,
   lastStatus = "Pair the companion from the Twitch dashboard.";
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
-async function api(path, body) {
+async function api(path, body, method = "POST") {
   const { pairingKey } = await chrome.storage.local.get("pairingKey");
   if (!pairingKey) throw new Error("pairing_required");
   const r = await fetch(SERVER + "/api/twitch-capture-agent" + path, {
-    method: "POST",
+    method,
     headers: {
       "Content-Type": "application/json",
       Authorization: "Bearer " + pairingKey,
     },
-    body: JSON.stringify(body),
+    ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
     redirect: "error",
     signal: AbortSignal.timeout(180000),
   });
@@ -22,16 +22,10 @@ async function api(path, body) {
   return d;
 }
 async function exitIp() {
-  const r = await fetch("https://api.ipify.org?format=json", {
-    cache: "no-store",
-    redirect: "error",
-    signal: AbortSignal.timeout(12000),
-  });
-  if (!r.ok) throw new Error("ip_check_unavailable");
-  const d = await r.json();
-  if (typeof d.ip !== "string" || !/[.:]/.test(d.ip))
+  const data = await api("/ip", undefined, "GET");
+  if (typeof data.ip !== "string" || !/[.:]/.test(data.ip))
     throw new Error("ip_check_unavailable");
-  return d.ip;
+  return data.ip;
 }
 async function cookies() {
   return (await chrome.cookies.getAll({ domain: "twitch.tv" })).filter((c) =>

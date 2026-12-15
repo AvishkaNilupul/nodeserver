@@ -69,7 +69,7 @@ hand the same credential payload out a second time.
 
 NordVPN's separately installed extension controls browser egress. Its connection
 UI is verified for Japan → United States. It exposes no external rotation API:
-location changes are manual. The companion verifies a different exit IP before
+location changes are manual. The server reports the connection's observed peer IP; forwarded request-body IPs cannot override it. The companion verifies a different exit IP before
 the next account, and the same exit at capture start/end. This is an IP checkpoint,
 not proof of VPN-provider identity. Raw IPs are transient; retained hashes support
 the checkpoint without storing an IP history. The server itself never changes

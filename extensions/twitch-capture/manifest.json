@@ -1,15 +1,19 @@
 {
   "manifest_version": 3,
   "name": "Twitch Capture",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Capture queued owner-controlled Twitch sessions into the encrypted server vault, with an IP checkpoint between accounts.",
   "permissions": ["cookies", "storage", "alarms", "scripting", "tabs"],
   "host_permissions": [
     "https://*.twitch.tv/*",
     "https://twitch.tv/*",
-    "https://redeemhub.lets.game/*",
-    "https://api.ipify.org/*"
+    "https://redeemhub.lets.game/*"
   ],
-  "background": { "service_worker": "background.js" },
-  "action": { "default_title": "Twitch Capture", "default_popup": "popup.html" }
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "Twitch Capture",
+    "default_popup": "popup.html"
+  }
 }

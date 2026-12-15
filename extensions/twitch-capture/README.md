@@ -13,7 +13,7 @@ solving, publisher disconnect, farm-token replacement, or marketplace action occ
 
 NordVPN's separately installed extension controls browser egress. Select a new
 country/server there between captures. This companion checks the browser exit
-through ipify and refuses the next login until it changes. Country switching is
+through the authenticated server endpoint and refuses the next login until it changes. Country switching is
 manual: Nord's extension has no external connection API. Raw exit IPs are used only
 in memory; the server retains hashes for the checkpoint, not an IP history.
 
