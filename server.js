@@ -921,6 +921,9 @@ mongoose
   .connect(config.MONGO_URI)
   .then(() => {
     console.log("MongoDB connected");
+    require("./utils/twitchSoldDisconnect").startWorker().catch(() => {
+      console.error("[twitch-sold-test] worker initialization failed");
+    });
     // Bot configs may now be shared by several renters, so the old
     // one-renter-per-config unique index must go (Mongoose only ever creates
     // indexes, it never drops one whose options changed). No-op once dropped.

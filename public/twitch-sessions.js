@@ -405,7 +405,45 @@
     api(path, body, undefined, "/api/twitch-capture");
   let pairingKey = "";
   let vpnSettingsLoaded = false;
+  async function soldBatchLoad() {
+    const data = await api("/sold-overwatch");
+    const b = data.batch;
+    $("startSoldBatch").disabled = !!b?.active;
+    $("pauseSoldBatch").disabled = !b?.active || b.paused;
+    $("resumeSoldBatch").disabled = !b?.active || !b.paused;
+    $("soldBatchStatus").textContent = b
+      ? `${b.total} accounts · ${b.state}${b.active && b.paused ? " · paused" : ""}${b.reason ? " · " + human(b.reason) : ""} · ` +
+        Object.entries(data.counts || {})
+          .map(([key, count]) => `${human(key)}: ${count}`)
+          .join(" · ")
+      : "No sold-account batch started. Recycler integration off.";
+    $("soldBatchRows").replaceChildren(
+      ...(data.recent || []).map((r) =>
+        element(
+          "p",
+          `${r.login} · ${human(r.state)}${r.reason ? " · " + human(r.reason) : ""}`,
+          "fine",
+        ),
+      ),
+    );
+  }
+  $("startSoldBatch").onclick = () =>
+    work(async () => {
+      await api("/sold-overwatch/start", {});
+      await soldBatchLoad();
+    });
+  $("pauseSoldBatch").onclick = () =>
+    work(async () => {
+      await api("/sold-overwatch/pause", { paused: true });
+      await soldBatchLoad();
+    });
+  $("resumeSoldBatch").onclick = () =>
+    work(async () => {
+      await api("/sold-overwatch/pause", { paused: false });
+      await soldBatchLoad();
+    });
   async function captureLoad() {
+    await soldBatchLoad();
     const data = await captureApi(),
       device = data.device;
     $("captureCount").textContent = data.jobs.filter((j) => j.active).length;

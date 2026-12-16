@@ -116,6 +116,12 @@ test.beforeEach(async () => {
     Tests,
     fleet,
     clientFactory,
+    claimGate: async () => {
+      state.claimCalls = (state.claimCalls || 0) + 1;
+      if (state.claimDenied)
+        throw new vault.LabError("sold_reward_not_claimed");
+      return { source: "synthetic_claim_fixture", rewards: [] };
+    },
     now: () => clock,
     validate: async (_token, expected) => {
       assert.equal(expected.userId, "123456");
@@ -434,4 +440,48 @@ test("default reuse lifecycle uses server assignment custody without Pi or host 
   assert.equal(result.active, false);
   assert.equal(state.deletes, 1);
   assert.equal(state.fleetCalls, 0);
+});
+
+test("sold claims are checked at prepare and again under the exact hold before DELETE", async () => {
+  await db
+    .collection("availableaccounts")
+    .updateOne({ _id: pool._id }, { $set: { soldGames: ["overwatch"] } });
+  await db
+    .collection("unclaimedaccounts")
+    .insertOne({
+      login: LOGIN,
+      status: "sold",
+      game: "Overwatch",
+      soldAt: new Date("2026-09-01"),
+    });
+  const j = await prepared();
+  assert.equal(state.claimCalls, 1);
+  state.claimDenied = true;
+  const r = await lab.execute(String(j._id));
+  assert.equal(state.deletes, 0);
+  assert.equal(state.claimCalls, 2);
+  assert.equal(r.reason, "sold_reward_not_claimed");
+  assert.equal(r.active, false);
+  assert.ok(r.holdReleasedAt);
+  assert.equal(
+    (await db.collection("availableaccounts").findOne({ _id: pool._id }))
+      .status,
+    "available",
+  );
+});
+test("eight-day-old fulfilled Overwatch sales qualify under the seven-day rule", async () => {
+  await db
+    .collection("availableaccounts")
+    .updateOne({ _id: pool._id }, { $set: { soldGames: ["overwatch"] } });
+  await db
+    .collection("unclaimedaccounts")
+    .insertOne({
+      login: LOGIN,
+      status: "sold",
+      game: "Overwatch",
+      soldAt: new Date(clock.getTime() - 8 * 86400000),
+    });
+  const j = await prepared();
+  assert.equal(j.custody.claims.source, "synthetic_claim_fixture");
+  assert.equal((await lab.execute(String(j._id))).state, "verified");
 });

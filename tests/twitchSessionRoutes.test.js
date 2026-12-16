@@ -2,6 +2,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const express = require("express");
+const { fetch } = globalThis;
 const { makeRouter } = require("../routes/twitchSessionRoutes");
 let server, root, calls;
 test.before(async () => {
@@ -14,14 +15,31 @@ test.before(async () => {
     next();
   });
   app.use(
-    makeRouter(() => ({
-      ready: async () => {},
-      listSessions: async () => ({ sessions: [], productionLinked: false }),
-      importJars: async (body) => {
-        calls.push(body);
-        return { results: [] };
-      },
-    })),
+    makeRouter(
+      () => ({
+        ready: async () => {},
+        listSessions: async () => ({ sessions: [], productionLinked: false }),
+        importJars: async (body) => {
+          calls.push(body);
+          return { results: [] };
+        },
+      }),
+      () => ({
+        status: async () => ({
+          batch: null,
+          productionLinked: false,
+          reuseAllowed: false,
+        }),
+        start: async (actor) => {
+          calls.push({ soldStart: actor });
+          return { batch: { total: 1 } };
+        },
+        pause: async (paused) => {
+          calls.push({ soldPaused: paused });
+          return { batch: { paused } };
+        },
+      }),
+    ),
   );
   server = app.listen(0, "127.0.0.1");
   await new Promise((r) => server.once("listening", r));
@@ -108,4 +126,50 @@ test("unexpected errors cannot echo request credentials", async () => {
   } finally {
     await new Promise((r) => s.close(r));
   }
+});
+
+test("sold-account controls retain superadmin, JSON and same-origin requirements", async () => {
+  for (const path of [
+    "/sold-overwatch",
+    "/sold-overwatch/start",
+    "/sold-overwatch/pause",
+  ]) {
+    const write = path !== "/sold-overwatch";
+    const response = await fetch(root + "/api/twitch-sessions" + path, {
+      method: write ? "POST" : "GET",
+      ...(write
+        ? { headers: { "Content-Type": "application/json" }, body: "{}" }
+        : {}),
+    });
+    assert.equal(response.status, 401);
+  }
+  const before = calls.length;
+  const denied = await fetch(
+    root + "/api/twitch-sessions/sold-overwatch/start",
+    {
+      method: "POST",
+      headers: {
+        "x-test-role": "superadmin",
+        "Content-Type": "application/json",
+        Origin: "https://other.test",
+      },
+      body: "{}",
+    },
+  );
+  assert.equal(denied.status, 403);
+  assert.equal(calls.length, before);
+  const accepted = await fetch(
+    root + "/api/twitch-sessions/sold-overwatch/start",
+    {
+      method: "POST",
+      headers: {
+        "x-test-role": "superadmin",
+        "Content-Type": "application/json",
+        Origin: root,
+      },
+      body: "{}",
+    },
+  );
+  assert.equal(accepted.status, 200);
+  assert.equal(calls.at(-1).soldStart, "fixture");
 });

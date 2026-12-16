@@ -91,7 +91,7 @@ async function custody(db, pool, { holdNote, fleet, now = Date.now() } = {}) {
         (s) =>
           ow(s.game) &&
           s.soldAt &&
-          new Date(s.soldAt).getTime() < now - 14 * 86400000,
+          new Date(s.soldAt).getTime() <= now - 7 * 86400000,
       ) &&
       soldGames.every(ow));
   const activeUnits = listings.reduce(

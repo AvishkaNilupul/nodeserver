@@ -1,0 +1,343 @@
+"use strict";
+process.env.CRED_SECRET = "synthetic_batch_secret";
+const test = require("node:test"),
+  assert = require("node:assert/strict");
+const m = require("mongoose"),
+  { MongoMemoryServer } = require("mongodb-memory-server");
+const { createSoldDisconnect } = require("../utils/twitchSoldDisconnect");
+let mongo, db, service, device, calls, clock, failGate, disconnected;
+const login = "fixture";
+const coded = (code) => Object.assign(new Error(code), { code });
+test.before(async () => {
+  mongo = await MongoMemoryServer.create({ binary: { version: "8.2.6" } });
+  await m.connect(mongo.getUri());
+  db = m.connection.db;
+});
+test.after(async () => {
+  await m.disconnect();
+  await mongo.stop();
+});
+test.beforeEach(async () => {
+  for (const c of await db.listCollections().toArray())
+    await db.collection(c.name).deleteMany({});
+  clock = new Date("2026-12-16T05:00:00Z");
+  device = { online: true, paired: true, paused: true };
+  calls = { capture: 0, execute: 0, recheck: 0, custody: 0 };
+  failGate = "";
+  disconnected = false;
+  await db.collection("unclaimedaccounts").insertOne({
+    login,
+    loginLower: login,
+    game: "Overwatch",
+    status: "sold",
+    soldAt: new Date("2026-09-01"),
+  });
+  await db.collection("availableaccounts").insertOne({
+    usernameLower: login,
+    twitchId: "123",
+    status: "available",
+    soldGames: ["overwatch"],
+  });
+  service = createSoldDisconnect({
+    db,
+    now: () => clock,
+    checkCustody: async () => {
+      calls.custody++;
+    },
+    claimGate: async () => {
+      if (failGate) throw coded(failGate);
+      return { rewards: [{ benefitId: "benefit" }] };
+    },
+    capture: {
+      status: async () => ({ device }),
+      setPaused: async (paused) => {
+        device.paused = paused;
+      },
+      enqueue: async () => {
+        calls.capture++;
+        const r = await db.collection("twitchcapturejobs").insertOne({
+          login,
+          active: true,
+          state: "queued",
+          createdAt: clock,
+        });
+        return { results: [{ success: true, id: r.insertedId }] };
+      },
+    },
+    lab: {
+      validateSession: async () => ({ valid: true }),
+      inspect: async () => ({
+        apps: disconnected
+          ? []
+          : [{ clientName: "Blizzard Battle.Net", clientID: "publisher" }],
+        games: [{ gameId: "515025", connected: !disconnected }],
+      }),
+      prepare: async (_body, actor) => {
+        const row = {
+          login,
+          actor,
+          active: true,
+          state: "planned",
+          createdAt: clock,
+        };
+        row._id = (
+          await db.collection("twitchreusetests").insertOne(row)
+        ).insertedId;
+        return row;
+      },
+      execute: async (id) => {
+        calls.execute++;
+        await db
+          .collection("twitchreusetests")
+          .updateOne(
+            { _id: new m.Types.ObjectId(id) },
+            { $set: { state: "verified", attemptAt: clock, active: false } },
+          );
+        return db
+          .collection("twitchreusetests")
+          .findOne({ _id: new m.Types.ObjectId(id) });
+      },
+      recheck: async (id) => {
+        calls.recheck++;
+        return db
+          .collection("twitchreusetests")
+          .findOne({ _id: new m.Types.ObjectId(id) });
+      },
+      close: async (id) => {
+        await db
+          .collection("twitchreusetests")
+          .updateOne(
+            { _id: new m.Types.ObjectId(id) },
+            { $set: { active: false, state: "cancelled" } },
+          );
+      },
+    },
+  });
+  await service.ready();
+});
+const item = () => db.collection("twitchdisconnectitems").findOne({ login });
+async function session() {
+  await db.collection("twitchsessions").insertOne({ login });
+}
+test("capture is stored and hold retired before one disconnect; sale history stays intact", async () => {
+  await service.start("operator");
+  await service.tick();
+  assert.equal(calls.capture, 1);
+  assert.equal((await item()).state, "capturing");
+  await service.tick();
+  assert.equal(calls.execute, 0);
+  assert.equal(calls.capture, 1);
+  await session();
+  await db
+    .collection("twitchcapturejobs")
+    .updateOne({ login }, { $set: { active: false, state: "captured" } });
+  await service.tick();
+  assert.equal((await item()).state, "unlinking");
+  assert.equal(calls.execute, 0);
+  await Promise.all([service.tick(), service.tick()]);
+  assert.equal(calls.execute, 1);
+  assert.equal((await item()).state, "verified");
+  await service.tick();
+  assert.equal((await service.status()).batch.state, "complete");
+  assert.deepEqual(
+    (await db.collection("availableaccounts").findOne({ usernameLower: login }))
+      .soldGames,
+    ["overwatch"],
+  );
+  assert.equal(
+    await db.collection("unclaimedaccounts").countDocuments({ status: "sold" }),
+    1,
+  );
+});
+test("existing valid cookies skip browser capture", async () => {
+  await session();
+  await service.start();
+  await service.tick();
+  await service.tick();
+  assert.equal(calls.capture, 0);
+  assert.equal(calls.execute, 1);
+});
+test("every known sold source enters the snapshot, including missing ledgers", async () => {
+  await db
+    .collection("availableaccounts")
+    .insertOne({ usernameLower: "pool_only", soldGames: ["overwatch"] });
+  await db.collection("droplogs").insertOne({
+    login: "drop_only",
+    game: "Overwatch",
+    soldAt: clock,
+    soldToUsername: "buyer",
+  });
+  assert.equal((await service.start()).batch.total, 3);
+});
+test("incomplete claims skip before capture or disconnect", async () => {
+  failGate = "sold_reward_not_claimed";
+  await service.start();
+  await service.tick();
+  assert.equal((await item()).state, "skipped");
+  assert.equal(calls.capture + calls.execute, 0);
+});
+test("infrastructure failure pauses with recoverable pending work", async () => {
+  failGate = "transport_failed";
+  await service.start();
+  await service.tick();
+  assert.equal((await service.status()).batch.paused, true);
+  assert.equal(device.paused, true);
+  assert.equal((await item()).state, "pending");
+});
+test("failed browser account is skipped without another login", async () => {
+  await service.start();
+  await service.tick();
+  await db.collection("twitchcapturejobs").updateOne(
+    { login },
+    {
+      $set: { active: false, state: "skipped", reason: "username_rejected" },
+    },
+  );
+  await service.tick();
+  await service.tick();
+  assert.equal((await item()).state, "skipped");
+  assert.equal(calls.capture, 1);
+  assert.equal(calls.execute, 0);
+});
+test("a prior failed login is not automatically requeued", async () => {
+  await db.collection("twitchcapturejobs").insertOne({
+    login,
+    active: false,
+    state: "skipped",
+    createdAt: new Date("2026-12-15"),
+  });
+  await service.start();
+  await service.tick();
+  assert.equal((await item()).reason, "prior_capture_failure_no_retry");
+  assert.equal(calls.capture, 0);
+});
+test("operator pause stops dispatch until explicitly resumed", async () => {
+  await service.start();
+  await service.pause(true);
+  await service.tick();
+  assert.equal(calls.capture, 0);
+  await service.pause(false);
+  await service.tick();
+  assert.equal(calls.capture, 1);
+});
+test("offline companion and active queue block starting a batch", async () => {
+  device.online = false;
+  await assert.rejects(service.start(), /capture_companion_offline/);
+  device.online = true;
+  await db
+    .collection("twitchcapturejobs")
+    .insertOne({ login: "other", active: true });
+  await assert.rejects(service.start(), /capture_queue_not_idle/);
+});
+test("second batch and concurrent starts cannot bypass the active index", async () => {
+  const r = await Promise.allSettled([service.start(), service.start()]);
+  assert.equal(r.filter((v) => v.status === "fulfilled").length, 1);
+});
+test("already disconnected requires no publisher grant and explicit false", async () => {
+  disconnected = true;
+  await session();
+  await service.start();
+  await service.tick();
+  assert.equal((await item()).state, "already_disconnected");
+  assert.equal(calls.execute, 0);
+});
+test("prior verified attempt is read-only even with a new batch", async () => {
+  await db.collection("twitchreusetests").insertOne({
+    login,
+    actor: "old",
+    state: "verified",
+    attemptAt: new Date("2026-12-15"),
+    active: false,
+  });
+  await service.start();
+  await service.tick();
+  assert.equal((await item()).state, "previously_verified");
+  assert.equal(calls.execute, 0);
+  assert.equal(calls.recheck, 1);
+});
+test("restart recovery finds a plan saved before its item reference", async () => {
+  await session();
+  const s = await service.start();
+  await db.collection("twitchreusetests").insertOne({
+    login,
+    actor: "sold-batch:" + s.batch._id,
+    active: true,
+    state: "planned",
+  });
+  await service.tick();
+  assert.equal(calls.execute, 1);
+  await service.tick();
+  assert.equal(calls.execute, 1);
+});
+test("restart recovery finds an enqueued job saved before its item reference", async () => {
+  await service.start();
+  await db
+    .collection("twitchcapturejobs")
+    .insertOne({ login, active: false, state: "skipped", createdAt: clock });
+  await service.tick();
+  assert.equal((await item()).state, "capturing");
+  await service.tick();
+  assert.equal((await item()).state, "skipped");
+  assert.equal(calls.capture, 0);
+});
+test("two runner instances share a database lease", async () => {
+  await service.start();
+  await db.collection("twitchdisconnectbatches").updateOne(
+    { active: true },
+    {
+      $set: {
+        leaseOwner: "other",
+        leaseUntil: new Date(clock.getTime() + 60000),
+      },
+    },
+  );
+  await service.tick();
+  assert.equal(calls.capture, 0);
+  clock = new Date(clock.getTime() + 61000);
+  await service.tick();
+  assert.equal(calls.capture, 1);
+});
+
+test("uncertain prior publisher attempts never execute again", async () => {
+  await db
+    .collection("twitchreusetests")
+    .insertOne({
+      login,
+      actor: "earlier",
+      state: "closed_unresolved",
+      attemptAt: new Date("2026-12-15"),
+      active: false,
+    });
+  await service.start();
+  await service.tick();
+  assert.equal((await item()).state, "review");
+  assert.equal(calls.execute, 0);
+  assert.equal(calls.recheck, 1);
+});
+test("verification is bounded and pauses while retaining the original attempted test", async () => {
+  const s = await service.start();
+  const id = (
+    await db
+      .collection("twitchreusetests")
+      .insertOne({
+        login,
+        actor: "sold-batch:" + s.batch._id,
+        state: "awaiting_verify",
+        attemptAt: clock,
+        active: true,
+        createdAt: clock,
+      })
+  ).insertedId;
+  for (let i = 0; i < 12; i++) {
+    await service.tick();
+    clock = new Date(clock.getTime() + 16000);
+  }
+  assert.equal((await item()).state, "review");
+  assert.equal((await service.status()).batch.paused, true);
+  assert.equal(calls.execute, 0);
+  assert.equal(calls.recheck, 12);
+  assert.equal(
+    (await db.collection("twitchreusetests").findOne({ _id: id })).active,
+    true,
+  );
+});

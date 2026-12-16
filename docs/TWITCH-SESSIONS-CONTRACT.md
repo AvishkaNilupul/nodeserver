@@ -34,10 +34,13 @@ Only idle accounts qualify: available/unlisted/reviewed; no duplicate pool login
 or farm-token twin, active listing units, listed stock, reservation tags, pending
 delivery, renter/reseller assignment, rent-farm order, or recorded bot config/container membership.
 Sold accounts qualify only for the owner-confirmed Overwatch drop-access scope,
-with recorded sales older than fourteen days. Other sold scopes are blocked.
+with every recorded sale at least seven full days old. Each sold reward needs live
+claimed-inventory evidence matched by archived campaign benefit ID, quantity and
+earning window; missing or ambiguous evidence blocks disconnect. Other sold scopes are blocked.
 Jobs expire before execution after fifteen minutes. A new jar version invalidates
-unexecuted jobs. One active test per login; no background unlink, scheduled sweep,
-automatic relist, or production recycler hook. Browser capture is an explicit, separately paired queue described below.
+unexecuted jobs. One active test per login. The explicit sold-Overwatch batch described below can
+run in the background. No automatic relist or production recycler hook. Browser
+capture uses the separately paired queue described below.
 
 ## Deployment and rollback
 
@@ -151,3 +154,30 @@ server consumes the failed exit before publishing a skipped job, keeps its devic
 slot until that checkpoint is saved and preserves concurrent operator pauses.
 Unknown capture errors, VPN, cleanup, interrupted-worker,
 uncertain-save and changed-hold failures retain their stop/review behavior.
+
+## Sold Overwatch capture-to-disconnect test
+
+The Capture tab has a separate **Test all sold Overwatch accounts** workflow.
+It snapshots the union of sold Overwatch ledger entries, pool soldGames and
+non-reservation drop-sale records. Missing sale history and sales under seven
+days are recorded as skips. Every remaining account repeats custody and live
+claim checks before browser capture and again before disconnect. All sold reward
+IDs must resolve through the archived campaign, with enough claimed copies and
+an award within that campaign's earning window. A matching unclaimed sold reward
+blocks the action. Award time is never presented as claim time. These checks
+establish Twitch claim evidence, not delivery inside Battle.net.
+
+One account is processed at a time. A valid stored website session is reused;
+otherwise one capture is queued. Only after encrypted storage and hold release
+does the saved unlink plan execute. Existing attempted disconnects receive only
+read-only verification, never another DELETE. Prior failed browser attempts are
+not retried. Uncertain unlink verification pauses for review after twelve bounded
+reads; the original lab hold and evidence remain visible.
+
+The worker persists batch membership, per-account reasons, capture/test IDs and
+a database lease. Restarts recover saved captures/plans without replaying
+credentials or publisher attempts. Pause stops dispatch; resume is explicit.
+The server worker is idle without an active operator-started batch. It performs
+no remote bot-host/Pi reads and has no dependency on the production recycler.
+Sale history, soldGames and original farm credentials stay intact; all results
+continue to report productionLinked:false and reuseAllowed:false.

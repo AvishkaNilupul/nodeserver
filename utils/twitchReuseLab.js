@@ -63,7 +63,14 @@ function createLab({
   clientFactory = createClient,
   validate = vault.validateToken,
   now = () => new Date(),
+  claimGate,
 }) {
+  const soldClaimGate =
+    claimGate ||
+    require("./twitchSoldClaimGate").createClaimGate({
+      db,
+      now: () => now().getTime(),
+    });
   const pools = () => db.collection("availableaccounts");
   const note = (job) => "twitch-reuse-lab:" + job._id;
   async function poolFor(login) {
@@ -232,6 +239,8 @@ function createLab({
         body.gameId === "515025",
       "sold_scope_overwatch_only",
     );
+    if (evidence.scope === "owner_retained_overwatch_drop_access")
+      evidence.claims = await soldClaimGate(pool);
     const plan = await client.prepare({
       login,
       userId: String(pool.twitchId),
@@ -413,6 +422,8 @@ function createLab({
             fleet: async () => evidence.fleet,
             now: now().getTime(),
           });
+          if (finalCustody.scope === "owner_retained_overwatch_drop_access")
+            finalCustody.claims = await soldClaimGate(current);
           const marker = await Tests.updateOne(
             { _id: id, state: "executing", active: true, attemptAt: null },
             {

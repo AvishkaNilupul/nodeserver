@@ -3,7 +3,10 @@ const express = require("express");
 const { requireSuperadmin } = require("../middleware/auth");
 const { getLab, errorCode } = require("../utils/twitchReuseLab");
 
-function makeRouter(labProvider = getLab) {
+function makeRouter(
+  labProvider = getLab,
+  soldProvider = require("../utils/twitchSoldDisconnect").getSoldDisconnect,
+) {
   const router = express.Router();
   router.use("/api/twitch-sessions", requireSuperadmin, (req, res, next) => {
     res.set("Cache-Control", "no-store");
@@ -52,6 +55,20 @@ function makeRouter(labProvider = getLab) {
   router.get(
     "/api/twitch-sessions/tests",
     run((lab) => lab.listTests()),
+  );
+  router.get(
+    "/api/twitch-sessions/sold-overwatch",
+    run(() => soldProvider().status()),
+  );
+  router.post(
+    "/api/twitch-sessions/sold-overwatch/start",
+    run((_lab, req) =>
+      soldProvider().start(req.session.admin.id || req.session.admin.username),
+    ),
+  );
+  router.post(
+    "/api/twitch-sessions/sold-overwatch/pause",
+    run((_lab, req) => soldProvider().pause(req.body.paused)),
   );
   router.post(
     "/api/twitch-sessions/tests",
