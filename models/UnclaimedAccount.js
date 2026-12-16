@@ -1,7 +1,7 @@
 const mongoose = require("mongoose");
 
 // Per-account ledger for the UNCLAIMED auto-listing system (no-claim farm +
-// web-token farm). One row per farmed account that is (or was) auto-listed as
+// web-token farm). One row per sale cycle that is (or was) auto-listed as
 // a sellable unclaimed-drops account.
 //
 // The row exists so the Auto-list panel can show what is going on even after
@@ -26,8 +26,12 @@ const unclaimedAccountSchema = new mongoose.Schema(
       index: true,
     },
     login: { type: String, default: "", index: true },
-    // Lowercased mirror so sweeps collapse onto one row per account.
+    // Lowercased mirror: exactly one OPEN row per {loginLower, source}.
     loginLower: { type: String, default: "", index: true },
+    // Closed sale cycles are immutable history. Current readers use null,
+    // which also includes legacy documents without these fields.
+    cycleClosedAt: { type: Date, default: null },
+    cycleClosedBy: { type: String },
     twitchId: { type: String, default: "" },
     game: { type: String, default: "", index: true },
 
@@ -210,5 +214,29 @@ const unclaimedAccountSchema = new mongoose.Schema(
 // fleet allocator asks this question on every pass.
 unclaimedAccountSchema.index({ game: 1, soldAt: -1 });
 unclaimedAccountSchema.index({ status: 1, soldAt: -1 });
+
+// Sale history cannot be modified or deleted by a stale exact-ID action or
+// a broad sweep. Cycle closure also carries this CAS and disables timestamps.
+for (const operation of ["updateOne", "updateMany", "findOneAndUpdate", "deleteOne", "deleteMany", "findOneAndDelete", "replaceOne", "findOneAndReplace"]) {
+  unclaimedAccountSchema.pre(operation, function () {
+    const filter = this.getFilter();
+    this.setQuery(filter.cycleClosedAt == null
+      ? { ...filter, cycleClosedAt: null }
+      : { $and: [filter, { cycleClosedAt: null }] });
+  });
+}
+unclaimedAccountSchema.pre("bulkWrite", function (operations) {
+  for (const operation of operations) {
+    for (const kind of ["updateOne", "updateMany", "deleteOne", "deleteMany", "replaceOne"]) {
+      if (operation[kind]) operation[kind].filter = { $and: [operation[kind].filter, { cycleClosedAt: null }] };
+    }
+  }
+});
+// Save carries the same CAS through Mongoose's $where (no extra read): a stale
+// document of a closed row matches nothing and save() throws
+// DocumentNotFoundError.
+unclaimedAccountSchema.pre("save", function () {
+  if (!this.isNew) this.$where = { ...this.$where, cycleClosedAt: null };
+});
 
 module.exports = mongoose.model("UnclaimedAccount", unclaimedAccountSchema);

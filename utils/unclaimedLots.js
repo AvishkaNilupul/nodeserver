@@ -190,7 +190,7 @@ async function liveSingleRow(setId) {
 }
 
 async function waitingLedgers(setId) {
-  return UnclaimedAccount.find({
+  return UnclaimedAccount.find({ cycleClosedAt: null,
     set: setId,
     market: MARKET,
     status: "listed",
@@ -429,7 +429,7 @@ async function checkLots(opts = {}) {
     liveLotIds.add(row.lotId);
     out.checked++;
     try {
-      const members = await UnclaimedAccount.find({ lotId: row.lotId }).lean();
+      const members = await UnclaimedAccount.find({ cycleClosedAt: null, lotId: row.lotId }).lean();
       const listed = members.filter(
         (m) => m.status === "listed" && m.market === MARKET,
       );
@@ -495,7 +495,7 @@ async function checkLots(opts = {}) {
   try {
     const orphanCutoff = new Date(Date.now() - ORPHAN_GRACE_MS);
     const stamped = await UnclaimedAccount.find(
-      {
+      { cycleClosedAt: null,
         status: "listed",
         lotId: { $nin: ["", null] },
         updatedAt: { $lt: orphanCutoff },

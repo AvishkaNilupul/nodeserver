@@ -477,7 +477,7 @@ async function stockByBucket() {
     const logins = claimed.map((c) => c.usernameLower).filter(Boolean);
     const known = new Set(
       (
-        await UnclaimedAccount.find({ loginLower: { $in: logins } }, { loginLower: 1 }).lean()
+        await UnclaimedAccount.find({ cycleClosedAt: null, loginLower: { $in: logins } }, { loginLower: 1 }).lean()
       ).map((l) => l.loginLower),
     );
     for (const c of claimed) {

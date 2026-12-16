@@ -156,6 +156,7 @@ function createZ2uStockAdapter({ ledger, adoptedOffers = [], minLifeMs = DAY, de
     const { set, required, signature } = await readSet(batch.setId);
     if (signature !== batch.setSignature) fail('SET_CHANGED', 'The promised set changed after reservation.');
     const rows = await d.claimedRows(batch.anchor);
+    for (const row of rows) await require("../noclaimLedgerCycle").assertOpenLedger(row, "z2u.stock");
     const sourceIds = checkRows(batch, rows, expectedIds);
     const context = await d.context();
     const units = [];

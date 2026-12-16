@@ -134,7 +134,7 @@ const loginOf = (value) => {
     ? await db.collection("droplogs").find({ soldToUsername: "ggsel", soldAt: { $ne: null }, soldSetId: { $in: setIds } }, { projection: { account: 1, login: 1, soldAt: 1, soldToUsername: 1, soldToAdminId: 1, soldSetId: 1, soldBulkOrderId: 1 } }).toArray()
     : [];
   const ledgers = noclaimRows.length
-    ? await Ledgers.find({ status: "listed", market: "ggsel" }).project({ drops: 0 }).toArray()
+    ? await Ledgers.find({ cycleClosedAt: null, status: "listed", market: "ggsel" }).project({ drops: 0 }).toArray()
     : [];
   const backup = `/root/_rehome_work/ggsel_accounts_before_${TS}.json`;
   fs.mkdirSync("/root/_rehome_work", { recursive: true });
@@ -159,9 +159,9 @@ const loginOf = (value) => {
       );
       out.rowsDelisted++;
       if (r.origin === "unclaimed" && r.set) {
-        const held = await Ledgers.find({ status: "listed", market: "ggsel", set: new mongoose.Types.ObjectId(r.set) }).toArray();
+        const held = await Ledgers.find({ cycleClosedAt: null, status: "listed", market: "ggsel", set: new mongoose.Types.ObjectId(r.set) }).toArray();
         for (const l of held) {
-          const w = await Ledgers.updateOne({ _id: l._id, status: "listed" }, { $set: { status: "skipped", note: "held — GGSel taken off by the owner (codes archived)", lastCheckedAt: new Date() } });
+          const w = await Ledgers.updateOne({ _id: l._id, cycleClosedAt: null, status: "listed" }, { $set: { status: "skipped", note: "held — GGSel taken off by the owner (codes archived)", lastCheckedAt: new Date() } });
           if (w.modifiedCount) { out.ledgersHeld++; await engine.markOwnerUnlisted({ ...l, status: "skipped" }).catch(() => {}); }
         }
       }

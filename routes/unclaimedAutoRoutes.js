@@ -88,7 +88,7 @@ router.get("/api/unclaimed-auto/accounts", requireSuperadmin, async (req, res) =
     if (source === "noclaim") filter.source = source;
     const total = await UnclaimedAccount.countDocuments(filter);
     const rows = await UnclaimedAccount.find(filter)
-      .sort({ listedAt: -1, updatedAt: -1 })
+      .sort({ listedAt: -1, updatedAt: -1, _id: -1 })
       .skip((page - 1) * pageSize)
       .limit(pageSize)
       .lean();
@@ -104,6 +104,8 @@ router.get("/api/unclaimed-auto/accounts", requireSuperadmin, async (req, res) =
         set: a.set ? String(a.set) : "",
         market: a.market || "",
         status: a.status,
+        cycle: a.cycleClosedAt != null ? "history" : "current",
+        cycleClosedAt: a.cycleClosedAt || null,
         note: a.note,
         drops: a.drops || [],
         listedAt: a.listedAt,
@@ -130,6 +132,7 @@ router.get("/api/unclaimed-auto/accounts", requireSuperadmin, async (req, res) =
 // ---------------------------------------------------------------------------
 
 const ARCHIVE_ACCOUNT_PROJECTION = {
+  cycleClosedAt: 1,
   _id: 1,
   login: 1,
   source: 1,
@@ -222,6 +225,8 @@ router.get("/api/unclaimed-auto/archive/item-accounts", requireSuperadmin, async
         login: a.login,
         source: a.source,
         status: a.status,
+        cycle: a.cycleClosedAt != null ? "history" : "current",
+        cycleClosedAt: a.cycleClosedAt || null,
         market: a.market || "",
         game: a.game,
         drops: (a.drops || []).map((d) => d.name || ""),

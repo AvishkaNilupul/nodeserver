@@ -9,8 +9,8 @@ function timestamp(value) {
 
 // Pure eligibility for ONE game. The caller still owns pool ownership,
 // reservations, credentials, fleet fences, inventory and marketplace guards.
-// Historical ledgers are reported separately: until all consumers support
-// multiple sale cycles, the scan must keep those accounts out of publishing.
+// Open sold/removed rows remain blockers (historicalLedger); only the recycler
+// can close them. Closed cycles have no current ownership.
 function noclaimRelistEligibility({
   pool,
   botSales = [],
@@ -59,6 +59,7 @@ function noclaimRelistEligibility({
   let historicalLedger = false;
   for (const ledger of ledgers) {
     if (!ledger) return blocked("invalid ledger row");
+    if (ledger.cycleClosedAt != null) continue;
     if (["listed", "manual"].includes(ledger.status))
       return blocked("committed ledger");
     if (!["sold", "removed"].includes(ledger.status)) continue;

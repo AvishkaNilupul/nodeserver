@@ -240,12 +240,12 @@ test("Mongo: preview has no writes and off has no reads", async (t) => {
       await countRecycledReuseAllowance({ noclaimRelistRecycled: true }),
       {
         chunkA: 1,
-        chunkB: null,
+        chunkB: 0,
         chunkC: null,
         historicalLedgersBlocked: 0,
       },
     );
-    assert.deepEqual(ops.sort(), ["find", "find", "find"]);
+    assert.deepEqual(ops.sort(), ["aggregate", "find", "find", "find"]);
   } finally {
     mongoose.set("debug", false);
   }

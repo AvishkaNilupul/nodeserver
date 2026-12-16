@@ -216,15 +216,14 @@ function readyPoolQuery(game, { excludeLogins = null, excludeIds = null } = {}) 
 // by an owner's manual listing: { logins (lower-cased), poolIds }. Per LOGIN,
 // whatever game the ledger is for, because that is how both sellers key it: the
 // scan's skip set is source + login, and freeReason takes the login's strongest
-// ledger. The recycler never resets a ledger, so a recycled account keeps its
-// old one.
+// ledger. The recycler closes old cycles; only open commitments fence a claim.
 //
 // And per POOL ROW (2026-10-03 review): the scan writes a ledger under the LIVE
 // Twitch login, so a renamed account's ledger never matches its pool row's
 // usernameLower — but it carries the row's id as poolAccountId, and freeReason
 // looks the ledger up by both names. Excluding by both closes the rename gap.
 async function committedLedgers() {
-  const q = { source: "noclaim", status: { $nin: LEDGER_FREE_STATUSES } };
+  const q = { cycleClosedAt: null, source: "noclaim", status: { $nin: LEDGER_FREE_STATUSES } };
   const [loginRows, idRows] = await Promise.all([
     UnclaimedAccount.distinct("loginLower", q),
     UnclaimedAccount.distinct("poolAccountId", q),

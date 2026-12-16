@@ -935,8 +935,9 @@ async function retirePending({ limit = 10, deps, held = false } = {}) {
     ];
     rows = await d.UnclaimedAccount.find(
       held
-        ? { source: "noclaim", farm: FARM, status: "manual", farmParkedAt: null, $and: [{ $or: laterHeld }, { $or: attached }] }
+        ? { cycleClosedAt: null, source: "noclaim", farm: FARM, status: "manual", farmParkedAt: null, $and: [{ $or: laterHeld }, { $or: attached }] }
         : {
+            cycleClosedAt: null,
             source: "noclaim",
             farm: FARM,
             status: "sold",

@@ -425,6 +425,7 @@ async function releaseClaim(row, acct, { orderId = "" } = {}) {
       return true;
     }
     if (row.unclaimedGame && acct.ledgerId) {
+      await require("./noclaimLedgerCycle").assertOpenLedger({ _id: acct.ledgerId }, "z2u.releaseClaim", { fresh: true });
       await UnclaimedAccount.findOneAndUpdate(
         { _id: acct.ledgerId, market: Z2U_CLAIM_TAG },
         {

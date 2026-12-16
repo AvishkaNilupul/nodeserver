@@ -786,7 +786,7 @@ async function noclaimReleaseBlock(row, login) {
   const or = [{ poolAccountId: String(row._id) }];
   if (login) or.push({ loginLower: login });
   const ledgers = await UnclaimedAccount.find(
-    { $or: or, status: { $nin: LEDGER_FREE_STATUSES } },
+    { cycleClosedAt: null, $or: or, status: { $nin: LEDGER_FREE_STATUSES } },
     { status: 1, soldAt: 1 },
   ).lean();
   const onSale = ledgers.find((l) => l.status === "listed" || l.status === "manual");

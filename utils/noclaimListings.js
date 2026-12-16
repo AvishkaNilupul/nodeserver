@@ -181,7 +181,7 @@ async function ledgersForLogins(logins) {
   const keys = [...new Set((logins || []).map(lower).filter(Boolean))];
   const map = new Map();
   if (!keys.length) return map;
-  const rows = await UnclaimedAccount.find({
+  const rows = await UnclaimedAccount.find({ cycleClosedAt: null,
     source: "noclaim",
     loginLower: { $in: keys },
   }).lean();
@@ -1525,7 +1525,7 @@ async function removeForPoolAccount(poolAccountId, { actor = "" } = {}) {
   const out = { units: 0, rows: 0, ledgers: 0, errors: [] };
   const id = String(poolAccountId || "").trim();
   if (!id) return out;
-  const ledgers = await UnclaimedAccount.find({
+  const ledgers = await UnclaimedAccount.find({ cycleClosedAt: null,
     source: "noclaim",
     status: "manual",
     poolAccountId: id,
@@ -1686,7 +1686,7 @@ async function activeVaultRows() {
 // held account costs one unit of stock, a double sale costs a buyer.
 // "sold" is never touched.
 async function orphansStep(tally, errors) {
-  const ledgers = await UnclaimedAccount.find({
+  const ledgers = await UnclaimedAccount.find({ cycleClosedAt: null,
     source: "noclaim",
     status: "manual",
     manualListing: { $in: ["", null] },
@@ -1964,7 +1964,7 @@ async function autofarmExpiryStep(tally, errors) {
   const lead = typeof afs.vaultLeadMs === "function" ? Number(await afs.vaultLeadMs()) : NaN;
   const leadMs = Number.isFinite(lead) && lead > 0 ? lead : 24 * 60 * 60 * 1000;
   const now = Date.now();
-  const ledgers = await UnclaimedAccount.find({
+  const ledgers = await UnclaimedAccount.find({ cycleClosedAt: null,
     source: "noclaim",
     farm: "autofarm",
     status: "manual",
@@ -2120,7 +2120,7 @@ async function autofarmLimboStep(tally, errors) {
   // out there). Read whole and narrowed here, not with a limit: a limit lets
   // the ones that are not this step's — on sale, or pinned for a human —
   // fill the window and starve the rest.
-  const all = await UnclaimedAccount.find({
+  const all = await UnclaimedAccount.find({ cycleClosedAt: null,
     source: "noclaim",
     farm: "autofarm",
     status: "manual",
@@ -2324,7 +2324,7 @@ async function healthStep(budget, tally, errors) {
   const vault = await activeVaultRows();
   if (!vault.length) return;
   const byId = new Map(vault.map((r) => [String(r._id), r]));
-  const ledgers = await UnclaimedAccount.find({
+  const ledgers = await UnclaimedAccount.find({ cycleClosedAt: null,
     source: "noclaim",
     status: "manual",
     manualListing: { $in: [...byId.keys()] },
@@ -2514,7 +2514,7 @@ async function runPass({ sweep = false } = {}) {
     // 3. Accounts the owner ticked manual-sold come off every listing.
     await step("manual-sold", async () => {
       const manual = await UnclaimedAccount.find(
-        { source: "noclaim", status: "manual" },
+        { cycleClosedAt: null, source: "noclaim", status: "manual" },
         { poolAccountId: 1 },
       ).lean();
       const poolIds = [...new Set(manual.map((l) => String(l.poolAccountId || "")))].filter(

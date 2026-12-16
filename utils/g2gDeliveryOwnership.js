@@ -53,9 +53,10 @@ async function assertOutstandingOwnership(listing, unit, orderId) {
           manualListing: String(listing._id),
           note: ncs.orderNote("g2g", orderId),
         },
-        { login: 1, poolAccountId: 1, farm: 1, manualDeliveredAt: 1, manualSpentAt: 1 },
+        { login: 1, poolAccountId: 1, farm: 1, manualDeliveredAt: 1, manualSpentAt: 1, cycleClosedAt: 1 },
       )
       .lean();
+    if (row) await require("./noclaimLedgerCycle").assertOpenLedger(row, "g2gDeliveryOwnership");
     if (row && row.poolAccountId) {
       const pool = await require("../models/AvailableAccount")
         .findById(row.poolAccountId, {

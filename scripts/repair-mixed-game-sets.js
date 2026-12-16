@@ -125,7 +125,7 @@ async function main() {
     out.corrected.push(String(set._id));
 
     // 3. Fix the ledger rows for the set (game label + listed-drops snapshot).
-    const ledgers = await UnclaimedAccount.find({ set: set._id, status: "listed" }).lean();
+    const ledgers = await UnclaimedAccount.find({ cycleClosedAt: null, set: set._id, status: "listed" }).lean();
     const dropSnap = kept.map((i) => ({ name: i.name, game: newGame, campaign: i.campaign || "", itemKey: i.itemKey || i.name }));
     for (const l of ledgers) {
       await UnclaimedAccount.updateOne(
@@ -158,11 +158,11 @@ async function main() {
           }
         }
       } else if (row.marketplace === "gameflip") {
-        const ledger = await UnclaimedAccount.findOne({
+        const ledger = await UnclaimedAccount.findOne({ cycleClosedAt: null,
           set: set._id,
           status: "listed",
           loginLower: String(row.accountLogin || "").toLowerCase(),
-        }).lean();
+        }).sort({ _id: -1 }).lean();
         const cred = ledger ? await unitCreds(ledger) : null;
         if (!cred || !cred.password) {
           out.skipped.push("gameflip " + row.externalId + ": no credential for " + row.accountLogin);

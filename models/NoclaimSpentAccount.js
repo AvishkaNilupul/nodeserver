@@ -16,6 +16,7 @@ const mongoose = require("mongoose");
 // stays decoupled from the auto-farmer's models.
 const noclaimSpentAccountSchema = new mongoose.Schema(
   {
+    history: { type: [mongoose.Schema.Types.Mixed], default: [] },
     login: { type: String, default: "", index: true },
     // Lowercased mirror so a re-sweep of the same login collapses onto one row.
     loginLower: { type: String, default: "", index: true },

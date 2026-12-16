@@ -1155,7 +1155,7 @@ async function buildBase() {
   const [ledgers, listed, poolRows] = await Promise.all([
     logins.size
       ? UnclaimedAccount.find(
-          { source: "noclaim", loginLower: { $in: [...logins] } },
+          { cycleClosedAt: null, source: "noclaim", loginLower: { $in: [...logins] } },
           { loginLower: 1, status: 1, manualListing: 1, set: 1, market: 1 },
         ).lean()
       : [],

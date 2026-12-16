@@ -1,3 +1,5 @@
+const { assertOpenLedger } = require("./noclaimLedgerCycle");
+const { recordSpent } = require("./noclaimSpentHistory");
 // ---------------------------------------------------------------------------
 // UNCLAIMED-FARMS AUTO-LISTING engine (v2).
 //
@@ -74,7 +76,6 @@ const DropSet = require("../models/DropSet");
 const MarketplaceListing = require("../models/MarketplaceListing");
 const UnclaimedAccount = require("../models/UnclaimedAccount");
 const MarketResearch = require("../models/MarketResearch");
-const NoclaimSpentAccount = require("../models/NoclaimSpentAccount");
 const TwitchCampaign = require("../models/TwitchCampaign");
 
 // v3 siblings (docs/UNCLAIMED-BUNDLES-CONTRACT.md): the bundle classifier /
@@ -1507,7 +1508,7 @@ async function activeRowForSetMarket(setId, marketplace) {
 
 async function listedLedgersForSetMarket(setId, market) {
   if (!setId || !market) return [];
-  return UnclaimedAccount.find({ set: setId, market, status: "listed" })
+  return UnclaimedAccount.find({ cycleClosedAt: null, set: setId, market, status: "listed" })
     .sort({ listedAt: 1, _id: 1 })
     .lean();
 }
@@ -1582,9 +1583,11 @@ function ownerEmail(row) {
 // Passwords and emails are decrypted here, ON DEMAND — never in list payloads.
 async function credentialForLedger(ledger) {
   if (!ledger) return { login: "", password: "", email: "" };
+  await assertOpenLedger(ledger, "credentialForLedger", { fresh: true });
   if (ledger.source === "noclaim" && ledger.poolAccountId) {
     const pool = await AvailableAccount.findById(ledger.poolAccountId).lean();
     if (pool) {
+      await assertOpenLedger(ledger, "credentialForLedger", { fresh: true });
       return {
         login: ledger.login || pool.login || "",
         password: poolPassword(pool),
@@ -1795,7 +1798,7 @@ async function researchByGame(games) {
 // manual-sold), oldest listedAt first — the pool a lot is formed from.
 async function waitingGameflipLedgers(setId) {
   if (!setId) return [];
-  const ledgers = await UnclaimedAccount.find({
+  const ledgers = await UnclaimedAccount.find({ cycleClosedAt: null,
     set: setId,
     market: "gameflip",
     status: "listed",
@@ -2381,7 +2384,7 @@ async function publishGameflipSuccessor(setId, excludeLogin, opts = {}) {
   if (liveHead) return { published: false, reason: "chain already live" };
   const set = await DropSet.findById(setId).lean();
   if (!set) return { published: false, reason: "no set" };
-  const waitingList = await UnclaimedAccount.find({
+  const waitingList = await UnclaimedAccount.find({ cycleClosedAt: null,
     set: setId,
     market: "gameflip",
     status: "listed",
@@ -2410,7 +2413,7 @@ async function publishGameflipSuccessor(setId, excludeLogin, opts = {}) {
   for (const waiting of list) {
     // The list was read before the lock was taken; re-read this unit so a
     // ledger another worker just sold/removed can never become the new head.
-    const still = await UnclaimedAccount.findOne({
+    const still = await UnclaimedAccount.findOne({ cycleClosedAt: null,
       _id: waiting._id,
       status: "listed",
     })
@@ -2859,11 +2862,11 @@ async function rebuildGgselOffer(oldRow, remainingUnits, opts = {}) {
   const cls = await classificationForSet(set);
   const units = [];
   for (const u of remainingUnits) {
-    const ledger = await UnclaimedAccount.findOne({
+    const ledger = await UnclaimedAccount.findOne({ cycleClosedAt: null,
       loginLower: String(u.login || "").toLowerCase(),
       set: set._id,
       status: "listed",
-    }).lean();
+    }).sort({ _id: -1 }).lean();
     const cred = ledger ? await credentialForLedger(ledger) : null;
     if (cred && cred.password && cred.login) {
       units.push({ login: cred.login, password: cred.password, id: ledger.poolAccountId || "" });
@@ -2919,6 +2922,7 @@ async function rebuildGgselOffer(oldRow, remainingUnits, opts = {}) {
 // recycler cannot see no-claim configs, so a stamp on an account that is still
 // farming lets it be recycled into a second bot. Throws when an edit fails.
 async function takeOutOfBots(ledger) {
+  await assertOpenLedger(ledger, "takeOutOfBots", { fresh: true });
   const pool =
     ledger && ledger.poolAccountId
       ? await AvailableAccount.findById(ledger.poolAccountId, { clientSecret: 1 }).lean()
@@ -2935,6 +2939,7 @@ async function takeOutOfBots(ledger) {
 // (unless the platform already consumed it), stamp the pool row so the
 // recycler sees it, NEVER return it to the pool.
 async function spendAccount(ledger, reason, opts = {}) {
+  await assertOpenLedger(ledger, "spendAccount", { fresh: true });
   const at = new Date();
   // `opts.label` names a seller other than the auto-lister (the owner's no-claim
   // listings pass "manual no-claim listing") in the pool note, the spent view
@@ -3027,28 +3032,25 @@ async function spendAccount(ledger, reason, opts = {}) {
     }
     // Also log into the no-claim spent view so the No-claim section shows it.
     const loginLower = String(ledger.login || "").toLowerCase();
-    await NoclaimSpentAccount.updateOne(
+    await recordSpent(
       loginLower
         ? { loginLower }
         : { twitchId: ledger.twitchId || "", login: ledger.login || "" },
       {
-        $set: {
-          login: ledger.login || "",
-          loginLower,
-          twitchId: ledger.twitchId || "",
-          game,
-          // The bot it was really taken out of; the ledger's may be stale.
-          botId: botIds[0] || ledger.botId || "",
-          container: botIds[0] ? containerFor(botIds[0]) : ledger.container || "",
-          sold: true,
-          connected: false,
-          soldWhy: label ? label + ": " + reason : "unclaimed auto-list: " + reason,
-          tokenStatus: "ok",
-          actor: "unclaimedAutoList",
-          sweptAt: at,
-        },
+        login: ledger.login || "",
+        loginLower,
+        twitchId: ledger.twitchId || "",
+        game,
+        // The bot it was really taken out of; the ledger's may be stale.
+        botId: botIds[0] || ledger.botId || "",
+        container: botIds[0] ? containerFor(botIds[0]) : ledger.container || "",
+        sold: true,
+        connected: false,
+        soldWhy: label ? label + ": " + reason : "unclaimed auto-list: " + reason,
+        tokenStatus: "ok",
+        actor: "unclaimedAutoList",
+        sweptAt: at,
       },
-      { upsert: true },
     ).catch(() => {});
   }
 
@@ -3103,6 +3105,7 @@ async function spendAccount(ledger, reason, opts = {}) {
 const EXPIRED_NOTE = "drops expired — off sale, still farming in its no-claim bot";
 
 async function expireAccount(ledger) {
+  await assertOpenLedger(ledger, "expireAccount", { fresh: true });
   try {
     const row = await rowForLedger(ledger);
     if (row) {
@@ -3288,6 +3291,7 @@ const ON_SALE_OR_SOLD = ["listed", "manual", "sold", "removed"];
 
 async function releaseToPool(ledger) {
   if (!ledger || ledger.source !== "noclaim" || !ledger.poolAccountId) return false;
+  await assertOpenLedger(ledger, "releaseToPool", { fresh: true });
   const cur = await UnclaimedAccount.findById(ledger._id, { status: 1 }).lean();
   if (!cur || ON_SALE_OR_SOLD.includes(cur.status)) return false;
   const pool = await AvailableAccount.findById(ledger.poolAccountId, {
@@ -3479,6 +3483,7 @@ const NOCLAIM_LEGACY_NOTE = /^(unclaimed stock|deployed to |assigned to a bot|ma
 // then the pool row belongs to that system and its note is left alone.
 async function handToRecycler(x, botIds, { deployedElsewhere = false } = {}) {
   const { p, l, reason } = x;
+  if (l) await assertOpenLedger(l, "handToRecycler", { fresh: true });
   const at = new Date();
   const game = (l && l.game) || x.game || "";
   const stampGame = settings.normGameName(game);
@@ -3514,25 +3519,22 @@ async function handToRecycler(x, botIds, { deployedElsewhere = false } = {}) {
   }
   const login = (l && l.login) || x.login || "";
   const loginLower = String(login).toLowerCase();
-  await NoclaimSpentAccount.updateOne(
+  await recordSpent(
     loginLower ? { loginLower } : { twitchId: x.twitchId || "", login },
     {
-      $set: {
-        login,
-        loginLower,
-        twitchId: (l && l.twitchId) || x.twitchId || "",
-        game,
-        botId: botIds[0] || "",
-        container: botIds[0] ? containerFor(botIds[0]) : "",
-        sold: true,
-        connected: false,
-        soldWhy: reason + " — taken out of its bot, handed to the recycler",
-        tokenStatus: "ok",
-        actor: "unclaimedAutoList",
-        sweptAt: at,
-      },
+      login,
+      loginLower,
+      twitchId: (l && l.twitchId) || x.twitchId || "",
+      game,
+      botId: botIds[0] || "",
+      container: botIds[0] ? containerFor(botIds[0]) : "",
+      sold: true,
+      connected: false,
+      soldWhy: reason + " — taken out of its bot, handed to the recycler",
+      tokenStatus: "ok",
+      actor: "unclaimedAutoList",
+      sweptAt: at,
     },
-    { upsert: true },
   ).catch(() => {});
   if (l) {
     const price = await deliveredUnitPrice(l);
@@ -3569,7 +3571,7 @@ async function retireSoldFromBots(cands, poolBySecret) {
   }
   if (!bySecret.size) return out;
   const sold = await UnclaimedAccount.find(
-    {
+    { cycleClosedAt: null,
       source: "noclaim",
       status: "sold",
       poolAccountId: { $in: [...bySecret.values()].map((v) => String(v.p._id)) },
@@ -3789,7 +3791,7 @@ async function handSellAccounts(accounts, { game = "", actor = "", reason = "" }
       lastCheckedAt: now,
       note: "sold by hand" + (reason ? " — " + reason : "") + (actor ? " (" + actor + ")" : ""),
     };
-    const rows = await UnclaimedAccount.find({ source: "noclaim", loginLower }).lean();
+    const rows = await UnclaimedAccount.find({ cycleClosedAt: null, source: "noclaim", loginLower }).lean();
     if (rows.length > 1) {
       res.why = "two ledger rows — check by hand";
       continue;
@@ -3819,7 +3821,7 @@ async function handSellAccounts(accounts, { game = "", actor = "", reason = "" }
         twitchId: String((a && a.twitchId) || ""),
         ...fields,
       });
-      const n = await UnclaimedAccount.countDocuments({ source: "noclaim", loginLower });
+      const n = await UnclaimedAccount.countDocuments({ cycleClosedAt: null, source: "noclaim", loginLower });
       if (n > 1) {
         await UnclaimedAccount.deleteOne({ _id: doc._id, status: "sold" }).catch(() => {});
         res.why = "taken meanwhile";
@@ -3899,7 +3901,7 @@ async function pickMarketForSet(setId, markets) {
   if (!markets || !markets.length) return "";
   const info = [];
   for (const m of markets) {
-    const n = await UnclaimedAccount.countDocuments({
+    const n = await UnclaimedAccount.countDocuments({ cycleClosedAt: null,
       set: setId,
       market: m,
       status: "listed",
@@ -3933,7 +3935,7 @@ async function markOwnerUnlisted(ledger) {
   if (!ledger) return;
   if (ledger.source === "noclaim" && ledger.poolAccountId) {
     // An owner's no-claim listing ("manual") still holds the account too.
-    const still = await UnclaimedAccount.exists({
+    const still = await UnclaimedAccount.exists({ cycleClosedAt: null,
       poolAccountId: ledger.poolAccountId,
       status: { $in: ["listed", "manual"] },
     });
@@ -3950,7 +3952,7 @@ async function markOwnerUnlisted(ledger) {
 async function ledgerAccount(cand, set, market, row, sellable, game, price, note, cls) {
   const login = cand.login || "";
   const loginLower = String(login).toLowerCase();
-  const existing = await UnclaimedAccount.findOne({ loginLower, source: cand.source }).lean();
+  const existing = await UnclaimedAccount.findOne({ cycleClosedAt: null, loginLower, source: cand.source }).sort({ _id: -1 }).lean();
   // A ledger that is NOT listed right now (skipped / expired / released /
   // removed) is being attached afresh, so its market MUST follow the new
   // attachment. `$setOnInsert:{market}` alone left a re-listed-in-place ledger
@@ -3995,6 +3997,9 @@ async function ledgerAccount(cand, set, market, row, sellable, game, price, note
     });
     return existing;
   };
+  if (await UnclaimedAccount.countDocuments({ loginLower, source: cand.source, cycleClosedAt: null }) > 1) {
+    return refuse("multiple open ledger rows");
+  }
   if (existing && existing.status === "manual") {
     return refuse("login committed to a manual no-claim listing");
   }
@@ -4009,8 +4014,8 @@ async function ledgerAccount(cand, set, market, row, sellable, game, price, note
   // "listed". Only a brand-new ledger is upserted.
   const created = await UnclaimedAccount.findOneAndUpdate(
     existing
-      ? { _id: existing._id, status: existing.status }
-      : { loginLower, source: cand.source },
+      ? { _id: existing._id, status: existing.status, cycleClosedAt: null }
+      : { loginLower, source: cand.source, cycleClosedAt: null, status: { $in: HAND_FREE_STATUSES } },
     {
       $set: {
         source: cand.source,
@@ -4048,6 +4053,10 @@ async function ledgerAccount(cand, set, market, row, sellable, game, price, note
   );
   if (!created) {
     return refuse("ledger changed while this pass was publishing");
+  }
+  if (!existing && await UnclaimedAccount.countDocuments({ loginLower, source: cand.source, cycleClosedAt: null }) > 1) {
+    await UnclaimedAccount.deleteOne({ _id: created._id, status: "listed", cycleClosedAt: null });
+    return refuse("multiple open ledger rows after attach");
   }
   // The account is now attached to a listing — auto-tick its console box.
   await markOwnerListed(cand);
@@ -4107,7 +4116,7 @@ async function consistencyIssues() {
     }
   }
   const ledgers = await UnclaimedAccount.find(
-    { status: "listed" },
+    { cycleClosedAt: null, status: "listed" },
     { loginLower: 1, market: 1, set: 1, source: 1 },
   ).lean();
   for (const l of ledgers) {
@@ -4263,7 +4272,7 @@ async function reconcileRowsPass(opts = {}) {
   const cutoff = Date.now() - RECONCILE_GRACE_MS;
   // Every listed unit, not just those of the sets that still have a live row —
   // a set whose only row was taken down is exactly where a stranded unit hides.
-  const ledgers = await UnclaimedAccount.find({ status: "listed" })
+  const ledgers = await UnclaimedAccount.find({ cycleClosedAt: null, status: "listed" })
     .select("loginLower login set market lotId listedAt poolAccountId source game")
     .lean();
   const marked = await manualSoldOwnerKeys(ledgers);
@@ -4612,7 +4621,7 @@ async function scanAndListPass() {
   // committed, or they were sold by hand and must never be auto-sold again).
   // "manual" = committed to an owner's hand-made no-claim listing.
   const ledgered = await UnclaimedAccount.find(
-    { status: { $in: ["listed", "sold", "removed", "manual"] } },
+    { cycleClosedAt: null, status: { $in: ["listed", "sold", "removed", "manual"] } },
     relistRecycled
       ? { loginLower: 1, source: 1, poolAccountId: 1, status: 1, soldAt: 1, lastCheckedAt: 1 }
       : { loginLower: 1, source: 1 },
@@ -4653,7 +4662,7 @@ async function scanAndListPass() {
     const result = noclaimRelistEligibility({
       pool, game, ledgers, botSales: botSalesBySecret.get(cand.clientSecret) || [],
     });
-    // Chunk A never creates a second ledger or rewrites a historical one.
+    // Open sold/removed rows still fence sales; closed cycles are absent.
     return result.allowed && !result.historicalLedger;
   };
 
@@ -4663,7 +4672,7 @@ async function scanAndListPass() {
   const gameListed = new Map();
   {
     const listedRows = await UnclaimedAccount.find(
-      { status: "listed" },
+      { cycleClosedAt: null, status: "listed" },
       { game: 1 },
     ).lean();
     for (const l of listedRows) {
@@ -4762,10 +4771,10 @@ async function scanAndListPass() {
       if (!password) return;
       if (!login) return;
       const withLogin = { ...cand, login, password };
-      const existing = await UnclaimedAccount.findOne({
+      const existing = await UnclaimedAccount.findOne({ cycleClosedAt: null,
         source: withLogin.source,
         loginLower: String(login).toLowerCase(),
-      }).lean();
+      }).sort({ _id: -1 }).lean();
       if (
         existing &&
         (existing.status === "listed" || existing.status === "sold" || existing.status === "manual")
@@ -4845,7 +4854,7 @@ async function scanAndListPass() {
           // publish/attach: the login must not already be a listed ledger unit
           // (same login from both farms) nor on another active unclaimed row.
           const loginEsc = String(login).toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-          const dupLedger = await UnclaimedAccount.exists({
+          const dupLedger = await UnclaimedAccount.exists({ cycleClosedAt: null,
             loginLower: String(login).toLowerCase(),
             status: { $in: ["listed", "manual"] }, // "manual": an owner's no-claim listing
           });
@@ -4892,7 +4901,7 @@ async function scanAndListPass() {
               // it only has to replace that one. A longer queue locks accounts
               // nobody can buy here away from the shop's other channels and fills
               // the game's cap, so a NEW bundle can never get a listing.
-              const waiting = await UnclaimedAccount.countDocuments({
+              const waiting = await UnclaimedAccount.countDocuments({ cycleClosedAt: null,
                 set: set._id,
                 market: "gameflip",
                 status: "listed",
@@ -5005,7 +5014,7 @@ async function scanAndListPass() {
   let lots = 0;
   if (pricing.lots && lotsMod()) {
     try {
-      const setIds = await UnclaimedAccount.distinct("set", {
+      const setIds = await UnclaimedAccount.distinct("set", { cycleClosedAt: null,
         market: "gameflip",
         status: "listed",
         lotId: { $in: ["", null] },
@@ -5048,7 +5057,7 @@ async function scanAndListPass() {
 // Sets with gameflip ledgers but no live row get a live unit published again
 // (heals a chain after a sale/expiry with no successor, or a failed publish).
 async function repairGameflipChains() {
-  const setIds = await UnclaimedAccount.distinct("set", {
+  const setIds = await UnclaimedAccount.distinct("set", { cycleClosedAt: null,
     market: "gameflip",
     status: "listed",
     lotId: { $in: ["", null] }, // lot members are on sale inside their lot
@@ -5075,6 +5084,7 @@ async function repairGameflipChains() {
 // Rebuild a credential-bearing candidate object for a listed ledger (used by
 // the expiry/sale pass to re-read live inventory).
 async function candForLedger(ledger) {
+  await assertOpenLedger(ledger, "candForLedger", { fresh: true });
   const pool = ledger.poolAccountId
     ? await AvailableAccount.findById(ledger.poolAccountId).lean()
     : null;
@@ -5104,6 +5114,7 @@ async function candForLedger(ledger) {
 // row scrub below fails, the reconcile pass takes that row off sale instead.
 async function removeManualSoldLedger(ledger, opts = {}) {
   if (!ledger || !ledger._id) return false;
+  await assertOpenLedger(ledger, "removeManualSoldLedger", { fresh: true });
   await UnclaimedAccount.updateOne(
     { _id: ledger._id, status: "listed" },
     {
@@ -5150,7 +5161,7 @@ async function removeManualSoldOwner(owner = {}) {
   const or = [];
   if (owner.poolAccountId) or.push({ poolAccountId: String(owner.poolAccountId) });
   if (!or.length) return out;
-  const ledgers = await UnclaimedAccount.find({ status: "listed", $or: or }).lean();
+  const ledgers = await UnclaimedAccount.find({ cycleClosedAt: null, status: "listed", $or: or }).lean();
   out.ledgers = ledgers.length;
   for (const ledger of ledgers) {
     try {
@@ -5168,7 +5179,7 @@ async function removeManualSoldOwner(owner = {}) {
   out.manualUnits = 0;
   try {
     const poolAccountId = String(owner.poolAccountId);
-    if (await UnclaimedAccount.exists({ poolAccountId, status: "manual" })) {
+    if (await UnclaimedAccount.exists({ cycleClosedAt: null, poolAccountId, status: "manual" })) {
       const r = await require("./noclaimListings").removeForPoolAccount(poolAccountId, {
         actor: owner.actor || "operator",
       });
@@ -5223,7 +5234,7 @@ async function expirySalePass() {
   const msPoolIds = msPool.map((p) => String(p._id));
   const markedKeys = new Set(msPoolIds.map((id) => "p:" + id));
   const msLedgers = msPoolIds.length
-    ? await UnclaimedAccount.find({
+    ? await UnclaimedAccount.find({ cycleClosedAt: null,
         status: "listed",
         poolAccountId: { $in: msPoolIds },
       })
@@ -5295,7 +5306,7 @@ async function expirySalePass() {
   // for an owner tick that lands while the pass is running. A unit with a
   // pending strike is read first, so a confirmed shortfall comes off in about
   // twenty minutes instead of waiting its turn in the rotation.
-  const rest = await UnclaimedAccount.find({
+  const rest = await UnclaimedAccount.find({ cycleClosedAt: null,
     status: "listed",
     _id: { $nin: msLedgers.map((l) => l._id) },
   })
@@ -5513,7 +5524,7 @@ async function oldestListedUnit(row) {
     .map((u) => String(u.login || "").toLowerCase())
     .filter(Boolean);
   if (!logins.length) return null;
-  const ledgers = await UnclaimedAccount.find({
+  const ledgers = await UnclaimedAccount.find({ cycleClosedAt: null,
     set: row.set,
     market: row.marketplace,
     status: "listed",
@@ -5714,6 +5725,7 @@ module.exports = {
   waitingGameflipLedgers,
   repriceUnclaimedRows,
   // engine
+  ledgerAccount,
   ensureUnclaimedSet,
   publishGameflipUnit,
   publishProduct,

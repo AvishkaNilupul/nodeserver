@@ -95,7 +95,7 @@ async function mapLimit(items, limit, fn) {
 // the archive views all read, and it had drifted far enough that an account
 // holding six claimable items was recorded as holding three.
 async function liveStockForGame(game, { refresh = false } = {}) {
-  const rows = await UnclaimedAccount.find({
+  const rows = await UnclaimedAccount.find({ cycleClosedAt: null,
     source: "noclaim",
     game: gameFilter(game),
     status: { $in: SELLABLE_STATUSES },
@@ -261,10 +261,11 @@ async function unitStock(listing, { max = ARCHIVE_SAMPLE, host } = {}) {
       row = await UnclaimedAccount.findById(u.contentId).lean();
     }
     if (!row && u.login) {
-      row = await UnclaimedAccount.findOne({
+      row = await UnclaimedAccount.findOne({ cycleClosedAt: null,
         loginLower: String(u.login).toLowerCase(),
-      }).lean();
+      }).sort({ _id: -1 }).lean();
     }
+    if (row && row.cycleClosedAt != null) return { u, items: null }; // exact old anchor cannot rebind
     if (row) return { u, items: await coverage.liveHeld(row) };
 
     // Not in the ledger: an archive account, by id then by login.
@@ -292,6 +293,7 @@ async function unitStock(listing, { max = ARCHIVE_SAMPLE, host } = {}) {
 // rows for that set rather than the archive.
 async function ledgerStockForSet(setId, { max = ARCHIVE_SAMPLE } = {}) {
   const q = {
+    cycleClosedAt: null,
     source: "noclaim",
     set: setId,
     status: { $in: SELLABLE_STATUSES },
@@ -789,7 +791,7 @@ async function heldUniqueForListing(listing, now = Date.now()) {
   }
   if (!listing.unclaimedGame) return { held: [], count: 0 };
   const accounts = await UnclaimedAccount.find(
-    { source: "noclaim", game: gameFilter(listing.unclaimedGame), status: { $in: ["released", "skipped", "listed"] }, soldAt: null },
+    { cycleClosedAt: null, source: "noclaim", game: gameFilter(listing.unclaimedGame), status: { $in: ["released", "skipped", "listed"] }, soldAt: null },
     { login: 1, drops: 1 },
   ).lean();
   if (!accounts.length) return { held: [], count: 0 };
@@ -822,7 +824,7 @@ async function deliverableHeld(listing, now = Date.now()) {
   const want = [...new Set(raw.map((l) => String(l || "").trim().toLowerCase()).filter(Boolean))];
   if (!want.length) return { held: [], count: 0 };
   const ledgers = await UnclaimedAccount.find(
-    { source: "noclaim", set: listing.set, market: listing.marketplace, status: "listed", loginLower: { $in: want } },
+    { cycleClosedAt: null, source: "noclaim", set: listing.set, market: listing.marketplace, status: "listed", loginLower: { $in: want } },
     { loginLower: 1, drops: 1, lastCheckedAt: 1, emptyReads: 1 },
   ).lean();
   const trusted = ledgers.filter(
@@ -1216,13 +1218,13 @@ async function confirmLiveUnit(listing, plan) {
   const ual = require("./unclaimedAutoList");
   const login = String(listing.accountLogin || "").trim().toLowerCase();
   if (!login) return { ok: false, why: "no live unit" };
-  const ledger = await UnclaimedAccount.findOne({
+  const ledger = await UnclaimedAccount.findOne({ cycleClosedAt: null,
     source: "noclaim",
     set: listing.set,
     market: "gameflip",
     status: "listed",
     loginLower: login,
-  }).lean();
+  }).sort({ _id: -1 }).lean();
   if (!ledger) return { ok: false, why: "no listed ledger" };
   let sellable = null;
   try {

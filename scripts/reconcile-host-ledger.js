@@ -348,7 +348,7 @@ async function main() {
   // poolAccountId, it carries no ClientSecret).
   const logins = [...new Set(rows.map((r) => String(r.login || "").toLowerCase()).filter(Boolean))];
   const ua = logins.length
-    ? await UnclaimedAccount.find({ loginLower: { $in: logins } }).select("loginLower status botId container soldAt").lean()
+    ? await UnclaimedAccount.find({ cycleClosedAt: null, loginLower: { $in: logins } }).select("loginLower status botId container soldAt").lean()
     : [];
   const uaBy = new Map(ua.map((u) => [u.loginLower, u]));
 

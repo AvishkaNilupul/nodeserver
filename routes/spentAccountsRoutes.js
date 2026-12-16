@@ -1,3 +1,4 @@
+const { closeRecycledCycles } = require("../utils/noclaimLedgerCycle");
 const express = require("express");
 
 const { requireSuperadmin } = require("../middleware/auth");
@@ -164,7 +165,7 @@ async function loadLiveStock() {
     // A direct account attachment survives until sold, even with no login.
     MarketplaceListing.distinct("accountId", { status: { $ne: "sold" }, accountId: { $gt: "" } }),
     UnclaimedAccount.find(
-      { $or: [
+      { cycleClosedAt: null, $or: [
         { status: { $in: ["listed", "manual"] } },
         // Owner claims switch to sold BEFORE delivery.
         { status: "sold", manualListing: { $gt: "" }, manualDeliveredAt: null },
@@ -524,9 +525,10 @@ async function recycleRow(row, homes) {
   if (!(update.modifiedCount || update.nModified)) {
     return { login, recycled: false, status: "not_eligible", reason: "pool row changed before recycle" };
   }
+  const cycleClosure = await closeRecycledCycles(row._pool);
   await recordPoolUsage(row._pool._id, { event: "recycled", actor: "spent-accounts", note: "recycled — sold games excluded" + (row.manualSold ? ", hand-sold flag cleared" : ""), game: "" });
   await recordAutoFarmEvent({ type: "recycled", count: 1, actor: "spentAccountsTab", reason: "manual recycle" });
-  return { login, recycled: true, status: "recycled", soldGames };
+  return { login, recycled: true, status: "recycled", soldGames, cycleClosure };
 }
 
 // Recycle a spent account handed over by one of the standalone farm engines
@@ -587,6 +589,7 @@ async function recycleFarmSpentRow(row) {
   if (!(update.modifiedCount || update.nModified)) {
     return { login, recycled: false, status: "not_eligible", reason: "pool row changed before recycle" };
   }
+  const cycleClosure = await closeRecycledCycles(row._pool);
   await recordPoolUsage(row._pool._id, {
     event: "recycled",
     actor: "spent-accounts",
@@ -599,7 +602,7 @@ async function recycleFarmSpentRow(row) {
     actor: "spentAccountsTab",
     reason: "manual recycle (farm-spent)",
   });
-  return { login, recycled: true, status: "recycled", soldGames };
+  return { login, recycled: true, status: "recycled", soldGames, cycleClosure };
 }
 
 // Turn whatever the client sent — a login, a pool id, or a mix — into the set
@@ -713,3 +716,6 @@ module.exports.dropRollupPipeline = dropRollupPipeline;
 module.exports.matchRow = matchRow;
 module.exports.publicRow = publicRow;
 module.exports.invalidateListSnapshot = invalidateListSnapshot;
+
+module.exports.recycleRow = recycleRow;
+module.exports.recycleFarmSpentRow = recycleFarmSpentRow;

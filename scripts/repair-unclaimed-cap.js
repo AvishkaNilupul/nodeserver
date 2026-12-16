@@ -43,7 +43,7 @@ async function main() {
     const rows = await MarketplaceListing.find(
       { origin: "unclaimed", status: "active" },
     ).lean();
-    const ledgers = await UnclaimedAccount.find({}, {}).lean();
+    const ledgers = await UnclaimedAccount.find({ cycleClosedAt: null }, {}).lean();
     const msPool = new Set(
       (await AvailableAccount.find({ manualSold: true }, { _id: 1 }).lean()).map((x) => String(x._id)),
     );

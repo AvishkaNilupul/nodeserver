@@ -1,3 +1,4 @@
+const { assertOpenLedger, assertLedgerIdsOpen } = require("./noclaimLedgerCycle");
 // ---------------------------------------------------------------------------
 // No-claim Shop listings — the ONE claim layer
 // (docs/NOCLAIM-SHOP-LISTINGS-CONTRACT.md §3).
@@ -707,7 +708,7 @@ async function commitLedger(c, ctx) {
   // 2. The existing ledger row, compare-and-set on the status it has. Two rows
   // for one login is ambiguous — the other row may be selling this account
   // through a path that never looks at ours — so never guess which one is real.
-  const rows = await UnclaimedAccount.find({
+  const rows = await UnclaimedAccount.find({ cycleClosedAt: null,
     source: "noclaim",
     loginLower: c.loginLower,
   }).lean();
@@ -738,7 +739,7 @@ async function commitLedger(c, ctx) {
   const doc = ctx.market === "z2u"
     ? (await UnclaimedAccount.create([newRow], writeOptions))[0]
     : await UnclaimedAccount.create(newRow);
-  const n = await UnclaimedAccount.countDocuments({
+  const n = await UnclaimedAccount.countDocuments({ cycleClosedAt: null,
     source: "noclaim",
     loginLower: c.loginLower,
   });
@@ -914,6 +915,7 @@ async function claimForSet(set, want, opts = {}) {
       .limit(n)
       .lean();
     for (const row of prior) {
+      await assertOpenLedger(row, "noclaimStock.resume", { fresh: true });
       found++;
       skipLogins.add(str(row.loginLower));
       // An auto-farm account's archive stamps belong to the claim; a first
@@ -1124,6 +1126,7 @@ async function claimForSet(set, want, opts = {}) {
       }
 
       const ledgerId = commit.ledgerId;
+      await assertOpenLedger({ _id: ledgerId }, "noclaimStock.claim", { fresh: true });
       commit = null; // handed out — never undone past this point
       out.push(claimedAccount(ledgerId, { ...cred, login: cred.login || c.login }, c.poolAccountId, c.farm));
       taken.push(c.login);
@@ -1192,9 +1195,11 @@ async function releaseClaim(ledgerIds, { reason = "", listingGone = false } = {}
   const ids = idList(ledgerIds);
   if (!ids.length) return 0;
   const rows = await UnclaimedAccount.find({ _id: { $in: ids }, status: "manual" }).lean();
+  await assertLedgerIdsOpen(ids, "noclaimStock.release");
   const why = str(reason).trim();
   const logins = [];
   for (const l of rows) {
+    await assertOpenLedger(l, "noclaimStock.release", { fresh: true });
     let ok = false;
     // The write only lands on the ledger as it was read — for an auto-farm
     // one, with the park pass where it was: a park that started in between
@@ -1286,6 +1291,7 @@ async function releaseClaim(ledgerIds, { reason = "", listingGone = false } = {}
 async function markSold(ledgerIds, { market = "", priceUsd = 0, reason = "", orderId = "", expectedManualListing = "" } = {}) {
   const ids = idList(ledgerIds);
   if (!ids.length) return 0;
+  await assertLedgerIdsOpen(ids, "noclaimStock.markSold");
   // Dedicated vault reconciliation pins the exact batch owner through the CAS.
   // A release/reclaim between its evidence read and this write cannot sell a
   // different owner's reservation merely because it is also "manual".
@@ -1306,6 +1312,7 @@ async function markSold(ledgerIds, { market = "", priceUsd = 0, reason = "", ord
   const now = new Date();
   let n = 0;
   for (const l of rows) {
+    await assertOpenLedger(l, "noclaimStock.markSold", { fresh: true });
     const fresh = l.status === "manual";
     const mk = m || str(l.soldMarket) || str(l.market);
     const $set = { status: "sold" };
@@ -1353,7 +1360,7 @@ async function spendPending({ limit = 10 } = {}) {
   // fields existed: a missing field satisfies `manualListing: {$ne: ""}` and
   // `manualSpentAt: null`, which on their own would re-spend the auto-lister's
   // whole sales history. `$gt: ""` insists on a real, non-empty listing id.
-  const rows = await UnclaimedAccount.find({
+  const rows = await UnclaimedAccount.find({ cycleClosedAt: null,
     source: "noclaim",
     status: "sold",
     manualListing: { $gt: "" },
@@ -1410,7 +1417,7 @@ async function spendPending({ limit = 10 } = {}) {
 async function ledgerForLogin(login) {
   const l = str(login).trim().toLowerCase();
   if (!l) return null;
-  return (await UnclaimedAccount.findOne({ source: "noclaim", loginLower: l }).lean()) || null;
+  return (await UnclaimedAccount.findOne({ cycleClosedAt: null, source: "noclaim", loginLower: l }).sort({ _id: -1 }).lean()) || null;
 }
 
 module.exports = {
@@ -1446,6 +1453,7 @@ module.exports = {
   stockForSet,
   stockForListing,
   // writes
+  commitLedger,
   claimForSet,
   attachListing,
   releaseClaim,

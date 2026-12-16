@@ -1,3 +1,4 @@
+const { recordSpent } = require("../utils/noclaimSpentHistory");
 // ---------------------------------------------------------------------------
 // Standalone NO-CLAIM FARMING system.
 //
@@ -608,7 +609,7 @@ router.get(
         // unsold" could hand it to a second buyer. A "listed"/"manual" ledger is
         // an account on a listing right now.
         const ledgers = await UnclaimedAccount.find(
-          {
+          { cycleClosedAt: null,
             poolAccountId: { $in: rows.map((r) => String(r._id)) },
             status: { $in: ["sold", "listed", "manual"] },
           },
@@ -1237,7 +1238,7 @@ async function releasePlan(secrets, { personal = false } = {}) {
     { status: 1, claimedNote: 1, claimedAt: 1, manualSold: 1, listed: 1 },
   ).lean();
   const ledgers = await UnclaimedAccount.find(
-    { poolAccountId: { $in: rows.map((r) => String(r._id)) }, status: { $in: ["listed", "manual", "sold"] } },
+    { cycleClosedAt: null, poolAccountId: { $in: rows.map((r) => String(r._id)) }, status: { $in: ["listed", "manual", "sold"] } },
     { poolAccountId: 1, status: 1, soldAt: 1 },
   ).lean();
   const ledgerByPool = new Map(ledgers.map((l) => [String(l.poolAccountId), l]));
@@ -1364,7 +1365,7 @@ async function soldMapForSecrets(secrets) {
   // sale read as unsold. (manualSold is NOT used: it also fences the
   // operator's own personal-bot accounts, which were never sold.)
   const soldLedgers = await UnclaimedAccount.find(
-    { poolAccountId: { $in: pool.map((p) => String(p._id)) }, status: "sold" },
+    { cycleClosedAt: null, poolAccountId: { $in: pool.map((p) => String(p._id)) }, status: "sold" },
     { poolAccountId: 1, market: 1, soldMarket: 1 },
   ).lean();
   const soldByPool = new Map(soldLedgers.map((l) => [String(l.poolAccountId), l]));
@@ -1548,27 +1549,24 @@ router.post("/api/noclaim-farm/spent/remove", requireSuperadmin, async (req, res
       const meta = bySecret.get(u.ClientSecret) || {};
       const s = sold.get(u.ClientSecret) || { sold: false, why: "" };
       const loginLower = String(u.Login || "").toLowerCase();
-      await NoclaimSpentAccount.updateOne(
+      await recordSpent(
         loginLower
           ? { loginLower }
           : { twitchId: String(u.Id || ""), login: u.Login || "" },
         {
-          $set: {
-            login: u.Login || "",
-            loginLower,
-            twitchId: String(u.Id || ""),
-            game,
-            botId: id,
-            container: containerFor(id),
-            sold: !!(s.sold || meta.sold),
-            connected: !!meta.connected,
-            soldWhy: s.why || meta.soldWhy || "",
-            tokenStatus: meta.tokenStatus || "",
-            actor,
-            sweptAt: at,
-          },
+          login: u.Login || "",
+          loginLower,
+          twitchId: String(u.Id || ""),
+          game,
+          botId: id,
+          container: containerFor(id),
+          sold: !!(s.sold || meta.sold),
+          connected: !!meta.connected,
+          soldWhy: s.why || meta.soldWhy || "",
+          tokenStatus: meta.tokenStatus || "",
+          actor,
+          sweptAt: at,
         },
-        { upsert: true },
       );
     }
 

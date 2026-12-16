@@ -1,3 +1,4 @@
+const { backfillPlan } = require("./noclaimLedgerCycle");
 const { noclaimRelistEligibility } = require("./noclaimRelistEligibility");
 
 // Read-only pool eligibility measurement, suitable for an already-connected
@@ -9,7 +10,7 @@ async function countRecycledReuseAllowance(settings = {}) {
   const af = settings.autoFarm || settings;
   const result = {
     chunkA: 0,
-    chunkB: null,
+    chunkB: 0,
     chunkC: null,
     historicalLedgersBlocked: 0,
   };
@@ -43,6 +44,7 @@ async function countRecycledReuseAllowance(settings = {}) {
     ).lean(),
     Ledger.find(
       {
+        cycleClosedAt: null,
         source: "noclaim",
         status: { $in: ["listed", "manual", "sold", "removed"] },
         $or: [
@@ -59,6 +61,7 @@ async function countRecycledReuseAllowance(settings = {}) {
       },
     ).lean(),
   ]);
+  const closable = new Set((await backfillPlan(pool)).map((row) => String(row._id)));
   const bySecret = new Map();
   const byPool = new Map();
   const byLogin = new Map();
@@ -92,9 +95,15 @@ async function countRecycledReuseAllowance(settings = {}) {
       botSales: sales,
       ledgers: rows,
     });
-    if (!eligible.allowed) continue;
-    if (eligible.historicalLedger) {
-      result.historicalLedgersBlocked++;
+    const afterBackfill = noclaimRelistEligibility({
+      pool: p, game, botSales: sales,
+      ledgers: rows.filter((row) => !closable.has(String(row._id))),
+    });
+    if (rows.some((row) => closable.has(String(row._id))) && afterBackfill.allowed && !afterBackfill.historicalLedger) {
+      result.chunkB++;
+    }
+    if (!eligible.allowed || eligible.historicalLedger) {
+      if (eligible.historicalLedger) result.historicalLedgersBlocked++;
       continue;
     }
     // Exactly the old soldMapForSecrets markers, plus its already-ledger set.

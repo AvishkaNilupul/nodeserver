@@ -167,7 +167,7 @@ for (const [name, input, allowed] of cases) {
   });
 }
 
-const lean = (data) => ({ lean: async () => data });
+const lean = (data) => ({ sort() { return this; }, lean: async () => data });
 // Actual engine pass with only IO edges stubbed. No host, marketplace or
 // Twitch operation can escape this fixture. Empty inventory stops at the
 // scan gate; the fallback-game test supplies a deliberately blocked reward.
@@ -176,6 +176,7 @@ function setup(
   toggle,
   { rows = [pool()], bots = [], ledgers = [], inv = {} } = {},
 ) {
+  t.mock.method(require("../models/PoolUsageEvent"), "aggregate", async () => []);
   const reads = [];
   const record = (model, data) => (q, fields) => {
     reads.push([model, q, fields]);
@@ -228,7 +229,7 @@ test("switch defaults off", () =>
 
 for (const toggle of [undefined, false, null, 0, 1, "true"]) {
   test(
-    "off scan keeps legacy read shapes and skips recycled accounts: " + toggle,
+    "off scan keeps legacy read results and skips recycled accounts: " + toggle,
     async (t) => {
       const s = setup(t, toggle);
       const result = await engine.scanAndListPass();
@@ -249,7 +250,7 @@ for (const toggle of [undefined, false, null, 0, 1, "true"]) {
         ],
       );
       assert.deepEqual(s.reads[1].slice(1), [
-        { status: { $in: ["listed", "sold", "removed", "manual"] } },
+        { cycleClosedAt: null, status: { $in: ["listed", "sold", "removed", "manual"] } },
         { loginLower: 1, source: 1 },
       ]);
       assert.deepEqual(s.reads[3].slice(1), [
@@ -337,7 +338,7 @@ test("read-only preview: off does zero Mongo reads", async (t) => {
       }),
       {
         chunkA: 0,
-        chunkB: null,
+        chunkB: 0,
         chunkC: null,
         historicalLedgersBlocked: 0,
       },
@@ -378,7 +379,7 @@ test("read-only preview counts newly allowed pool rows and reports the B hold", 
     }),
     {
       chunkA: 1,
-      chunkB: null,
+      chunkB: 0,
       chunkC: null,
       historicalLedgersBlocked: 1,
     },

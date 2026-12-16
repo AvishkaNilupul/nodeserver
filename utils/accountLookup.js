@@ -158,6 +158,8 @@ async function lookupAccountByUsername(username, opts = {}) {
           : undefined,
         meta: {
           status: r.status || "",
+          cycle: r.cycleClosedAt != null ? "history" : "current",
+          cycleClosedAt: r.cycleClosedAt || null,
           uniqueId: r.uniqueId || "",
           hasPassword: !!r.hasPassword,
           soldGames: r.soldGames || [],
@@ -179,7 +181,7 @@ async function lookupAccountByUsername(username, opts = {}) {
     for (const r of rows) {
       let clientToken = "";
       let credentials;
-      if (r.poolAccountId) {
+      if (r.poolAccountId && r.cycleClosedAt == null) {
         try {
           const pool = await AvailableAccount.findById(r.poolAccountId).lean();
           if (pool) {
