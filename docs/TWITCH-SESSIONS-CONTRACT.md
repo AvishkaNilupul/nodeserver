@@ -67,10 +67,26 @@ original hold fields, and clears local Twitch cookies. Interrupted jobs remain
 held and visible, with manual close/release after three minutes. A restart cannot
 hand the same credential payload out a second time.
 
-NordVPN's separately installed extension controls browser egress. Its connection
-UI is verified for Japan → United States. It exposes no external rotation API:
-location changes are manual. The server reports the connection's observed peer IP; forwarded request-body IPs cannot override it. The companion verifies a different exit IP before
-the next account, and the same exit at capture start/end. This is an IP checkpoint,
-not proof of VPN-provider identity. Raw IPs are transient; retained hashes support
-the checkpoint without storing an IP history. The server itself never changes
-its network route. No automatic country-switching claim is made.
+NordVPN controls browser egress in this profile. Manual mode preserves the
+operator-switch/IP-checkpoint workflow. Automatic mode requires a private local
+Nord build produced by `tools/nord-capture-bridge/build.py`. The builder verifies
+the official CRX3 developer signature, extension ID, version and original worker
+hash before injecting a companion-ID-only status/country bridge. It preserves
+Nord's authentication and connection implementation; no Nord credentials leave
+the extension. The vendor package is never committed or served by this project.
+
+Automatic mode requires a confirmed rotation before the first login and each
+subsequent login. A device-level atomic slot serializes rotation and account
+handoff. Rotation commands have unique attempt IDs and are issued once; uncertain
+or timed-out attempts pause the queue rather than replaying a connection command.
+The dashboard can request a rotation with the login queue paused. Country choices
+are bounded to CA, FR, DE, JP, NL, SG, GB and US; configuration changes require a
+paused queue with no active capture or rotation.
+
+The companion checks connected country plus two stable, changed exit reads. The
+server independently records its observed peer IP when issuing and completing
+rotation; request-body/forwarded IP claims cannot override it. Account credentials
+are withheld unless this proof still matches the current peer and country.
+Capture still requires the same exit at start/end. Provider identity and location
+are reported by Nord; the changed exit is independently verified. Raw IPs are
+transient; only hashes are retained. The server's network route never changes.

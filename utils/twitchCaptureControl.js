@@ -10,6 +10,8 @@ const {
 } = require("./twitchSessionVault");
 const { custody } = require("./twitchReuseCustody");
 const { errorCode } = require("./twitchReuseLab");
+const VPN_COUNTRIES = ["CA", "FR", "DE", "JP", "NL", "SG", "GB", "US"];
+const noRotation = { $nin: ["pending", "issued"] };
 function jobView(row) {
   return Object.fromEntries(
     [
@@ -63,6 +65,19 @@ function createCaptureControl({
         exitChanged: d.exitChanged,
         lastCaptureAt: d.lastCaptureAt,
         version: d.version,
+        vpnMode: d.vpnMode || "manual",
+        vpnCountries: d.vpnCountries?.length ? d.vpnCountries : ["JP", "US"],
+        vpnReady: d.vpnReady === true,
+        vpnCountry: d.vpnCountry,
+        rotation: {
+          id: d.rotationId,
+          countryCode: d.rotationCountry,
+          state: d.rotationState,
+          requestedAt: d.rotationRequestedAt,
+          startedAt: d.rotationStartedAt,
+          finishedAt: d.rotationFinishedAt,
+          reason: d.rotationReason,
+        },
       },
       jobs: (await Jobs.find().sort({ createdAt: -1 }).limit(50).lean()).map(
         jobView,
@@ -108,6 +123,137 @@ function createCaptureControl({
       { $set: { paused, status: paused ? "paused" : "ready" } },
     );
     return status();
+  }
+  async function setVpn(body) {
+    check(
+      ["manual", "automatic"].includes(body?.mode),
+      "invalid_vpn_mode",
+      400,
+    );
+    check(
+      Array.isArray(body.countries) &&
+        body.countries.length >= 2 &&
+        body.countries.length <= 8 &&
+        new Set(body.countries).size === body.countries.length &&
+        body.countries.every((c) => VPN_COUNTRIES.includes(c)),
+      "invalid_vpn_countries",
+      400,
+    );
+    const saved = await Devices.updateOne(
+      {
+        _id: "primary",
+        paused: true,
+        currentJobId: null,
+        rotationState: noRotation,
+      },
+      {
+        $set: { vpnMode: body.mode, vpnCountries: body.countries },
+        $unset: { vpnVerifiedExitHash: "", vpnVerifiedCountry: "" },
+      },
+    );
+    check(saved.matchedCount === 1, "pause_before_vpn_change");
+    return status();
+  }
+  async function requestRotation(d, automatic = false) {
+    check(
+      d.vpnReady === true && VPN_COUNTRIES.includes(d.vpnCountry),
+      "nord_bridge_not_ready",
+    );
+    const countries = d.vpnCountries?.length ? d.vpnCountries : ["JP", "US"];
+    const index = countries.indexOf(d.vpnCountry);
+    const countryCode = countries[(index + 1) % countries.length];
+    const id = crypto.randomBytes(16).toString("hex");
+    const saved = await Devices.updateOne(
+      {
+        _id: "primary",
+        currentJobId: null,
+        rotationState: noRotation,
+        vpnCountry: d.vpnCountry,
+        vpnReady: true,
+        ...(automatic
+          ? { paused: false, vpnMode: "automatic", vpnCountries: countries }
+          : {}),
+      },
+      {
+        $set: {
+          rotationId: id,
+          rotationCountry: countryCode,
+          rotationState: "pending",
+          rotationRequestedAt: now(),
+          status: "rotating_vpn",
+        },
+        $unset: {
+          rotationReason: "",
+          rotationStartedAt: "",
+          rotationFinishedAt: "",
+          vpnVerifiedExitHash: "",
+          vpnVerifiedCountry: "",
+        },
+      },
+    );
+    check(saved.modifiedCount === 1, "vpn_rotation_or_capture_running");
+    return id;
+  }
+  async function rotateNow() {
+    check(
+      !(await Jobs.exists({ active: true, state: { $ne: "queued" } })),
+      "capture_running",
+    );
+    const d = await Devices.findById("primary").lean();
+    check(d.lastSeenAt && now() - d.lastSeenAt < 45000, "companion_offline");
+    await requestRotation(d);
+    return status();
+  }
+  async function rotationResult(body) {
+    check(
+      body && /^[a-f0-9]{32}$/.test(body.id || ""),
+      "invalid_rotation_id",
+      400,
+    );
+    const d = await Devices.findById("primary")
+      .select("+rotationExitHash")
+      .lean();
+    check(d.rotationId === body.id, "vpn_rotation_changed");
+    if (["complete", "failed"].includes(d.rotationState))
+      return { recorded: true, verified: d.rotationState === "complete" };
+    check(
+      d.rotationState === "issued" && !d.currentJobId,
+      "vpn_rotation_not_issued",
+    );
+    const good =
+      body.ok === true &&
+      net.isIP(body.exitIp) &&
+      body.countryCode === d.rotationCountry &&
+      fingerprint(body.exitIp) !== d.rotationExitHash;
+    const set = {
+      rotationState: good ? "complete" : "failed",
+      rotationFinishedAt: now(),
+      status: good ? "vpn_ready" : "vpn_failed",
+    };
+    if (good)
+      Object.assign(set, {
+        vpnVerifiedExitHash: fingerprint(body.exitIp),
+        vpnVerifiedCountry: d.rotationCountry,
+        vpnCountry: d.rotationCountry,
+        vpnReady: true,
+      });
+    else
+      Object.assign(set, {
+        paused: true,
+        rotationReason: "vpn_rotation_unverified",
+        vpnReady: false,
+      });
+    const saved = await Devices.updateOne(
+      {
+        _id: "primary",
+        rotationId: body.id,
+        rotationState: "issued",
+        currentJobId: null,
+      },
+      { $set: set },
+    );
+    check(saved.modifiedCount === 1, "vpn_rotation_changed");
+    return { recorded: true, verified: good };
   }
   async function enqueue(logins) {
     check(
@@ -249,9 +395,19 @@ function createCaptureControl({
   }
   async function poll(body) {
     check(body && net.isIP(body.exitIp), "exit_ip_required", 400);
-    let d = await Devices.findById("primary").select("+lastExitHash").lean();
+    let d = await Devices.findById("primary")
+      .select("+lastExitHash +vpnVerifiedExitHash")
+      .lean();
     const exitHash = fingerprint(body.exitIp);
     const changed = !d.lastExitHash || exitHash !== d.lastExitHash;
+    const vpnReady =
+      body.nord?.connected === true &&
+      body.nord?.connecting !== true &&
+      body.nord?.busy !== true &&
+      VPN_COUNTRIES.includes(body.nord?.countryCode);
+    const vpnCountry = VPN_COUNTRIES.includes(body.nord?.countryCode)
+      ? body.nord.countryCode
+      : "";
     await Devices.updateOne(
       { _id: "primary" },
       {
@@ -259,9 +415,60 @@ function createCaptureControl({
           lastSeenAt: now(),
           version: String(body.version || "").slice(0, 30),
           exitChanged: changed,
+          vpnReady,
+          vpnCountry,
         },
       },
     );
+    Object.assign(d, { vpnReady, vpnCountry });
+    // A pending rotation is explicit work, even while the login queue is paused.
+    if (["pending", "issued"].includes(d.rotationState)) {
+      if (d.currentJobId) return { command: "wait_active" };
+      if (now() - (d.rotationStartedAt || d.rotationRequestedAt) > 120000) {
+        await Devices.updateOne(
+          {
+            _id: "primary",
+            rotationId: d.rotationId,
+            rotationState: d.rotationState,
+          },
+          {
+            $set: {
+              paused: true,
+              rotationState: "failed",
+              rotationReason: "vpn_rotation_timeout",
+              rotationFinishedAt: now(),
+              status: "vpn_failed",
+            },
+          },
+        );
+        return { command: "paused", error: "vpn_rotation_timeout" };
+      }
+      if (d.rotationState === "issued") {
+        return { command: "wait_vpn" };
+      }
+      if (!vpnReady) return { command: "bridge_required" };
+      const issued = await Devices.updateOne(
+        {
+          _id: "primary",
+          rotationId: d.rotationId,
+          rotationState: "pending",
+          currentJobId: null,
+        },
+        {
+          $set: {
+            rotationState: "issued",
+            rotationStartedAt: now(),
+            rotationExitHash: exitHash,
+          },
+        },
+      );
+      return issued.modifiedCount
+        ? {
+            command: "rotate_vpn",
+            rotation: { id: d.rotationId, countryCode: d.rotationCountry },
+          }
+        : { command: "wait_vpn" };
+    }
     if (d.paused) return { command: "paused" };
     let j = d.currentJobId
       ? await Jobs.findById(d.currentJobId)
@@ -287,6 +494,27 @@ function createCaptureControl({
       await Devices.updateOne({ _id: "primary" }, { $set: { status: "idle" } });
       return { command: "idle" };
     }
+    if (d.vpnMode === "automatic") {
+      if (!vpnReady) {
+        await Devices.updateOne(
+          { _id: "primary" },
+          { $set: { status: "nord_bridge_required" } },
+        );
+        return { command: "bridge_required" };
+      }
+      if (
+        !changed ||
+        d.vpnVerifiedExitHash !== exitHash ||
+        d.vpnVerifiedCountry !== vpnCountry
+      ) {
+        try {
+          await requestRotation(d, true);
+        } catch (e) {
+          if (e.message !== "vpn_rotation_or_capture_running") throw e;
+        }
+        return { command: "wait_vpn" };
+      }
+    }
     if (!changed) {
       await Devices.updateOne(
         { _id: "primary" },
@@ -296,7 +524,21 @@ function createCaptureControl({
     }
     if (!d.currentJobId) {
       const reserved = await Devices.updateOne(
-        { _id: "primary", paused: false, currentJobId: null },
+        {
+          _id: "primary",
+          paused: false,
+          currentJobId: null,
+          rotationState: noRotation,
+          vpnMode: d.vpnMode || { $in: [null, "manual"] },
+          ...(d.vpnMode === "automatic"
+            ? {
+                vpnReady: true,
+                vpnCountry,
+                vpnVerifiedExitHash: exitHash,
+                vpnVerifiedCountry: vpnCountry,
+              }
+            : {}),
+        },
         { $set: { currentJobId: j._id } },
       );
       if (!reserved.modifiedCount) return { command: "wait_active" };
@@ -383,6 +625,8 @@ function createCaptureControl({
           userId: j.userId,
           password,
           nonce,
+          vpnRequired: d.vpnMode === "automatic",
+          vpnCountry: d.vpnMode === "automatic" ? vpnCountry : undefined,
         },
       };
     } catch (e) {
@@ -502,6 +746,9 @@ function createCaptureControl({
     pair,
     auth,
     setPaused,
+    setVpn,
+    rotateNow,
+    rotationResult,
     enqueue,
     close,
     poll,

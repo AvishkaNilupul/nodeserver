@@ -21,6 +21,10 @@ test.before(async () => {
       last = body;
       return { saved: true };
     },
+    rotationResult: async (body) => {
+      last = body;
+      return { recorded: true };
+    },
     status: async () => ({ device: { paused: true } }),
   }));
   const app = express();
@@ -45,7 +49,11 @@ test("authenticated IP checkpoint reports the observed peer", async () => {
   assert.equal((await r.json()).ip, "127.0.0.1");
 });
 test("request-body and untrusted forwarded IPs cannot spoof the checkpoint", async () => {
-  for (const path of ["/agent/poll", "/agent/jobs/123/capture"]) {
+  for (const path of [
+    "/agent/poll",
+    "/agent/jobs/123/capture",
+    "/agent/vpn/result",
+  ]) {
     await fetch(url + path, {
       method: "POST",
       headers: {

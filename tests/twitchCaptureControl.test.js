@@ -253,3 +253,118 @@ test("active unlink tests block capture queueing", async () => {
   assert.equal(r.results[0].success, false);
   assert.equal(r.results[0].error, "active_unlink_test");
 });
+const nordInput = (ip, countryCode = "US") => ({
+  ...input(ip),
+  nord: { connected: true, countryCode },
+});
+test("automatic mode never hands out credentials without a connected bridge", async () => {
+  await control.setVpn({ mode: "automatic", countries: ["JP", "US"] });
+  const r = await queued();
+  assert.equal(r.command, "bridge_required");
+  assert.equal((await Jobs.findOne().lean()).state, "queued");
+  assert.equal(
+    (await db.collection("availableaccounts").findOne({ _id: pool._id }))
+      .status,
+    "available",
+  );
+});
+test("automatic mode issues one rotation and releases credentials only after changed-IP confirmation", async () => {
+  await control.setVpn({ mode: "automatic", countries: ["JP", "US"] });
+  await control.enqueue(["fixture"]);
+  await control.setPaused(false);
+  assert.equal((await control.poll(nordInput(first))).command, "wait_vpn");
+  const polls = await Promise.all([
+    control.poll(nordInput(first)),
+    control.poll(nordInput(first)),
+  ]);
+  assert.equal(polls.filter((r) => r.command === "rotate_vpn").length, 1);
+  const rotation = polls.find((r) => r.command === "rotate_vpn").rotation;
+  assert.equal(rotation.countryCode, "JP");
+  assert.equal(
+    (await control.poll(nordInput(second, "JP"))).command,
+    "wait_vpn",
+  );
+  assert.equal(
+    (
+      await control.rotationResult({
+        id: rotation.id,
+        ok: true,
+        exitIp: second,
+        countryCode: "JP",
+      })
+    ).verified,
+    true,
+  );
+  const login = await control.poll(nordInput(second, "JP"));
+  assert.equal(login.command, "login");
+  assert.equal(login.job.vpnRequired, true);
+  noSecrets(await control.status());
+});
+test("Rotate now works while paused and does not start queued accounts", async () => {
+  await control.enqueue(["fixture"]);
+  await control.poll(nordInput(first));
+  await control.rotateNow();
+  const r = await control.poll(nordInput(first));
+  assert.equal(r.command, "rotate_vpn");
+  await control.rotationResult({
+    id: r.rotation.id,
+    ok: true,
+    exitIp: second,
+    countryCode: "JP",
+  });
+  assert.equal((await control.poll(nordInput(second, "JP"))).command, "paused");
+  assert.equal((await Jobs.findOne().lean()).state, "queued");
+  assert.equal((await control.status()).device.paused, true);
+});
+test("unchanged exit or wrong country fails rotation and pauses the queue", async () => {
+  await control.poll(nordInput(first));
+  await control.rotateNow();
+  const r = await control.poll(nordInput(first));
+  assert.equal(
+    (
+      await control.rotationResult({
+        id: r.rotation.id,
+        ok: true,
+        exitIp: first,
+        countryCode: "JP",
+      })
+    ).verified,
+    false,
+  );
+  const d = (await control.status()).device;
+  assert.equal(d.rotation.state, "failed");
+  assert.equal(d.paused, true);
+  assert.equal((await control.poll(nordInput(first))).command, "paused");
+});
+test("uncertain rotations expire without reissuing a country switch", async () => {
+  await control.poll(nordInput(first));
+  await control.rotateNow();
+  const r = await control.poll(nordInput(first));
+  assert.equal(r.command, "rotate_vpn");
+  clock = new Date(clock.getTime() + 121000);
+  const timed = await control.poll(nordInput(second, "JP"));
+  assert.equal(timed.error, "vpn_rotation_timeout");
+  assert.equal((await control.poll(nordInput(second, "JP"))).command, "paused");
+});
+test("rotation and configuration cannot run during an account login", async () => {
+  await control.poll(nordInput(first));
+  await queued();
+  await assert.rejects(control.rotateNow(), /capture_running/);
+  await assert.rejects(
+    control.setVpn({ mode: "automatic", countries: ["JP", "US"] }),
+    /pause_before_vpn_change/,
+  );
+});
+test("VPN configuration accepts bounded distinct countries only while paused", async () => {
+  for (const countries of [["JP"], ["JP", "JP"], ["JP", "XX"], "JP,US"])
+    await assert.rejects(
+      control.setVpn({ mode: "automatic", countries }),
+      /invalid_vpn_countries/,
+    );
+  await control.setVpn({ mode: "automatic", countries: ["SG", "JP", "US"] });
+  assert.deepEqual((await control.status()).device.vpnCountries, [
+    "SG",
+    "JP",
+    "US",
+  ]);
+});

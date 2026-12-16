@@ -158,10 +158,35 @@
               ><button id="pauseCapture">Pause after current</button
               ><button id="refreshCapture">Refresh</button>
             </div>
+            <h3>NordVPN rotation</h3>
+            <div id="captureVpn" class="session">Checking VPN…</div>
+            <form id="vpnForm">
+              <label
+                >Mode<select id="vpnMode">
+                  <option value="manual">Manual location change</option>
+                  <option value="automatic">Automatic country rotation</option>
+                </select></label
+              >
+              <label
+                >Country order<input
+                  id="vpnCountries"
+                  value="JP, US"
+                  autocomplete="off"
+                  spellcheck="false"
+              /></label>
+              <p class="fine">
+                Choose two or more: CA, FR, DE, JP, NL, SG, GB, US. Pause the
+                queue before changing settings.
+              </p>
+              <div class="actions">
+                <button type="submit">Save VPN settings</button
+                ><button id="rotateVpn" type="button">Rotate VPN now</button>
+              </div>
+            </form>
             <p class="fine">
-              Between captures, choose another country or server in NordVPN. The
-              extractor waits until the browser exit IP changes. The first
-              capture can use its current connection.
+              Automatic mode uses the local Nord bridge. Each login requires a
+              connected country and a verified changed exit IP. “Rotate VPN now”
+              also works with the queue paused; it never starts a login.
             </p>
             <details>
               <summary>Set up browser companion</summary>

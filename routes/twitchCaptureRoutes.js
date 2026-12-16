@@ -53,6 +53,14 @@ function makeRouters(provider = getCaptureControl) {
     respond((c, r) => c.setPaused(r.body.paused)),
   );
   admin.post(
+    "/api/twitch-capture/vpn",
+    respond((c, r) => c.setVpn(r.body)),
+  );
+  admin.post(
+    "/api/twitch-capture/vpn/rotate",
+    respond((c) => c.rotateNow()),
+  );
+  admin.post(
     "/api/twitch-capture/queue",
     respond((c, r) => c.enqueue(r.body.logins)),
   );
@@ -80,6 +88,10 @@ function makeRouters(provider = getCaptureControl) {
   agent.post(
     "/poll",
     respond((c, r) => c.poll({ ...r.body, exitIp: peerIp(r) })),
+  );
+  agent.post(
+    "/vpn/result",
+    respond((c, r) => c.rotationResult({ ...r.body, exitIp: peerIp(r) })),
   );
   agent.post(
     "/jobs/:id/capture",

@@ -2,7 +2,12 @@
 const status = document.getElementById("status");
 async function update() {
   const d = await chrome.runtime.sendMessage({ type: "status" });
-  status.textContent = d.status;
+  status.textContent =
+    d.status +
+    "\n" +
+    (d.nord?.connected
+      ? "Nord bridge: " + d.nord.countryCode
+      : "Nord bridge unavailable or disconnected.");
 }
 document.getElementById("pair").onclick = async () => {
   const input = document.getElementById("key");

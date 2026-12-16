@@ -404,6 +404,7 @@
   const captureApi = (path = "", body) =>
     api(path, body, undefined, "/api/twitch-capture");
   let pairingKey = "";
+  let vpnSettingsLoaded = false;
   async function captureLoad() {
     const data = await captureApi(),
       device = data.device;
@@ -421,6 +422,33 @@
         "meta",
       ),
     );
+    const rotation = device.rotation || {};
+    $("captureVpn").replaceChildren(
+      element(
+        "div",
+        `${device.vpnMode === "automatic" ? "Automatic" : "Manual"} · ${device.vpnReady ? "Nord connected: " + device.vpnCountry : "Nord bridge not ready"}`,
+        device.vpnReady ? "ok" : "warn",
+      ),
+      element(
+        "div",
+        rotation.state
+          ? `Rotation ${human(rotation.state)} → ${rotation.countryCode}\n${date(rotation.finishedAt || rotation.startedAt || rotation.requestedAt)}${rotation.reason ? " · " + human(rotation.reason) : ""}`
+          : "No rotation requested.",
+        "meta",
+      ),
+    );
+    if (!vpnSettingsLoaded) {
+      $("vpnMode").value = device.vpnMode || "manual";
+      $("vpnCountries").value = (device.vpnCountries || ["JP", "US"]).join(
+        ", ",
+      );
+      vpnSettingsLoaded = true;
+    }
+    $("rotateVpn").disabled =
+      !device.online ||
+      !device.vpnReady ||
+      !!device.currentJobId ||
+      ["pending", "issued"].includes(rotation.state);
     const jobs = $("captureJobs");
     jobs.replaceChildren();
     if (!data.jobs.length)
@@ -455,6 +483,29 @@
     work(captureLoad);
   };
   $("refreshCapture").onclick = () => work(captureLoad);
+  $("vpnForm").onsubmit = (e) => {
+    e.preventDefault();
+    work(async () => {
+      await captureApi("/vpn", {
+        mode: $("vpnMode").value,
+        countries: $("vpnCountries")
+          .value.toUpperCase()
+          .split(/[\s,]+/)
+          .filter(Boolean),
+      });
+      message("VPN settings saved.");
+      vpnSettingsLoaded = false;
+      await captureLoad();
+    });
+  };
+  $("rotateVpn").onclick = () =>
+    work(async () => {
+      await captureApi("/vpn/rotate", {});
+      message(
+        "VPN rotation requested. The login queue keeps its current pause state.",
+      );
+      await captureLoad();
+    });
   $("startCapture").onclick = () =>
     work(async () => {
       await captureApi("/pause", { paused: false });

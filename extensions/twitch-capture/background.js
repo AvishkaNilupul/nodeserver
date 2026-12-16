@@ -1,6 +1,9 @@
 "use strict";
+if (typeof importScripts === "function") importScripts("nord.js");
 const SERVER = "https://redeemhub.lets.game";
 let heartbeatBusy = false;
+let rotationActive = false;
+let lastNordStatus = null;
 let running = false,
   active = null,
   lastStatus = "Pair the companion from the Twitch dashboard.";
@@ -27,6 +30,60 @@ async function exitIp() {
   if (typeof data.ip !== "string" || !/[.:]/.test(data.ip))
     throw new Error("ip_check_unavailable");
   return data.ip;
+}
+async function nordStatus() {
+  try {
+    lastNordStatus = await NordBridge.status();
+  } catch {
+    lastNordStatus = null;
+  }
+  return lastNordStatus;
+}
+async function rotateVpn(rotation, initialIp) {
+  rotationActive = true;
+  lastStatus = "Switching NordVPN to " + rotation.countryCode + "…";
+  try {
+    const previous = (await chrome.storage.session.get("rotation")).rotation;
+    if (previous?.id === rotation.id) throw new Error("rotation_needs_review");
+    await chrome.storage.session.set({
+      rotation: { id: rotation.id, countryCode: rotation.countryCode },
+    });
+    await NordBridge.connect(rotation.countryCode, rotation.id);
+    let verified = false;
+    for (let i = 0; i < 20; i++) {
+      const nord = await NordBridge.status();
+      const ip = await exitIp();
+      if (
+        nord.connected &&
+        !nord.connecting &&
+        nord.countryCode === rotation.countryCode &&
+        ip !== initialIp
+      ) {
+        await wait(1500);
+        if ((await exitIp()) === ip) {
+          verified = true;
+          break;
+        }
+      }
+      await wait(1500);
+    }
+    if (!verified) throw new Error("rotation_exit_unverified");
+    const result = await api("/vpn/result", {
+      id: rotation.id,
+      ok: true,
+      countryCode: rotation.countryCode,
+    });
+    if (!result.verified) throw new Error("rotation_exit_unverified");
+    lastStatus =
+      "NordVPN " + rotation.countryCode + " · changed exit verified.";
+  } catch {
+    lastStatus = "VPN rotation needs review. No new login started.";
+    try {
+      await api("/vpn/result", { id: rotation.id, ok: false });
+    } catch {}
+  } finally {
+    rotationActive = false;
+  }
 }
 async function cookies() {
   return (await chrome.cookies.getAll({ domain: "twitch.tv" })).filter((c) =>
@@ -73,6 +130,17 @@ async function capture(job, initialIp) {
   lastStatus = "Signing in: " + job.login;
   let tab;
   try {
+    if (job.vpnRequired) {
+      const nord = await nordStatus();
+      if (
+        !nord?.connected ||
+        nord.connecting ||
+        nord.busy ||
+        nord.countryCode !== job.vpnCountry ||
+        (await exitIp()) !== initialIp
+      )
+        throw new Error("capture_vpn_not_ready");
+    }
     await clearCookies();
     tab = await chrome.tabs.create({
       url: "https://www.twitch.tv/login",
@@ -120,7 +188,7 @@ async function capture(job, initialIp) {
       result.login +
       " · " +
       result.cookieCount +
-      " cookies. Change NordVPN location for the next account.";
+      " cookies. Ready for the next VPN checkpoint.";
   } catch (e) {
     const reason = [
       "login_challenge",
@@ -150,13 +218,14 @@ async function capture(job, initialIp) {
 }
 async function tick() {
   if (running) {
-    if (active && !heartbeatBusy) {
+    if ((active || rotationActive) && !heartbeatBusy) {
       heartbeatBusy = true;
       try {
         const ip = await exitIp();
         await api("/poll", {
           exitIp: ip,
           version: chrome.runtime.getManifest().version,
+          nord: await nordStatus(),
         });
       } catch {
         /* The capture's main request owns its error handling. */
@@ -174,8 +243,10 @@ async function tick() {
     const d = await api("/poll", {
       exitIp: ip,
       version: chrome.runtime.getManifest().version,
+      nord: await nordStatus(),
     });
     if (d.command === "login") await capture(d.job, ip);
+    else if (d.command === "rotate_vpn") await rotateVpn(d.rotation, ip);
     else
       lastStatus =
         {
@@ -185,6 +256,9 @@ async function tick() {
             "Waiting: change location in NordVPN. The next login needs a different exit IP.",
           wait_active:
             "A capture is in progress or needs review. Check the dashboard.",
+          wait_vpn: "Waiting for VPN rotation verification.",
+          bridge_required:
+            "Nord bridge unavailable or disconnected. No new login started.",
         }[d.command] || "Ready";
   } catch (e) {
     lastStatus =
@@ -207,7 +281,12 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
   }
   if (sender.tab) return;
   if (message.type === "status") {
-    respond({ status: lastStatus, running, active: !!active });
+    respond({
+      status: lastStatus,
+      running,
+      active: !!active,
+      nord: lastNordStatus,
+    });
     return;
   }
   if (message.type === "pair") {

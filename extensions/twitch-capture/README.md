@@ -11,11 +11,18 @@ and encrypts the resulting jar on the server, and clears Twitch browser cookies.
 CAPTCHA/email challenges stop the queue for operator review. No automatic challenge
 solving, publisher disconnect, farm-token replacement, or marketplace action occurs.
 
-NordVPN's separately installed extension controls browser egress. Select a new
-country/server there between captures. This companion checks the browser exit
-through the authenticated server endpoint and refuses the next login until it changes. Country switching is
-manual: Nord's extension has no external connection API. Raw exit IPs are used only
-in memory; the server retains hashes for the checkpoint, not an IP history.
+NordVPN controls this browser profile's egress. Manual mode waits for an operator
+to change location. Automatic mode requires the version-pinned local Nord bridge
+in `tools/nord-capture-bridge`; the official store build does not expose the
+connection API. Only this companion's extension ID may call the bridge. Nord's
+credentials remain inside Nord's extension.
+
+Choose automatic mode and a country order in the dashboard while the queue is
+paused. “Rotate VPN now” tests a switch without starting a login. The server sends
+one rotation command, verifies a changed server-observed exit, and permits account
+credentials only on the verified country/exit. An uncertain rotation pauses the
+queue without retrying. Automatic mode also verifies a rotation before the first
+login. Raw exit IPs are transient; the server retains only hashes.
 
 A crashed/ambiguous capture remains visible in the dashboard. After three minutes
 an operator can close it and release only its exact hold. Disconnect tests remain
