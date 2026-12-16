@@ -623,3 +623,65 @@ test("cleanup failure cannot publish a skippable outcome", async () => {
   assert.equal(f.saved.halt.reason, "cookie_cleanup_failed");
   assert.ok(f.saved.active);
 });
+
+test("local disconnect completes before browser cleanup and slot completion", async () => {
+  const f = await captureFaultFixture();
+  const original = f.context.fetch;
+  f.context.fetch = async (url, options) => {
+    if (url.endsWith("/capture")) {
+      f.events.push("save");
+      return {
+        ok: true,
+        json: async () => ({
+          success: true,
+          localDisconnect: true,
+          login: "fixture",
+          cookieCount: 12,
+        }),
+      };
+    }
+    if (url.endsWith("/local/finish")) {
+      f.events.push("finish");
+      return {
+        ok: true,
+        json: async () => ({ success: true, finished: true }),
+      };
+    }
+    return original(url, options);
+  };
+  f.context.disconnectOnMac = async () => f.events.push("disconnect_verified");
+  await vm.runInContext(captureCall, f.context);
+  assert.ok(f.events.indexOf("save") < f.events.indexOf("disconnect_verified"));
+  assert.ok(
+    f.events.indexOf("disconnect_verified") < f.events.indexOf("close:42"),
+  );
+  assert.ok(f.events.indexOf("close:42") < f.events.lastIndexOf("clear"));
+  assert.ok(f.events.lastIndexOf("clear") < f.events.indexOf("finish"));
+});
+test("an uncertain local disconnect stops dispatch after cleanup and never finishes the slot", async () => {
+  const f = await captureFaultFixture();
+  const original = f.context.fetch;
+  f.context.fetch = async (url, options) => {
+    if (url.endsWith("/capture"))
+      return {
+        ok: true,
+        json: async () => ({
+          success: true,
+          localDisconnect: true,
+          login: "fixture",
+          cookieCount: 12,
+        }),
+      };
+    return original(url, options);
+  };
+  f.context.disconnectOnMac = async () => {
+    throw Error("uncertain");
+  };
+  await vm.runInContext(captureCall, f.context);
+  assert.ok(f.events.includes("close:42"));
+  assert.equal(f.requests.filter((x) => x.url.endsWith("/stop")).length, 1);
+  assert.equal(
+    f.requests.filter((x) => x.url.endsWith("/local/finish")).length,
+    0,
+  );
+});

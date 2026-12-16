@@ -1,5 +1,6 @@
 "use strict";
-if (typeof importScripts === "function") importScripts("nord.js");
+if (typeof importScripts === "function")
+  importScripts("nord.js", "connections.js", "local-disconnect.js");
 const SERVER = "https://redeemhub.lets.game";
 let heartbeatBusy = false;
 let rotationActive = false;
@@ -62,7 +63,7 @@ async function withDeadline(operation, reason, ms = 8000) {
     clearTimeout(timer);
   }
 }
-async function stopLocal(reason, id) {
+async function stopLocal(reason, id, detail) {
   localStop = { reason, id, notified: localStop?.notified === true };
   lastStatus =
     "Stopped locally: " +
@@ -72,7 +73,12 @@ async function stopLocal(reason, id) {
   if (!localStop.notified) {
     localStop.notified = true;
     try {
-      await api("/stop", { reason }, "POST", 10000);
+      await api(
+        "/stop",
+        { reason, ...(detail ? { detail } : {}) },
+        "POST",
+        10000,
+      );
     } catch {}
   }
   try {
@@ -347,7 +353,9 @@ async function capture(job, initialIp) {
   lastStatus = "Signing in: " + job.login;
   let tab,
     saveAttempted = false,
-    failureReason = null;
+    failureReason = null,
+    localFlow = false,
+    localDone = false;
   try {
     await withDeadline(
       chrome.storage.session.set({
@@ -432,14 +440,32 @@ async function capture(job, initialIp) {
       "POST",
       60000,
     );
+    if (result.localDisconnect) {
+      localFlow = true;
+      const token = captured.find((c) => c.name === "auth-token")?.value;
+      if (!token) throw new Error("auth_cookie_required");
+      await disconnectOnMac(job, initialIp, tab.id, token);
+      localDone = true;
+    }
     captured = null;
-    lastStatus =
-      "Saved " +
-      result.login +
-      " · " +
-      result.cookieCount +
-      " cookies. Ready for the next VPN checkpoint.";
+    if (!localFlow)
+      lastStatus =
+        "Saved " +
+        result.login +
+        " · " +
+        result.cookieCount +
+        " cookies. Ready for the next VPN checkpoint.";
   } catch (e) {
+    if (localFlow) {
+      const detail =
+        /^(?:local|graphql|transport|integrity|publisher|sold|custody|session|token|identity|invalid|missing)_[a-z0-9_]{1,100}$/.test(
+          e.code || "",
+        )
+          ? e.code
+          : "local_operation_failed";
+      await stopLocal("disconnect_requires_review", job.id, detail);
+      return;
+    }
     let committed;
     if (saveAttempted) {
       try {
@@ -488,6 +514,23 @@ async function capture(job, initialIp) {
       );
     }
     if (cleaned) {
+      if (localDone) {
+        try {
+          await api(
+            "/jobs/" + job.id + "/local/finish",
+            { nonce: job.nonce, cleanupVerified: true },
+            "POST",
+            15000,
+          );
+        } catch {
+          let checkpoint;
+          try {
+            checkpoint = (await apiRead("/jobs/" + job.id + "/checkpoint")).job;
+          } catch {}
+          if (!checkpoint || checkpoint.active)
+            await stopLocal("disconnect_requires_review", job.id);
+        }
+      }
       if (failureReason) {
         try {
           const result = await api(

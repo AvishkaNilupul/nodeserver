@@ -40,6 +40,7 @@ test.beforeEach(async () => {
   });
   service = createSoldDisconnect({
     db,
+    executionHost: "server",
     now: () => clock,
     checkCustody: async () => {
       calls.custody++;
@@ -54,13 +55,15 @@ test.beforeEach(async () => {
       setPaused: async (paused) => {
         device.paused = paused;
       },
-      enqueue: async () => {
+      enqueue: async (_logins, options = {}) => {
+        calls.options = options;
         calls.capture++;
         const r = await db.collection("twitchcapturejobs").insertOne({
           login,
           active: true,
           state: "queued",
           createdAt: clock,
+          ...options,
         });
         return { results: [{ success: true, id: r.insertedId }] };
       },
@@ -347,4 +350,67 @@ test("unknown failures keep only secret-free class and source location", async (
   assert.equal(s.batch.paused, true);
   assert.equal(s.batch.errorClass, "TypeError");
   assert.ok(!JSON.stringify(s).includes("secret_cookie_value"));
+});
+
+test("Mac mode queues a local capture even when a stored jar exists, without server disconnects", async () => {
+  await session();
+  await service.start();
+  await db
+    .collection("twitchdisconnectbatches")
+    .updateOne({ active: true }, { $set: { executionHost: "mac" } });
+  await service.tick();
+  assert.equal(calls.capture, 1);
+  assert.equal(calls.execute, 0);
+  assert.equal(calls.options.localDisconnect, true);
+  const itemRow = await item();
+  const j = await db
+    .collection("twitchcapturejobs")
+    .findOne({ _id: new m.Types.ObjectId(itemRow.captureId) });
+  assert.equal(j.localDisconnect, true);
+  const t = {
+    login,
+    executionHost: "mac",
+    captureJobId: j._id,
+    state: "verified",
+    active: false,
+    holdReleasedAt: clock,
+  };
+  t._id = (await db.collection("twitchreusetests").insertOne(t)).insertedId;
+  await db
+    .collection("twitchcapturejobs")
+    .updateOne(
+      { _id: j._id },
+      {
+        $set: {
+          state: "captured",
+          active: false,
+          localOutcome: "verified",
+          localTestId: t._id,
+        },
+      },
+    );
+  await service.tick();
+  assert.equal((await item()).state, "verified");
+  assert.equal(calls.execute, 0);
+});
+test("migration to Mac preserves the previous successful capture and creates only one local job", async () => {
+  await service.start();
+  await service.tick();
+  const old = (await item()).captureId;
+  await db
+    .collection("twitchcapturejobs")
+    .updateOne(
+      { _id: new m.Types.ObjectId(old) },
+      { $set: { active: false, state: "captured" } },
+    );
+  await db
+    .collection("twitchdisconnectbatches")
+    .updateOne({ active: true }, { $set: { executionHost: "mac" } });
+  await service.tick();
+  const r = await item();
+  assert.equal(r.priorCaptureId, old);
+  assert.notEqual(r.captureId, old);
+  await service.tick();
+  assert.equal(calls.capture, 2);
+  assert.equal(calls.execute, 0);
 });

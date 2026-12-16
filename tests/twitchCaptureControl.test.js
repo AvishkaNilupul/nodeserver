@@ -645,3 +645,68 @@ test("agent interruption pauses without releasing or replaying a handed-out cred
     /invalid_stop_reason/,
   );
 });
+
+test("local disconnect capture retains its device slot after saving and restoring the pool hold", async () => {
+  await control.enqueue(["fixture"], {
+    localDisconnect: true,
+    batchId: "local-batch",
+  });
+  await control.setPaused(false);
+  const r = await control.poll({ ...input(first), version: "0.3.0" });
+  assert.equal(r.job.localDisconnect, true);
+  const saved = await control.complete(r.job.id, {
+    nonce: r.job.nonce,
+    cookies: [],
+    exitIp: first,
+  });
+  assert.equal(saved.localDisconnect, true);
+  const j = await Jobs.findById(r.job.id).lean();
+  assert.equal(j.state, "captured");
+  assert.equal(j.active, true);
+  assert.ok(j.holdReleasedAt);
+  assert.equal(
+    String((await Devices.findById("primary").lean()).currentJobId),
+    r.job.id,
+  );
+  assert.equal(
+    (await db.collection("availableaccounts").findOne({ _id: pool._id }))
+      .status,
+    "available",
+  );
+  assert.equal(
+    (await control.poll({ ...input(first), version: "0.3.0" })).command,
+    "wait_active",
+  );
+  await db
+    .collection("twitchdisconnectbatches")
+    .insertOne({ _id: "local-batch", active: true, paused: false });
+  await control.agentStop("disconnect_requires_review");
+  assert.equal(
+    (
+      await db
+        .collection("twitchdisconnectbatches")
+        .findOne({ _id: "local-batch" })
+    ).paused,
+    true,
+  );
+});
+test("a capture slot cannot close while its publisher test still owns a hold", async () => {
+  await control.enqueue(["fixture"], {
+    localDisconnect: true,
+    batchId: "local-batch",
+  });
+  await control.setPaused(false);
+  const r = await control.poll({ ...input(first), version: "0.3.0" });
+  await control.complete(r.job.id, {
+    nonce: r.job.nonce,
+    cookies: [],
+    exitIp: first,
+  });
+  await db
+    .collection("twitchreusetests")
+    .insertOne({
+      captureJobId: new mongoose.Types.ObjectId(r.job.id),
+      active: true,
+    });
+  await assert.rejects(control.close(r.job.id), /local_unlink_requires_review/);
+});

@@ -41,6 +41,8 @@ function testView(row) {
       "attemptAt",
       "finishedAt",
       "holdReleasedAt",
+      "executionHost",
+      "captureJobId",
       "createdAt",
       "updatedAt",
     ]
@@ -64,6 +66,7 @@ function createLab({
   validate = vault.validateToken,
   now = () => new Date(),
   claimGate,
+  testContext = async () => ({}),
 }) {
   const soldClaimGate =
     claimGate ||
@@ -248,6 +251,7 @@ function createLab({
       publisherClientId: body.publisherClientId,
     });
     const row = await Tests.create({
+      ...(await testContext(pool)),
       login,
       userId: String(pool.twitchId),
       poolId: pool._id,

@@ -20,6 +20,12 @@ const INVENTORY_QUERY = `query ConnectionInventory {
       benefit { game { id displayName } } }
   } }
 }`;
+const CLAIM_QUERY = `query LocalClaimInventory { currentUser { id login inventory {
+ gameEventDrops { id name lastAwardedAt totalCount isConnected requiredAccountLink
+   game { id displayName } benefit { id name game { id displayName } } }
+ dropCampaignsInProgress { id name game { id displayName } self { isAccountConnected }
+   timeBasedDrops { id name self { isClaimed } benefitEdges { benefit { id name game { id displayName } } } } }
+} } }`;
 
 class ConnectionError extends Error {
   constructor(code, status) {
@@ -61,12 +67,86 @@ function sameApps(expected, observed) {
   );
 }
 
+function verifyObserved(plan, after) {
+  requireValue(
+    after &&
+      after.login === plan.target.login &&
+      after.userId === plan.target.userId,
+    "identity_mismatch",
+  );
+  requireValue(
+    Array.isArray(after.apps) &&
+      after.apps.length <= 200 &&
+      after.apps.every((a) => typeof a?.clientID === "string"),
+    "invalid_app_list",
+  );
+  requireValue(
+    new Set(after.apps.map((a) => a.clientID)).size === after.apps.length,
+    "duplicate_app_id",
+  );
+  requireValue(
+    after.link?.gameId === plan.target.gameId &&
+      typeof after.link.connected === "boolean",
+    "unknown_link_state",
+  );
+  if (plan.before.link.inventoryDropIds)
+    requireValue(
+      Array.isArray(after.link.inventoryDropIds) &&
+        after.link.inventoryDropIds.length <= 2000 &&
+        after.link.inventoryDropIds.every((id) => typeof id === "string") &&
+        new Set(after.link.inventoryDropIds).size ===
+          after.link.inventoryDropIds.length,
+      "invalid_reward_ids",
+    );
+  const remaining = plan.before.apps
+    .filter((a) => a.clientID !== plan.target.publisherClientId)
+    .map((a) => a.clientID);
+  const sameInventory =
+    !plan.before.link.inventoryDropIds ||
+    JSON.stringify(plan.before.link.inventoryDropIds) ===
+      JSON.stringify(after.link.inventoryDropIds);
+  const authorizationRemoved = !after.apps.some(
+    (app) => app.clientID === plan.target.publisherClientId,
+  );
+  const otherAppsUnchanged = sameApps(
+    remaining,
+    after.apps.filter((app) => app.clientID !== plan.target.publisherClientId),
+  );
+  const linkDisconnected = after.link.connected === false;
+  const verified =
+    authorizationRemoved &&
+    otherAppsUnchanged &&
+    sameInventory &&
+    linkDisconnected;
+  return {
+    verified,
+    authorizationRemoved,
+    otherAppsUnchanged,
+    linkDisconnected,
+    inventoryStable: sameInventory,
+    after,
+    reason: verified
+      ? "disconnected"
+      : !authorizationRemoved
+        ? "publisher_still_connected"
+        : !otherAppsUnchanged
+          ? "other_apps_changed"
+          : !sameInventory
+            ? "inventory_changed"
+            : "game_still_connected",
+    // Twitch-only evidence does not establish publisher-side delivery behavior.
+    reuseAllowed: false,
+  };
+}
+
 function createClient({
   token,
   sessionToken,
   clientId = DEFAULT_CLIENT_ID,
   request = httpRequest,
   now = () => new Date(),
+  readDelay = (ms) =>
+    new Promise((resolve) => globalThis.setTimeout(resolve, ms)),
 }) {
   token =
     typeof token === "string"
@@ -122,12 +202,22 @@ function createClient({
   }
 
   async function gql(query, variables = {}) {
-    const body = await call(GQL_URL, "POST", { query, variables });
     let parsed;
-    try {
-      parsed = typeof body === "string" ? JSON.parse(body) : body;
-    } catch {
-      throw new ConnectionError("invalid_json");
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const body = await call(GQL_URL, "POST", { query, variables });
+      try {
+        parsed = typeof body === "string" ? JSON.parse(body) : body;
+      } catch {
+        throw new ConnectionError("invalid_json");
+      }
+      requireValue(parsed && !Array.isArray(parsed), "invalid_gql_response");
+      if (
+        !parsed.errors?.length ||
+        !parsed.errors.every((e) => /^service error$/i.test(e?.message || ""))
+      )
+        break;
+      requireValue(attempt < 2, "graphql_service_unavailable");
+      await readDelay((attempt + 1) * 1000);
     }
     requireValue(parsed && !Array.isArray(parsed), "invalid_gql_response");
     if (parsed.errors?.length) {
@@ -280,6 +370,16 @@ function createClient({
       }))
       .sort((a, b) => a.game.localeCompare(b.game));
   }
+  async function claimInventory(expected) {
+    const user = await gql(CLAIM_QUERY);
+    identity(user, expected);
+    requireValue(
+      Array.isArray(user.inventory?.gameEventDrops) &&
+        Array.isArray(user.inventory?.dropCampaignsInProgress),
+      "missing_inventory",
+    );
+    return { userId: user.id, login: user.login, inventory: user.inventory };
+  }
 
   async function observe(target) {
     const connections = await list(target);
@@ -346,47 +446,7 @@ function createClient({
 
   async function verify(plan) {
     const after = await observe(plan.target);
-    const remaining = plan.before.apps
-      .filter((a) => a.clientID !== plan.target.publisherClientId)
-      .map((a) => a.clientID);
-    const sameInventory =
-      !plan.before.link.inventoryDropIds ||
-      JSON.stringify(plan.before.link.inventoryDropIds) ===
-        JSON.stringify(after.link.inventoryDropIds);
-    const authorizationRemoved = !after.apps.some(
-      (app) => app.clientID === plan.target.publisherClientId,
-    );
-    const otherAppsUnchanged = sameApps(
-      remaining,
-      after.apps.filter(
-        (app) => app.clientID !== plan.target.publisherClientId,
-      ),
-    );
-    const linkDisconnected = after.link.connected === false;
-    const verified =
-      authorizationRemoved &&
-      otherAppsUnchanged &&
-      sameInventory &&
-      linkDisconnected;
-    return {
-      verified,
-      authorizationRemoved,
-      otherAppsUnchanged,
-      linkDisconnected,
-      inventoryStable: sameInventory,
-      after,
-      reason: verified
-        ? "disconnected"
-        : !authorizationRemoved
-          ? "publisher_still_connected"
-          : !otherAppsUnchanged
-            ? "other_apps_changed"
-            : !sameInventory
-              ? "inventory_changed"
-              : "game_still_connected",
-      // Twitch-only evidence does not establish publisher-side delivery behavior.
-      reuseAllowed: false,
-    };
+    return verifyObserved(plan, after);
   }
 
   async function disconnect(target, { execute = false, onPrepared } = {}) {
@@ -441,6 +501,7 @@ function createClient({
   return {
     list,
     games,
+    claimInventory,
     campaign,
     inventory,
     observe,
@@ -450,7 +511,8 @@ function createClient({
   };
 }
 
-module.exports = {
+const connectionExports = {
+  verifyObserved,
   createClient,
   ConnectionError,
   DEFAULT_CLIENT_ID,
@@ -458,3 +520,7 @@ module.exports = {
   CAMPAIGN_QUERY,
   INVENTORY_QUERY,
 };
+
+if (typeof module !== "undefined" && module.exports)
+  module.exports = connectionExports;
+else globalThis.TwitchConnections = connectionExports;

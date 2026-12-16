@@ -28,6 +28,9 @@ function jobView(row) {
       "holdReleasedAt",
       "createdAt",
       "updatedAt",
+      "localDisconnect",
+      "localOutcome",
+      "localTestId",
     ].map((k) => [k, row[k]]),
   );
 }
@@ -124,7 +127,7 @@ function createCaptureControl({
     );
     return status();
   }
-  async function agentStop(reason) {
+  async function agentStop(reason, detail) {
     check(
       [
         "cookie_cleanup_failed",
@@ -133,6 +136,7 @@ function createCaptureControl({
         "capture_result_uncertain",
         "local_state_unavailable",
         "local_recovery_failed",
+        "disconnect_requires_review",
       ].includes(reason),
       "invalid_stop_reason",
       400,
@@ -141,6 +145,28 @@ function createCaptureControl({
       { _id: "primary" },
       { $set: { paused: true, status: reason, lastSeenAt: now() } },
     );
+    const device = await Devices.findById("primary").lean();
+    if (device?.currentJobId) {
+      const job = await Jobs.findById(device.currentJobId).lean();
+      if (job?.localDisconnect && job.batchId)
+        await db
+          .collection("twitchdisconnectbatches")
+          .updateOne(
+            { _id: job.batchId, active: true },
+            {
+              $set: {
+                paused: true,
+                reason,
+                ...(/^(?:local|graphql|transport|integrity|publisher|sold|custody|session|token|identity|invalid|missing)_[a-z0-9_]{1,100}$/.test(
+                  detail || "",
+                )
+                  ? { localError: detail }
+                  : {}),
+                updatedAt: now(),
+              },
+            },
+          );
+    }
     return { paused: true };
   }
   async function checkpoint(id) {
@@ -153,6 +179,9 @@ function createCaptureControl({
         active: j.active,
         cookieCount: j.cookieCount,
         holdReleased: !!j.holdReleasedAt,
+        localDisconnect: j.localDisconnect === true,
+        localOutcome: j.localOutcome,
+        localTestId: j.localTestId,
       },
     };
   }
@@ -300,7 +329,7 @@ function createCaptureControl({
     check(saved.modifiedCount === 1, "vpn_rotation_changed");
     return { recorded: true, verified: good };
   }
-  async function enqueue(logins) {
+  async function enqueue(logins, options = {}) {
     check(
       Array.isArray(logins) && logins.length > 0 && logins.length <= 10,
       "queue_limit_10",
@@ -327,6 +356,9 @@ function createCaptureControl({
           userId: String(p.twitchId),
           poolId: p._id,
           farmHash: fingerprint(p.clientSecret),
+          ...(options.localDisconnect
+            ? { localDisconnect: true, batchId: options.batchId }
+            : {}),
         });
         results.push({ login: name, success: true, id: j._id });
       } catch (e) {
@@ -404,6 +436,13 @@ function createCaptureControl({
     const skip = fromAgent && continueQueue;
     let j = await getJob(id);
     check(j.active, "capture_already_closed");
+    if (j.localDisconnect)
+      check(
+        !(await db
+          .collection("twitchreusetests")
+          .findOne({ captureJobId: j._id, active: true })),
+        "local_unlink_requires_review",
+      );
     check(
       fromAgent ||
         !["preparing", "logging_in"].includes(j.state) ||
@@ -630,6 +669,15 @@ function createCaptureControl({
     if (!claimed.modifiedCount) return { command: "wait_active" };
     try {
       const p = await pools().findOne({ _id: j.poolId });
+      if (j.localDisconnect) {
+        const version = String(body.version || "")
+          .split(".")
+          .map(Number);
+        check(
+          version[0] > 0 || (version[0] === 0 && version[1] >= 3),
+          "local_companion_update_required",
+        );
+      }
       check(
         p &&
           p.usernameLower === j.login &&
@@ -705,6 +753,7 @@ function createCaptureControl({
           userId: j.userId,
           password,
           nonce,
+          localDisconnect: j.localDisconnect === true,
           vpnRequired: d.vpnMode === "automatic",
           vpnCountry: d.vpnMode === "automatic" ? vpnCountry : undefined,
         },
@@ -786,25 +835,26 @@ function createCaptureControl({
         $set: {
           lastExitHash: j.exitHash,
           lastCaptureAt: now(),
-          status: "waiting_vpn",
+          status: j.localDisconnect ? "local_disconnect" : "waiting_vpn",
         },
       },
     );
     check(checkpoint.matchedCount === 1, "capture_checkpoint_changed");
-    await Jobs.updateOne(
-      { _id: j._id },
-      { $set: { active: false, finishedAt: now() } },
-    );
-    await Devices.updateOne(
-      { _id: "primary", currentJobId: j._id },
-      {
-        $unset: { currentJobId: "" },
-      },
-    );
+    if (!j.localDisconnect) {
+      await Jobs.updateOne(
+        { _id: j._id },
+        { $set: { active: false, finishedAt: now() } },
+      );
+      await Devices.updateOne(
+        { _id: "primary", currentJobId: j._id },
+        { $unset: { currentJobId: "" } },
+      );
+    }
     return {
       saved: true,
       login: j.login,
       cookieCount: imported.results[0].session.cookieCount,
+      localDisconnect: j.localDisconnect === true,
     };
   }
   async function failed(id, body) {

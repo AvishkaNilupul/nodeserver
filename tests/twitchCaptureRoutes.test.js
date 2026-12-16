@@ -1,39 +1,48 @@
+const { fetch } = globalThis;
 const test = require("node:test"),
   assert = require("node:assert/strict"),
   express = require("express");
 const { makeRouters } = require("../routes/twitchCaptureRoutes");
 let server, url, last;
 test.before(async () => {
-  const { agent, admin } = makeRouters(() => ({
-    ready: async () => {},
-    auth: async (value) => {
-      if (value !== "Bearer fixture_key")
-        throw Object.assign(new Error("agent_unauthorized"), {
-          code: "agent_unauthorized",
-          status: 401,
-        });
-    },
-    poll: async (body) => {
-      last = body;
-      return { command: "idle" };
-    },
-    complete: async (id, body) => {
-      last = body;
-      return { saved: true };
-    },
-    rotationResult: async (body) => {
-      last = body;
-      return { recorded: true };
-    },
-    status: async () => ({ device: { paused: true } }),
-    checkpoint: async (id) => ({
-      job: { id, state: "captured", active: false },
+  const { agent, admin } = makeRouters(
+    () => ({
+      ready: async () => {},
+      auth: async (value) => {
+        if (value !== "Bearer fixture_key")
+          throw Object.assign(new Error("agent_unauthorized"), {
+            code: "agent_unauthorized",
+            status: 401,
+          });
+      },
+      poll: async (body) => {
+        last = body;
+        return { command: "idle" };
+      },
+      complete: async (id, body) => {
+        last = body;
+        return { saved: true };
+      },
+      rotationResult: async (body) => {
+        last = body;
+        return { recorded: true };
+      },
+      status: async () => ({ device: { paused: true } }),
+      checkpoint: async (id) => ({
+        job: { id, state: "captured", active: false },
+      }),
+      agentStop: async (reason) => {
+        last = { reason };
+        return { paused: true };
+      },
     }),
-    agentStop: async (reason) => {
-      last = { reason };
-      return { paused: true };
-    },
-  }));
+    () => ({
+      permit: async (_id, body) => {
+        last = body;
+        return { permitted: true };
+      },
+    }),
+  );
   const app = express();
   app.use(express.json());
   app.use("/agent", agent);
@@ -94,4 +103,28 @@ test("job checkpoint and local stop require the existing scoped agent key", asyn
   });
   assert.equal((await stop.json()).paused, true);
   assert.equal(last.reason, "capture_interrupted");
+});
+
+test("local disconnect permit routes keep agent authentication and observed-IP binding", async () => {
+  assert.equal(
+    (
+      await fetch(url + "/agent/jobs/123/local/permit", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+      })
+    ).status,
+    401,
+  );
+  const r = await fetch(url + "/agent/jobs/123/local/permit", {
+    method: "POST",
+    headers: {
+      Authorization: "Bearer fixture_key",
+      "Content-Type": "application/json",
+      "X-Forwarded-For": "198.51.100.99",
+    },
+    body: JSON.stringify({ exitIp: "198.51.100.99", nonce: "synthetic" }),
+  });
+  assert.equal(r.status, 200);
+  assert.equal(last.exitIp, "127.0.0.1");
 });

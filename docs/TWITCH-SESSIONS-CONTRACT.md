@@ -124,18 +124,18 @@ without changing the pool account's existence/suspension state.
 
 ## Failure and retry expectations
 
-| Operation | Limit and outcome |
-| --- | --- |
-| Job checkpoint read | Three attempts, 0.5/1-second backoff; stop immediately on authentication or rate limiting. |
-| Cookie cleanup | Two removal passes and final empty-jar verification; failure blocks local dispatch and pauses the queue. |
-| Initial page load / reload | 30-second event deadline; unsubscribe on success, failure or timeout. |
-| Browser API / storage operation | Explicit watchdog (5–15 seconds depending on operation). |
-| Login result | 100-second deadline and 100-iteration cap; one form submission. |
-| Account-specific login failure | Username rejection, failed login, unsupported-browser sign-in response, timeout, closed tab or challenge becomes inactive/skipped after verified cleanup and exact hold release. Continue to the next queued account; no automatic requeue. |
-| Cookie upload | One 60-second request. A lost reply is reconciled through the read-only job checkpoint. An uncertain commit remains held for review. |
-| Failure/stop notification | One request per outcome; a failed notification cannot become an automatic mutation retry loop. |
-| Interrupted worker | No credential replay. Cleanup the recorded tab and cookies, pause, and require a closed server job before clearing local recovery state. |
-| Publisher disconnect | One durable attempt marker and one mutation. Verification is read-only; uncertain state requires review. |
+| Operation                       | Limit and outcome                                                                                                                                                                                                                           |
+| ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Job checkpoint read             | Three attempts, 0.5/1-second backoff; stop immediately on authentication or rate limiting.                                                                                                                                                  |
+| Cookie cleanup                  | Two removal passes and final empty-jar verification; failure blocks local dispatch and pauses the queue.                                                                                                                                    |
+| Initial page load / reload      | 30-second event deadline; unsubscribe on success, failure or timeout.                                                                                                                                                                       |
+| Browser API / storage operation | Explicit watchdog (5–15 seconds depending on operation).                                                                                                                                                                                    |
+| Login result                    | 100-second deadline and 100-iteration cap; one form submission.                                                                                                                                                                             |
+| Account-specific login failure  | Username rejection, failed login, unsupported-browser sign-in response, timeout, closed tab or challenge becomes inactive/skipped after verified cleanup and exact hold release. Continue to the next queued account; no automatic requeue. |
+| Cookie upload                   | One 60-second request. A lost reply is reconciled through the read-only job checkpoint. An uncertain commit remains held for review.                                                                                                        |
+| Failure/stop notification       | One request per outcome; a failed notification cannot become an automatic mutation retry loop.                                                                                                                                              |
+| Interrupted worker              | No credential replay. Cleanup the recorded tab and cookies, pause, and require a closed server job before clearing local recovery state.                                                                                                    |
+| Publisher disconnect            | One durable attempt marker and one mutation. Verification is read-only; uncertain state requires review.                                                                                                                                    |
 
 Concurrent ticks take the local lock before any asynchronous storage read.
 While local recovery is blocked, periodic ticks cannot claim credentials. The
@@ -167,9 +167,10 @@ an award within that campaign's earning window. A matching unclaimed sold reward
 blocks the action. Award time is never presented as claim time. These checks
 establish Twitch claim evidence, not delivery inside Battle.net.
 
-One account is processed at a time. A valid stored website session is reused;
-otherwise one capture is queued. Only after encrypted storage and hold release
-does the saved unlink plan execute. Existing attempted disconnects receive only
+One account is processed at a time. Each new disconnect uses a fresh browser capture to retain the active Mac
+session and VPN exit. After encrypted storage and capture-hold restoration, the
+server saves the plan, rechecks eligibility and grants a single-use permit. The
+Mac executes and verifies the publisher disconnect before cleanup and rotation. Existing attempted disconnects receive only
 read-only verification, never another DELETE. Prior failed browser attempts are
 not retried. Uncertain unlink verification pauses for review after twelve bounded
 reads; the original lab hold and evidence remain visible.
@@ -181,3 +182,24 @@ The server worker is idle without an active operator-started batch. It performs
 no remote bot-host/Pi reads and has no dependency on the production recycler.
 Sale history, soldGames and original farm credentials stay intact; all results
 continue to report productionLinked:false and reuseAllowed:false.
+
+### Mac execution and device pinning
+
+Owner decision, 2026-12-16: publisher grant reads, DELETE and verification use
+the Twitch Capture Mac and the same exit as that login. The server enforces
+eligibility, stores encrypted cookies and holds, records one attempt before the
+permit, and validates the original farm token. No server-side publisher DELETE
+is used by a Mac batch. A preliminary eligibility inventory may still be read
+on the server to avoid unnecessary logins; final claim evidence is read locally
+and checked against the server's archived sold campaign/benefit records.
+
+Local endpoints require the existing paired key, original capture nonce, exact
+server-observed exit, active batch membership, unchanged farm identity and the
+current device slot. Only the Overwatch game and canonical Blizzard publisher
+can receive a permit. A captured local job remains active and pins its slot
+until successful proof/hold restoration followed by verified browser cleanup.
+Local result proofs are recomputed from observed grants/reward IDs, rather than
+trusting a submitted success flag. Partial claims, changed identities or rewards,
+wrong nonce/exit, concurrent permits, lost responses and worker restarts fail
+without replaying the publisher request. Closing a capture cannot release a
+still-active publisher-test hold.

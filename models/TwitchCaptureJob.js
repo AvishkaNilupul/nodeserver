@@ -16,6 +16,10 @@ const schema = new mongoose.Schema(
     finishedAt: Date,
     cookieCount: Number,
     custody: mongoose.Schema.Types.Mixed,
+    localDisconnect: { type: Boolean, default: false },
+    batchId: String,
+    localTestId: mongoose.Schema.Types.ObjectId,
+    localOutcome: String,
   },
   { timestamps: true },
 );

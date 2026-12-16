@@ -496,7 +496,13 @@
         head = element("div", undefined, "row-head");
       head.append(
         element("span", row.login, "login"),
-        element("span", human(row.state), "state"),
+        element(
+          "span",
+          row.localDisconnect && row.active && row.state === "captured"
+            ? "Disconnecting on Mac"
+            : human(row.state),
+          "state",
+        ),
       );
       card.append(
         head,

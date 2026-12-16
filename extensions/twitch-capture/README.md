@@ -11,8 +11,8 @@ and encrypts the resulting jar on the server, and clears Twitch browser cookies.
 Rejected usernames, unsupported-browser sign-in responses, login timeouts,
 closed login tabs and CAPTCHA/email challenges skip that account after its tab
 and cookies are cleared. The reason stays in
-history for review and the remaining queue continues. No automatic challenge
-solving, publisher disconnect, farm-token replacement, or marketplace action occurs.
+history for review and the remaining queue continues. No automatic challenge solving, farm-token replacement or marketplace action occurs.
+The separately selected sold-Overwatch batch can disconnect Blizzard locally, as described below.
 
 NordVPN controls this browser profile's egress. Manual mode waits for an operator
 to change location. Automatic mode requires the version-pinned local Nord bridge
@@ -61,3 +61,20 @@ The next account still requires a verified new VPN exit. Your manual pause is
 preserved. VPN, cleanup, unknown capture, changed-hold and uncertain-save
 problems stop the run for review. Older companions without cleanup confirmation
 retain pause-on-failure behavior; use the current companion for automatic skipping.
+
+## Sold Overwatch local disconnect (0.3.0)
+
+An eligible batch job keeps its signed-in tab and current VPN exit after cookies
+are saved. The companion reads grants and claimed inventory through that Twitch
+tab, prepares the exact Blizzard grant, and requests a one-use server permit.
+The server repeats seven-day, sale/claim identity and custody checks, acquires
+its exact hold and durably records the attempt before granting permission.
+Only then does this Mac send the single DELETE. Verification also runs through
+the same tab/exit, with paced reads and bounded waits. No DELETE is retried.
+
+The device slot stays pinned until verification releases the lab hold and the
+companion proves tab/cookie cleanup. Only then can the next VPN rotation start.
+A changed exit, uncertain response, interrupted worker or unresolved verification
+stops for review. Eligibility failures before a permit can be skipped after
+cleanup. Existing capture-only jobs keep their previous behavior. No new Chrome
+permission or publisher relink/recycler integration is introduced.

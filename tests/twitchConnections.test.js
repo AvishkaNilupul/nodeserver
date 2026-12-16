@@ -1,4 +1,5 @@
 "use strict";
+const { AbortSignal } = globalThis;
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const {
@@ -58,7 +59,10 @@ function fixture(overrides = {}) {
     }
     if (removed && state.verificationError) throw new Error(TOKEN);
     if (state.raw) return { status: 200, body: state.raw };
-    if (state.gqlError)
+    if (
+      state.gqlError &&
+      (state.gqlErrorsRemaining === undefined || state.gqlErrorsRemaining-- > 0)
+    )
       return { status: 200, body: { errors: [{ message: state.gqlError }] } };
     const body = JSON.parse(req.body);
     const user = {
@@ -74,6 +78,7 @@ function fixture(overrides = {}) {
           : state.apps;
     } else if (body.query.includes("gameEventDrops")) {
       user.inventory = {
+        dropCampaignsInProgress: [],
         gameEventDrops: state.inventoryRows || [
           {
             id: "drop-1",
@@ -109,6 +114,9 @@ function fixture(overrides = {}) {
     client: createClient({
       token: TOKEN,
       request,
+      readDelay: async (ms) => {
+        (state.delays ||= []).push(ms);
+      },
       ...(state.useSession ? { sessionToken: SESSION } : {}),
     }),
   };
@@ -537,4 +545,33 @@ test("durable plan callback finishes before DELETE and can prevent it", async ()
     /durable_store_unavailable/,
   );
   assert.equal(f.calls.filter((c) => c.method === "DELETE").length, 0);
+});
+
+test("service errors back off only GraphQL reads", async () => {
+  const f = fixture({ gqlError: "service error", gqlErrorsRemaining: 2 });
+  await f.client.list(target);
+  assert.equal(f.calls.length, 3);
+  assert.deepEqual(f.state.delays, [1000, 2000]);
+  assert.equal(f.calls.filter((x) => x.method === "DELETE").length, 0);
+});
+test("exhausted service errors are bounded and symbolic", async () => {
+  const f = fixture({ gqlError: "service error" });
+  await assert.rejects(f.client.list(target), {
+    code: "graphql_service_unavailable",
+  });
+  assert.equal(f.calls.length, 3);
+});
+test("integrity and unknown GraphQL failures never become read retries", async () => {
+  for (const msg of ["integrity check failed", "unknown error"]) {
+    const f = fixture({ gqlError: msg });
+    await assert.rejects(f.client.list(target));
+    assert.equal(f.calls.length, 1);
+  }
+});
+test("local raw inventory is identity checked and contains no session credential", async () => {
+  const f = fixture();
+  const r = await f.client.claimInventory(target);
+  assert.equal(r.login, target.login);
+  assert.ok(Array.isArray(r.inventory.gameEventDrops));
+  assert.ok(!JSON.stringify(r).includes(TOKEN));
 });

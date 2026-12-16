@@ -3,7 +3,10 @@ const express = require("express");
 const { requireSuperadmin } = require("../middleware/auth");
 const { getCaptureControl } = require("../utils/twitchCaptureControl");
 const { errorCode } = require("../utils/twitchReuseLab");
-function makeRouters(provider = getCaptureControl) {
+function makeRouters(
+  provider = getCaptureControl,
+  macProvider = require("../utils/twitchMacDisconnect").getMacDisconnect,
+) {
   function respond(action) {
     return async (req, res) => {
       res.set("Cache-Control", "no-store");
@@ -91,7 +94,7 @@ function makeRouters(provider = getCaptureControl) {
   );
   agent.post(
     "/stop",
-    respond((c, r) => c.agentStop(r.body.reason)),
+    respond((c, r) => c.agentStop(r.body.reason, r.body.detail)),
   );
   agent.post(
     "/poll",
@@ -111,6 +114,14 @@ function makeRouters(provider = getCaptureControl) {
     "/jobs/:id/failed",
     respond((c, r) => c.failed(r.params.id, r.body)),
   );
+  for (const action of ["prepare", "permit", "result", "abort", "finish"]) {
+    agent.post(
+      "/jobs/:id/local/" + action,
+      respond((_c, r) =>
+        macProvider()[action](r.params.id, { ...r.body, exitIp: peerIp(r) }),
+      ),
+    );
+  }
   return { admin, agent };
 }
 module.exports = { ...makeRouters(), makeRouters };

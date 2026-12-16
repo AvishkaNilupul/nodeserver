@@ -22,6 +22,7 @@ function createSoldDisconnect({
   now = () => new Date(),
   claimGate,
   checkCustody = custody,
+  executionHost = "mac",
 }) {
   const batches = db.collection("twitchdisconnectbatches");
   const items = db.collection("twitchdisconnectitems");
@@ -75,6 +76,7 @@ function createSoldDisconnect({
         .toArray(),
       productionLinked: false,
       reuseAllowed: false,
+      executionHost,
     };
   }
   async function start(actor) {
@@ -127,6 +129,7 @@ function createSoldDisconnect({
       state: "preparing",
       actor: String(actor || "operator").slice(0, 100),
       total: logins.length,
+      executionHost,
       createdAt: now(),
       updatedAt: now(),
       productionLinked: false,
@@ -228,6 +231,37 @@ function createSoldDisconnect({
   async function processItem(batch, item, lease) {
     const tests = db.collection("twitchreusetests");
     const actor = "sold-batch:" + batch._id;
+    if (batch.executionHost === "mac" && item.captureId) {
+      const captured = await db
+        .collection("twitchcapturejobs")
+        .findOne({ _id: new (require("mongodb").ObjectId)(item.captureId) });
+      if (captured?.localDisconnect) {
+        if (captured.active) return;
+        if (captured.localOutcome === "verified")
+          check(
+            await tests.findOne({
+              _id: captured.localTestId,
+              captureJobId: captured._id,
+              executionHost: "mac",
+              active: false,
+              state: "verified",
+              holdReleasedAt: { $ne: null },
+            }),
+            "local_verified_test_requires_review",
+          );
+        await update(item, {
+          state: captured.localOutcome === "verified" ? "verified" : "skipped",
+          reason:
+            captured.localOutcome === "verified"
+              ? "exact_rewards_disconnected_on_mac"
+              : captured.reason || "local_capture_not_completed",
+          ...(captured.localTestId
+            ? { testId: String(captured.localTestId) }
+            : {}),
+        });
+        return;
+      }
+    }
     // Find the durable test before doing anything else, including after a crash
     // between lab.prepare() and saving its ID on this item.
     const prior = await tests.findOne(
@@ -308,6 +342,45 @@ function createSoldDisconnect({
       claims,
       rewardCount: claims.rewards.length,
     });
+    if (batch.executionHost === "mac") {
+      await ensureRunning(batch, lease);
+      if (item.captureId)
+        check(
+          !(await tests.findOne({
+            login: item.login,
+            actor,
+            attemptAt: { $ne: null },
+          })),
+          "prior_unlink_requires_review",
+        );
+      const existing = await db
+        .collection("twitchcapturejobs")
+        .findOne({ login: item.login }, { sort: { createdAt: -1 } });
+      if (existing?.localDisconnect && existing.batchId === batch._id) {
+        await update(item, {
+          state: "capturing",
+          captureId: String(existing._id),
+        });
+        return;
+      }
+      check(
+        !existing || existing.state === "captured",
+        "prior_capture_failure_no_retry",
+      );
+      const queued = (
+        await capture.enqueue([item.login], {
+          localDisconnect: true,
+          batchId: batch._id,
+        })
+      ).results[0];
+      check(queued.success, queued.error || "capture_enqueue_failed");
+      await update(item, {
+        state: "capturing",
+        captureId: String(queued.id),
+        ...(item.captureId ? { priorCaptureId: item.captureId } : {}),
+      });
+      return;
+    }
     if (item.captureId) {
       const job = await db
         .collection("twitchcapturejobs")
