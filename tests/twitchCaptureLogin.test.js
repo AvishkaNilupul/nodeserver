@@ -4,6 +4,7 @@ const test = require("node:test"),
   fs = require("node:fs"),
   path = require("node:path");
 function fixture(label = "Submit", both = false) {
+  const messages = [];
   let listener,
     tick,
     phase = both ? "both" : "user",
@@ -83,7 +84,9 @@ function fixture(label = "Submit", both = false) {
             listener = cb;
           },
         },
-        sendMessage: async () => {},
+        sendMessage: async (message) => {
+          messages.push(message);
+        },
       },
     },
   });
@@ -106,6 +109,10 @@ function fixture(label = "Submit", both = false) {
     user,
     pass,
     message,
+    messages,
+    text: (value) => {
+      context.document.body.innerText = value;
+    },
   };
 }
 for (const label of ["Submit", "Log In", "Sign In"])
@@ -128,4 +135,13 @@ test("older combined login form submits directly", () => {
   assert.deepEqual(f.counts(), { continueClicks: 0, submitClicks: 1 });
   assert.equal(f.user.value, "fixture");
   assert.equal(f.pass.value, "synthetic_password");
+});
+test("an unsupported-browser response stops submission and reports its exact failure", () => {
+  const f = fixture();
+  f.run();
+  f.text("Your browser is not currently supported.");
+  f.run();
+  assert.equal(f.counts().submitClicks, 0);
+  assert.equal(f.messages[0].type, "capture_login_error");
+  assert.equal(f.messages[0].reason, "browser_unsupported");
 });

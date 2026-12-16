@@ -108,3 +108,7 @@ session/capture lab. Production recycling integration remains off.
 Busy companion heartbeats update presence only; they cannot receive credentials or
 consume a rotation command. A capture persists its exit checkpoint before its
 job becomes inactive; a stale device snapshot cannot advance the next handoff.
+
+Each completed or failed login consumes its exit checkpoint. A retry requires a
+changed exit. Capture-owned browser tabs close before final cookie cleanup; other
+tabs are not touched. Unsupported-browser responses pause with an explicit reason.

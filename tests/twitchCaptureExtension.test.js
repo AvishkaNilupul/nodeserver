@@ -184,3 +184,36 @@ test("the active companion marks heartbeat polls as non-dispatching", async () =
   assert.equal(polls.length, 1);
   assert.equal(JSON.parse(polls[0].options.body).heartbeat, true);
 });
+test("capture closes only its created tab before final cookie cleanup", async () => {
+  const f = await rotationFixture();
+  const events = [];
+  f.context.cleanupEvents = events;
+  Object.assign(f.context.chrome, {
+    tabs: {
+      create: async () => ({ id: 42 }),
+      remove: async (id) => events.push("remove:" + id),
+      sendMessage: async () => {},
+    },
+    scripting: { executeScript: async () => {} },
+  });
+  f.context.chrome.storage.session.remove = async () => {};
+  f.context.fetch = async (url) => ({
+    ok: true,
+    json: async () => ({
+      success: true,
+      ip: "198.51.100.1",
+      login: "fixture",
+      cookieCount: 2,
+    }),
+  });
+  vm.runInContext(
+    'clearCookies=async()=>cleanupEvents.push("clear");tabLoaded=async()=>{};cookies=async()=>[{name:"login",value:"fixture"},{name:"auth-token",value:"synthetic_auth"}]',
+    f.context,
+  );
+  await vm.runInContext(
+    'capture({id:"fixture_job",nonce:"fixture_nonce",login:"fixture",password:"synthetic_password"},"198.51.100.1")',
+    f.context,
+  );
+  assert.deepEqual(events, ["clear", "remove:42", "clear"]);
+  assert.match(vm.runInContext("lastStatus", f.context), /Saved fixture/);
+});

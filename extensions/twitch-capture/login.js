@@ -26,6 +26,17 @@
         return;
       }
       const text = document.body?.innerText || "";
+      if (/your browser is not currently supported/i.test(text)) {
+        password = "";
+        clearInterval(interval);
+        chrome.runtime
+          .sendMessage({
+            type: "capture_login_error",
+            reason: "browser_unsupported",
+          })
+          .catch(() => {});
+        return;
+      }
       if (
         document.querySelector('iframe[src*="captcha"]') ||
         /verify (?:your )?(?:email|identity)|enter (?:the )?(?:security |verification )?code/i.test(

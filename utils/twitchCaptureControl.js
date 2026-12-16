@@ -401,7 +401,13 @@ function createCaptureControl({
       { _id: "primary", currentJobId: j._id },
       {
         $unset: { currentJobId: "" },
-        $set: { paused: true, status: "paused" },
+        $set: {
+          paused: true,
+          status: "paused",
+          ...(["logging_in", "captured"].includes(j.state) && j.exitHash
+            ? { lastExitHash: j.exitHash }
+            : {}),
+        },
       },
     );
     return status();
@@ -755,6 +761,7 @@ function createCaptureControl({
         "login_timeout",
         "login_challenge",
         "login_failed",
+        "browser_unsupported",
         "operator_stopped",
       ].includes(body.reason)
         ? body.reason

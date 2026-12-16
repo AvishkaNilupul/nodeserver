@@ -426,16 +426,14 @@ test("busy heartbeats cannot consume a pending rotation command", async () => {
   assert.equal((await control.poll(nordInput(first))).command, "rotate_vpn");
 });
 test("completion persists the exit checkpoint before retiring its job despite a racing heartbeat", async () => {
-  await db
-    .collection("availableaccounts")
-    .insertOne({
-      ...pool,
-      _id: new mongoose.Types.ObjectId(),
-      username: "next_fixture",
-      usernameLower: "next_fixture",
-      twitchId: "98765",
-      clientSecret: "synthetic_next_farm_token",
-    });
+  await db.collection("availableaccounts").insertOne({
+    ...pool,
+    _id: new mongoose.Types.ObjectId(),
+    username: "next_fixture",
+    usernameLower: "next_fixture",
+    twitchId: "98765",
+    clientSecret: "synthetic_next_farm_token",
+  });
   await control.enqueue(["fixture", "next_fixture"]);
   await control.setPaused(false);
   const firstJob = await control.poll(input(first));
@@ -480,4 +478,19 @@ test("completion persists the exit checkpoint before retiring its job despite a 
     "queued",
   );
   assert.equal((await control.poll(input(first))).command, "change_vpn");
+});
+test("a failed login consumes its exit and requires a different exit on retry", async () => {
+  const r = await queued();
+  await control.failed(r.job.id, {
+    nonce: r.job.nonce,
+    reason: "browser_unsupported",
+  });
+  assert.equal(
+    (await Jobs.findById(r.job.id).lean()).reason,
+    "browser_unsupported",
+  );
+  await control.enqueue(["fixture"]);
+  await control.setPaused(false);
+  assert.equal((await control.poll(input(first))).command, "change_vpn");
+  assert.equal((await control.poll(input(second))).command, "login");
 });

@@ -197,6 +197,7 @@ async function capture(job, initialIp) {
     let captured;
     for (let i = 0; i < 100; i++) {
       if (active.challenge) throw new Error("login_challenge");
+      if (active.failure) throw new Error(active.failure);
       const current = await cookies();
       const login = current
         .find((c) => c.name === "login")
@@ -230,6 +231,7 @@ async function capture(job, initialIp) {
       "login_challenge",
       "login_failed",
       "login_timeout",
+      "browser_unsupported",
     ].includes(e.message)
       ? e.message
       : "capture_failed";
@@ -241,15 +243,13 @@ async function capture(job, initialIp) {
     }
   } finally {
     job.password = "";
+    if (tab)
+      try {
+        await chrome.tabs.remove(tab.id);
+      } catch {}
     await clearCookies();
     active = null;
     await chrome.storage.session.remove("active");
-    if (tab)
-      try {
-        await chrome.tabs.update(tab.id, {
-          url: "https://www.twitch.tv/login",
-        });
-      } catch {}
   }
 }
 async function tick() {
@@ -307,6 +307,16 @@ async function tick() {
   }
 }
 chrome.runtime.onMessage.addListener((message, sender, respond) => {
+  if (
+    message.type === "capture_login_error" &&
+    active &&
+    sender.tab?.id === active.tabId &&
+    message.reason === "browser_unsupported"
+  ) {
+    active.failure = message.reason;
+    respond({ ok: true });
+    return;
+  }
   if (
     message.type === "capture_challenge" &&
     active &&
