@@ -10,7 +10,11 @@ function fixture() {
   const context = vm.createContext({
     chrome: {
       storage: { local: { get: async () => ({ pairingKey: key }) } },
-      runtime: { onMessage: event, onStartup: event },
+      runtime: {
+        onMessage: event,
+        onStartup: event,
+        getManifest: () => ({ version: "0.2.2" }),
+      },
       alarms: { create() {}, onAlarm: event },
     },
     setInterval() {},
@@ -167,4 +171,16 @@ test("a lost connection reply is reconciled with fresh country and exit reads wi
   assert.equal(f.connects(), 1);
   assert.equal(f.results[0].ok, true);
   assert.equal(f.probes(), 3);
+});
+test("the active companion marks heartbeat polls as non-dispatching", async () => {
+  const f = fixture();
+  await Promise.resolve();
+  f.key("fixture_pairing_key");
+  await vm.runInContext(
+    'running=true;active={id:"fixture_job"};tick()',
+    f.context,
+  );
+  const polls = f.calls.filter((c) => c.url.endsWith("/poll"));
+  assert.equal(polls.length, 1);
+  assert.equal(JSON.parse(polls[0].options.body).heartbeat, true);
 });

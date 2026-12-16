@@ -387,14 +387,97 @@ test("default capture handoff uses server assignments without bot-host modules o
   assert.equal(j.custody.fleet.assignments, 0);
 });
 test("recorded container-only placement blocks capture even with no config filename", async () => {
-  await db
-    .collection("botaccounts")
-    .insertOne({
-      login: "fixture",
-      container: "noclaim-bot-1",
-      enabled: false,
-    });
+  await db.collection("botaccounts").insertOne({
+    login: "fixture",
+    container: "noclaim-bot-1",
+    enabled: false,
+  });
   const r = await control.enqueue(["fixture"]);
   assert.equal(r.results[0].success, false);
   assert.match(r.results[0].error, /custody_blocked_no_assignment/);
+});
+test("busy heartbeats update presence without issuing a queued account", async () => {
+  await control.enqueue(["fixture"]);
+  await control.setPaused(false);
+  const r = await control.poll({ ...input(first), heartbeat: true });
+  assert.equal(r.command, "heartbeat");
+  assert.equal((await Jobs.findOne().lean()).state, "queued");
+  assert.equal(
+    (await Devices.findById("primary").lean()).currentJobId,
+    undefined,
+  );
+  assert.equal(
+    (await db.collection("availableaccounts").findOne({ _id: pool._id }))
+      .status,
+    "available",
+  );
+});
+test("busy heartbeats cannot consume a pending rotation command", async () => {
+  await control.poll(nordInput(first));
+  await control.rotateNow();
+  assert.equal(
+    (await control.poll({ ...nordInput(first), heartbeat: true })).command,
+    "heartbeat",
+  );
+  assert.equal(
+    (await Devices.findById("primary").lean()).rotationState,
+    "pending",
+  );
+  assert.equal((await control.poll(nordInput(first))).command, "rotate_vpn");
+});
+test("completion persists the exit checkpoint before retiring its job despite a racing heartbeat", async () => {
+  await db
+    .collection("availableaccounts")
+    .insertOne({
+      ...pool,
+      _id: new mongoose.Types.ObjectId(),
+      username: "next_fixture",
+      usernameLower: "next_fixture",
+      twitchId: "98765",
+      clientSecret: "synthetic_next_farm_token",
+    });
+  await control.enqueue(["fixture", "next_fixture"]);
+  await control.setPaused(false);
+  const firstJob = await control.poll(input(first));
+  const original = Jobs.updateOne;
+  let raced = false;
+  Jobs.updateOne = function (...args) {
+    const q = original.apply(this, args);
+    if (
+      args[1]?.$set?.active !== false ||
+      String(args[0]._id) !== firstJob.job.id
+    )
+      return q;
+    return (async () => {
+      const d = await Devices.findById("primary")
+        .select("+lastExitHash")
+        .lean();
+      assert.equal(
+        d.lastExitHash,
+        require("../utils/twitchSessionVault").fingerprint(first),
+      );
+      const result = await q;
+      raced = true;
+      assert.equal(
+        (await control.poll({ ...input(first), heartbeat: true })).command,
+        "heartbeat",
+      );
+      return result;
+    })();
+  };
+  try {
+    await control.complete(firstJob.job.id, {
+      nonce: firstJob.job.nonce,
+      cookies: [],
+      exitIp: first,
+    });
+  } finally {
+    Jobs.updateOne = original;
+  }
+  assert.equal(raced, true);
+  assert.equal(
+    (await Jobs.findOne({ login: "next_fixture" }).lean()).state,
+    "queued",
+  );
+  assert.equal((await control.poll(input(first))).command, "change_vpn");
 });

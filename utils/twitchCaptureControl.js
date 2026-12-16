@@ -434,6 +434,8 @@ function createCaptureControl({
       },
     );
     Object.assign(d, { vpnReady, vpnCountry });
+    // Busy companion heartbeats can update presence, but never claim work.
+    if (body.heartbeat === true) return { command: "heartbeat" };
     // A pending rotation is explicit work, even while the login queue is paused.
     if (["pending", "issued"].includes(d.rotationState)) {
       if (d.currentJobId) return { command: "wait_active" };
@@ -493,8 +495,9 @@ function createCaptureControl({
         { _id: "primary", currentJobId: j._id },
         { $unset: { currentJobId: "" } },
       );
-      j = null;
-      d.currentJobId = null;
+      // A completion can have changed the exit checkpoint after this poll's
+      // device read. Start any next handoff from a fresh poll, never this snapshot.
+      return { command: "wait_active" };
     }
     if (j && j.state !== "queued")
       return { command: "wait_active", job: jobView(j) };
@@ -713,6 +716,17 @@ function createCaptureControl({
       },
     );
     await release(j);
+    const checkpoint = await Devices.updateOne(
+      { _id: "primary", currentJobId: j._id },
+      {
+        $set: {
+          lastExitHash: j.exitHash,
+          lastCaptureAt: now(),
+          status: "waiting_vpn",
+        },
+      },
+    );
+    check(checkpoint.matchedCount === 1, "capture_checkpoint_changed");
     await Jobs.updateOne(
       { _id: j._id },
       { $set: { active: false, finishedAt: now() } },
@@ -721,11 +735,6 @@ function createCaptureControl({
       { _id: "primary", currentJobId: j._id },
       {
         $unset: { currentJobId: "" },
-        $set: {
-          lastExitHash: j.exitHash,
-          lastCaptureAt: now(),
-          status: "waiting_vpn",
-        },
       },
     );
     return {

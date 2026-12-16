@@ -259,6 +259,7 @@ async function tick() {
       try {
         const ip = await exitIp();
         await api("/poll", {
+          heartbeat: true,
           exitIp: ip,
           version: chrome.runtime.getManifest().version,
           nord: await nordStatus(),

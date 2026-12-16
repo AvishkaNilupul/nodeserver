@@ -104,3 +104,7 @@ under that exact hold and before any publisher mutation. Evidence explicitly
 records `server_assignment_ledger` and `remoteHostReads:false`; it does not claim
 a live scan of physical bot configurations. This rule affects only this isolated
 session/capture lab. Production recycling integration remains off.
+
+Busy companion heartbeats update presence only; they cannot receive credentials or
+consume a rotation command. A capture persists its exit checkpoint before its
+job becomes inactive; a stale device snapshot cannot advance the next handoff.
