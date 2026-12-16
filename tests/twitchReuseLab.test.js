@@ -188,14 +188,12 @@ test("one full test saves its marker before DELETE, verifies, releases exact hol
   await db
     .collection("availableaccounts")
     .updateOne({ _id: pool._id }, { $set: { soldGames: ["overwatch"] } });
-  await db
-    .collection("unclaimedaccounts")
-    .insertOne({
-      login: LOGIN,
-      status: "sold",
-      game: "Overwatch",
-      soldAt: new Date("2026-09-06"),
-    });
+  await db.collection("unclaimedaccounts").insertOne({
+    login: LOGIN,
+    status: "sold",
+    game: "Overwatch",
+    soldAt: new Date("2026-09-06"),
+  });
   const job = await prepared();
   assert.equal(state.deletes, 0);
   state.markerCheck = async () => {
@@ -419,3 +417,21 @@ for (const [name, collection, doc] of [
     await assert.rejects(lab.prepare(target, "operator"), /custody_blocked/);
     assert.equal(state.deletes, 0);
   });
+test("default reuse lifecycle uses server assignment custody without Pi or host reads", async () => {
+  await imported();
+  const local = createLab({
+    db,
+    Sessions,
+    Tests,
+    clientFactory,
+    now: () => clock,
+  });
+  const plan = await local.prepare(target, "operator");
+  assert.equal(plan.custody.fleet.source, "server_assignment_ledger");
+  assert.equal(plan.custody.fleet.remoteHostReads, false);
+  const result = await local.execute(String(plan._id));
+  assert.equal(result.result.verified, true);
+  assert.equal(result.active, false);
+  assert.equal(state.deletes, 1);
+  assert.equal(state.fleetCalls, 0);
+});

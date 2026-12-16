@@ -28,3 +28,8 @@ login. Raw exit IPs are transient; the server retains only hashes.
 A crashed/ambiguous capture remains visible in the dashboard. After three minutes
 an operator can close it and release only its exact hold. Disconnect tests remain
 independent and never enable same-game reuse.
+
+Browser sign-in, cookie collection and VPN switching run on the local Mac. The
+server provides queued credentials, checks its ownership/assignment records,
+holds the account and stores the encrypted jar. The capture/reuse lab has no Pi
+or remote bot-host SSH dependency.

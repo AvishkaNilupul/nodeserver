@@ -368,3 +368,33 @@ test("VPN configuration accepts bounded distinct countries only while paused", a
     "US",
   ]);
 });
+test("default capture handoff uses server assignments without bot-host modules or Pi", async () => {
+  const local = createCaptureControl({
+    db,
+    Devices,
+    Jobs,
+    now: () => clock,
+    lab: { ready: async () => {}, importJars: async () => ({ results: [] }) },
+  });
+  await local.ready();
+  await local.enqueue(["fixture"]);
+  await local.setPaused(false);
+  const r = await local.poll(input(first));
+  assert.equal(r.command, "login");
+  const j = await Jobs.findById(r.job.id).lean();
+  assert.equal(j.custody.fleet.source, "server_assignment_ledger");
+  assert.equal(j.custody.fleet.remoteHostReads, false);
+  assert.equal(j.custody.fleet.assignments, 0);
+});
+test("recorded container-only placement blocks capture even with no config filename", async () => {
+  await db
+    .collection("botaccounts")
+    .insertOne({
+      login: "fixture",
+      container: "noclaim-bot-1",
+      enabled: false,
+    });
+  const r = await control.enqueue(["fixture"]);
+  assert.equal(r.results[0].success, false);
+  assert.match(r.results[0].error, /custody_blocked_no_assignment/);
+});

@@ -18,7 +18,7 @@ The existing SOOP cookie collection and renewals are independent.
 
 1. Inspect current publisher grants and a selected game's exact claimed reward IDs.
 2. Prepare a test: live identity and connection checks, custody exclusions and
-   batched live fleet reads. No publisher mutation or pool hold yet.
+   recorded bot assignments. No publisher mutation or pool hold yet.
 3. Execute that saved test once: acquire an atomic pool hold; repeat exclusions;
    persist the fresh plan and attempt marker before the single DELETE. No retry,
    including after timeouts or process restarts. A second click cannot execute.
@@ -32,7 +32,7 @@ The existing SOOP cookie collection and renewals are independent.
 
 Only idle accounts qualify: available/unlisted/reviewed; no duplicate pool login
 or farm-token twin, active listing units, listed stock, reservation tags, pending
-delivery, renter/reseller assignment, rent-farm order, or live bot membership.
+delivery, renter/reseller assignment, rent-farm order, or recorded bot config/container membership.
 Sold accounts qualify only for the owner-confirmed Overwatch drop-access scope,
 with recorded sales older than fourteen days. Other sold scopes are blocked.
 Jobs expire before execution after fifteen minutes. A new jar version invalidates
@@ -92,3 +92,15 @@ are withheld unless this proof still matches the current peer and country.
 Capture still requires the same exit at start/end. Provider identity and location
 are reported by Nord; the changed exit is independently verified. Raw IPs are
 transient; only hashes are retained. The server's network route never changes.
+
+## Local workflow custody
+
+Owner decision, 2026-12-16: the isolated capture/reuse workflow runs independently
+of Pi and all remote bot-host SSH. The server's account, listing, delivery, lease,
+reservation and bot-assignment records govern eligibility. Both configFile and
+container assignments block a login, even when the bot is recorded as disabled.
+An atomic pool hold excludes concurrent allocation. Guards are checked again
+under that exact hold and before any publisher mutation. Evidence explicitly
+records `server_assignment_ledger` and `remoteHostReads:false`; it does not claim
+a live scan of physical bot configurations. This rule affects only this isolated
+session/capture lab. Production recycling integration remains off.
