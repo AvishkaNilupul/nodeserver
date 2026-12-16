@@ -92,6 +92,7 @@ function claimedEvidence({
         // an ID from a shared name or infer a mapping for a partial/imported set.
         check(
           sale.source === "noclaim" &&
+            !sale.snapshotEvidence &&
             groupSales.get(group) === 1 &&
             quantity > 1 &&
             rows.length === quantity &&
@@ -186,6 +187,13 @@ function claimedEvidence({
     source: "live_twitch_claimed_inventory",
     publisherDeliveryVerified: false,
     salesHash: fingerprint(JSON.stringify(sales)),
+    ...(sales.some((s) => s.snapshotEvidence)
+      ? {
+          snapshotEvidence: sales
+            .filter((s) => s.snapshotEvidence)
+            .map((s) => ({ saleId: String(s._id), ...s.snapshotEvidence })),
+        }
+      : {}),
   };
 }
 
@@ -212,7 +220,7 @@ function createClaimGate({
       "^" + pool.usernameLower.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "$",
       "i",
     );
-    const sales = await db
+    let sales = await db
       .collection("unclaimedaccounts")
       .find(
         {
@@ -223,11 +231,28 @@ function createClaimGate({
             { poolAccountId: String(pool._id) },
           ],
         },
-        { projection: { game: 1, soldAt: 1, drops: 1, source: 1 } },
+        {
+          projection: {
+            game: 1,
+            soldAt: 1,
+            drops: 1,
+            source: 1,
+            login: 1,
+            loginLower: 1,
+            poolAccountId: 1,
+            twitchId: 1,
+            userId: 1,
+          },
+        },
       )
       .sort({ _id: 1 })
       .toArray();
     saleAge(sales, now());
+    sales = await require("./twitchSoldSaleEvidence").recoverSaleSnapshots(
+      db,
+      pool,
+      sales,
+    );
     const names = [
       ...new Set(
         sales
