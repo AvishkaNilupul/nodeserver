@@ -636,3 +636,134 @@ test("a second-lane failure pauses both lanes without replaying either account",
   await runner.tick();
   assert.equal(await db.collection("twitchcapturejobs").countDocuments({}), 2);
 });
+
+test("legacy successful capture migrations wait for a free lane while completed local proofs still finalize", async () => {
+  const fourth = "fourth";
+  await db
+    .collection("unclaimedaccounts")
+    .insertOne({
+      login: fourth,
+      loginLower: fourth,
+      game: "Overwatch",
+      status: "sold",
+      soldAt: new Date("2026-09-01"),
+    });
+  await db
+    .collection("availableaccounts")
+    .insertOne({
+      usernameLower: fourth,
+      twitchId: "456",
+      status: "available",
+      soldGames: ["overwatch"],
+    });
+  const legacy = [];
+  for (const name of [login, "second", "third", fourth]) {
+    const row = {
+      login: name,
+      active: false,
+      state: "captured",
+      createdAt: new Date(clock.getTime() - 60000),
+    };
+    row._id = (
+      await db.collection("twitchcapturejobs").insertOne(row)
+    ).insertedId;
+    legacy.push(row);
+  }
+  const { runner, devices, batch } = await parallelFixture();
+  // These completed captures were produced by the old capture-only/server
+  // path. Their durable item references survive the switch to Mac execution.
+  await db
+    .collection("twitchdisconnectbatches")
+    .updateOne({ _id: batch._id }, { $set: { executionHost: "server" } });
+  for (const row of legacy)
+    await db
+      .collection("twitchdisconnectitems")
+      .updateOne(
+        { batchId: batch._id, login: row.login },
+        { $set: { state: "capturing", captureId: String(row._id) } },
+      );
+  await db
+    .collection("twitchdisconnectbatches")
+    .updateOne({ _id: batch._id }, { $set: { executionHost: "mac" } });
+  const localJobs = () =>
+    db
+      .collection("twitchcapturejobs")
+      .find({ batchId: batch._id, localDisconnect: true })
+      .toArray();
+  await runner.tick();
+  await runner.tick();
+  const first = await localJobs();
+  assert.equal(first.length, 2);
+  assert.deepEqual(first.map((j) => j.deviceId).sort(), [
+    "primary",
+    "secondary",
+  ]);
+  for (const row of first) devices[row.deviceId].currentJobId = row._id;
+  await runner.tick();
+  await runner.tick();
+  assert.equal((await localJobs()).length, 2);
+  const done = first.find((j) => j.deviceId === "secondary");
+  const held = first.find((j) => j.deviceId === "primary");
+  const proof = {
+    captureJobId: done._id,
+    executionHost: "mac",
+    active: false,
+    state: "verified",
+    holdReleasedAt: clock,
+  };
+  proof._id = (
+    await db.collection("twitchreusetests").insertOne(proof)
+  ).insertedId;
+  // finish() first marks the capture inactive, then clears its device slot.
+  // Finalize the saved proof even during the gap before that slot is cleared.
+  await db
+    .collection("twitchcapturejobs")
+    .updateOne(
+      { _id: done._id },
+      {
+        $set: {
+          active: false,
+          state: "captured",
+          localOutcome: "verified",
+          localTestId: proof._id,
+        },
+      },
+    );
+  await runner.tick();
+  const completed = await db
+    .collection("twitchdisconnectitems")
+    .findOne({ batchId: batch._id, login: done.login });
+  assert.equal(completed.state, "verified");
+  assert.equal((await localJobs()).length, 2);
+  await runner.tick();
+  assert.equal((await localJobs()).length, 2);
+  delete devices.secondary.currentJobId;
+  await runner.tick();
+  const after = await localJobs();
+  assert.equal(after.length, 3);
+  const next = after.find(
+    (j) => !first.some((prior) => String(prior._id) === String(j._id)),
+  );
+  assert.equal(next.deviceId, "secondary");
+  assert.notEqual(next.login, held.login);
+  assert.notEqual(next.login, done.login);
+  const migrated = await db
+    .collection("twitchdisconnectitems")
+    .findOne({ batchId: batch._id, login: next.login });
+  assert.equal(
+    migrated.priorCaptureId,
+    String(legacy.find((row) => row.login === next.login)._id),
+  );
+  await runner.tick();
+  assert.equal((await localJobs()).length, 3);
+  assert.equal(
+    await db
+      .collection("twitchcapturejobs")
+      .countDocuments({
+        _id: { $in: legacy.map((j) => j._id) },
+        state: "captured",
+        active: false,
+      }),
+    4,
+  );
+});

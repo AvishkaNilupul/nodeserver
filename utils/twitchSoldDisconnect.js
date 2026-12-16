@@ -322,6 +322,10 @@ function createSoldDisconnect({
         return;
       }
     }
+    // Legacy captures need a fresh local browser session. A retained captureId
+    // must not let that migration enqueue work when both device lanes are full.
+    // Completed local captures above can still retire their item without a slot.
+    if (batch.executionHost === "mac" && !lane) return;
     // Find the durable test before doing anything else, including after a crash
     // between lab.prepare() and saving its ID on this item.
     const prior = await tests.findOne(
@@ -658,7 +662,12 @@ function createSoldDisconnect({
         }
       }
       try {
-        await processItem(batch, item, lease, free?.control || capture);
+        await processItem(
+          batch,
+          item,
+          lease,
+          batch.executionHost === "mac" ? free?.control || null : capture,
+        );
       } catch (e) {
         const code = errorCode(e);
         const frame = String(e?.stack || "").match(
