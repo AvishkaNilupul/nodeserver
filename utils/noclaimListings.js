@@ -485,6 +485,14 @@ async function publishNoclaim(name, ctx = {}) {
   try {
     if (name === "gameflip") return await publishGameflip(p);
     if (QTY_MARKETS.includes(name)) return await publishVault(name, p);
+    // Internal copier context only. The route supplies its inputs in body.
+    // Stamp ownership atomically with creation, never promote a manual row.
+    if (name === "g2g" && c.g2gAutoCopy === true && !c.rowExtra) {
+      if (settings.getAutoFarm()?.g2gOneOfferPerGame !== true) {
+        return { success: false, message: "G2G home copying switched off" };
+      }
+      p.rowExtra = { origin: "auto", note: "no-claim auto-delivery" + require("./autofarmOffers").COPY_MARK };
+    }
     return await publishClaimAtSale(name, p);
   } catch (e) {
     console.error("no-claim publish to " + name + " failed:", e && e.message);
@@ -827,6 +835,19 @@ async function publishClaimAtSale(
     });
     externalId = r.externalId;
     price = r.price || priceUsd;
+  }
+  if (name === "g2g" && rowExtra?.origin === "auto") {
+    // Never attach a second row to a returned id. The copier keeps its
+    // durable HOLD on these ambiguous responses, even on a failed DB read.
+    let known;
+    try {
+      known = externalId && await MarketplaceListing.exists({ marketplace: "g2g", externalId: String(externalId) });
+    } catch {
+      return { success: false, message: "G2G publish could not verify offer id " + externalId };
+    }
+    if (!externalId || known) {
+      return { success: false, message: "G2G publish returned a missing or existing offer id " + (externalId || "") };
+    }
   }
   let row;
   try {

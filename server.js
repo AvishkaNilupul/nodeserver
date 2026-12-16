@@ -80,6 +80,8 @@ const steamSalesRoutes = require("./routes/steamSalesRoutes");
 const twitchFollowRoutes = require("./routes/twitchFollowRoutes");
 const twitchFollowRunner = require("./utils/twitchFollowRunner");
 const twitchClaimRoutes = require("./routes/twitchClaimRoutes");
+const twitchSessionRoutes = require("./routes/twitchSessionRoutes");
+const twitchCaptureRoutes = require("./routes/twitchCaptureRoutes");
 const digitalOceanRoutes = require("./routes/digitalOceanRoutes");
 const twoFactorRoutes = require("./routes/twoFactorRoutes");
 const settingsRoutes = require("./routes/settingsRoutes");
@@ -276,6 +278,8 @@ app.use(canonicalPath(path.join(__dirname, "public")));
 // express.json (so it can summarize the body); it hooks res 'finish' and is
 // fire-and-forget, so it can never block or break a request. See
 // middleware/auditRequest.js + utils/systemLog.js.
+// Device-key capture traffic carries its own job evidence; omit heartbeat audits.
+app.use("/api/twitch-capture-agent", twitchCaptureRoutes.agent);
 app.use(auditRequest);
 
 // =========================
@@ -477,6 +481,10 @@ app.get("/inventory", requireAdmin, enforce2fa, (req, res) => {
 // =========================
 app.get("/superadmin.html", requireSuperadmin, enforce2fa, (req, res) => {
   res.sendFile(path.join(__dirname, "public", "superadmin.html"));
+});
+
+app.get("/twitch-sessions.html", requireSuperadmin, enforce2fa, (_req, res) => {
+  res.set("Cache-Control", "no-store").sendFile(path.join(__dirname, "public", "twitch-sessions.html"));
 });
 
 app.get("/twitch-inventory.html", requireSuperadmin, enforce2fa, (req, res) => {
@@ -887,6 +895,8 @@ app.use(enforce2fa, twitchFollowRoutes);
 // so Twitch's inventory service sees N distinct "devices" landing at once.
 // Each route self-guards with requireAdmin — enforce2fa gates it behind 2FA.
 app.use(enforce2fa, twitchClaimRoutes);
+app.use(enforce2fa, twitchSessionRoutes);
+app.use(enforce2fa, twitchCaptureRoutes.admin);
 // DigitalOcean droplet creator API (routes/digitalOceanRoutes.js). Each route
 // self-guards with requireSuperadmin; enforce2fa gates it behind 2FA.
 app.use(enforce2fa, digitalOceanRoutes);
@@ -911,6 +921,9 @@ mongoose
   .connect(config.MONGO_URI)
   .then(() => {
     console.log("MongoDB connected");
+    require("./utils/twitchSoldDisconnect").startWorker().catch(() => {
+      console.error("[twitch-sold-test] worker initialization failed");
+    });
     // Bot configs may now be shared by several renters, so the old
     // one-renter-per-config unique index must go (Mongoose only ever creates
     // indexes, it never drops one whose options changed). No-op once dropped.
