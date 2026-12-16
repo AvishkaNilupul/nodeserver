@@ -165,22 +165,52 @@ function createCaptureControl({
     const device = await Devices.findById(deviceId).lean();
     if (device?.currentJobId) {
       const job = await Jobs.findById(device.currentJobId).lean();
-      if (job?.localDisconnect && job.batchId)
-        await db.collection("twitchdisconnectbatches").updateOne(
-          { _id: job.batchId, active: true },
-          {
-            $set: {
-              paused: true,
-              reason,
-              ...(/^(?:local|graphql|transport|integrity|publisher|sold|custody|session|token|identity|invalid|missing)_[a-z0-9_]{1,100}$/.test(
-                detail || "",
-              )
-                ? { localError: detail }
-                : {}),
-              updatedAt: now(),
+      if (job?.localDisconnect && job.batchId) {
+        const batch = await db
+          .collection("twitchdisconnectbatches")
+          .findOneAndUpdate(
+            {
+              _id: job.batchId,
+              active: true,
+              ...(deviceId === "primary"
+                ? {
+                    $or: [
+                      { deviceIds: deviceId },
+                      { deviceIds: { $exists: false } },
+                    ],
+                  }
+                : { deviceIds: deviceId }),
             },
-          },
-        );
+            {
+              $set: {
+                paused: true,
+                reason,
+                errorDeviceId: deviceId,
+                ...(/^(?:local|graphql|transport|integrity|publisher|sold|custody|session|token|identity|invalid|missing)_[a-z0-9_]{1,100}$/.test(
+                  detail || "",
+                )
+                  ? { localError: detail }
+                  : {}),
+                updatedAt: now(),
+              },
+            },
+            { returnDocument: "after" },
+          );
+        // The worker does not tick paused batches. Pause peer devices here so
+        // their queued jobs cannot receive credentials after this stop returns.
+        if (batch)
+          await Devices.updateMany(
+            {
+              _id: {
+                $in: (batch.deviceIds || ["primary"]).filter(
+                  (id) =>
+                    id !== deviceId && ["primary", "secondary"].includes(id),
+                ),
+              },
+            },
+            { $set: { paused: true, status: "batch_paused" } },
+          );
+      }
     }
     return { paused: true };
   }
