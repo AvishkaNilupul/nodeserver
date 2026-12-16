@@ -145,3 +145,11 @@ test("an unsupported-browser response stops submission and reports its exact fai
   assert.equal(f.messages[0].type, "capture_login_error");
   assert.equal(f.messages[0].reason, "browser_unsupported");
 });
+test("a rejected username stops without attempting a password", () => {
+  const f = fixture();
+  f.text("This username does not exist. Please try again.");
+  f.run();
+  assert.equal(f.counts().submitClicks, 0);
+  assert.equal(f.messages[0].type, "capture_login_error");
+  assert.equal(f.messages[0].reason, "login_failed");
+});

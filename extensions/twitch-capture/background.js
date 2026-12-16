@@ -158,7 +158,39 @@ async function tabLoaded(id) {
     chrome.tabs.onUpdated.addListener(onUpdate);
   });
 }
+async function prepareLoginTab(id) {
+  await chrome.scripting.executeScript({
+    target: { tabId: id },
+    func: () => {
+      window.localStorage.clear();
+      window.sessionStorage.clear();
+    },
+  });
+  // Register before reload so a fast cached page cannot race this listener.
+  await new Promise((resolve, reject) => {
+    const timeout = setTimeout(() => {
+      cleanup();
+      reject(new Error("login_timeout"));
+    }, 30000);
+    function cleanup() {
+      clearTimeout(timeout);
+      chrome.tabs.onUpdated.removeListener(updated);
+    }
+    function updated(tabId, info) {
+      if (tabId === id && info.status === "complete") {
+        cleanup();
+        resolve();
+      }
+    }
+    chrome.tabs.onUpdated.addListener(updated);
+    chrome.tabs.reload(id, { bypassCache: true }).catch(() => {
+      cleanup();
+      reject(new Error("login_failed"));
+    });
+  });
+}
 async function capture(job, initialIp) {
+  // A fresh page must not inherit the previous account's client-side auth state.
   active = { id: job.id, nonce: job.nonce, tabId: null, challenge: false };
   await chrome.storage.session.set({
     active: { id: job.id, login: job.login },
@@ -184,6 +216,7 @@ async function capture(job, initialIp) {
     });
     active.tabId = tab.id;
     await tabLoaded(tab.id);
+    await prepareLoginTab(tab.id);
     await chrome.scripting.executeScript({
       target: { tabId: tab.id },
       files: ["login.js"],
@@ -311,7 +344,7 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
     message.type === "capture_login_error" &&
     active &&
     sender.tab?.id === active.tabId &&
-    message.reason === "browser_unsupported"
+    ["browser_unsupported", "login_failed"].includes(message.reason)
   ) {
     active.failure = message.reason;
     respond({ ok: true });

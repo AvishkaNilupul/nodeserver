@@ -33,3 +33,7 @@ Browser sign-in, cookie collection and VPN switching run on the local Mac. The
 server provides queued credentials, checks its ownership/assignment records,
 holds the account and stores the encrypted jar. The capture/reuse lab has no Pi
 or remote bot-host SSH dependency.
+
+Before each sign-in the companion resets Twitch local/session storage and reloads
+the login page. Use this dedicated profile for capture; its Twitch preferences
+and sign-in state are deliberately temporary.

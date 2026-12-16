@@ -26,6 +26,14 @@
         return;
       }
       const text = document.body?.innerText || "";
+      if (/this username does not exist/i.test(text)) {
+        password = "";
+        clearInterval(interval);
+        chrome.runtime
+          .sendMessage({ type: "capture_login_error", reason: "login_failed" })
+          .catch(() => {});
+        return;
+      }
       if (/your browser is not currently supported/i.test(text)) {
         password = "";
         clearInterval(interval);

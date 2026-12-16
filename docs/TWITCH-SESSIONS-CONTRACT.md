@@ -112,3 +112,7 @@ job becomes inactive; a stale device snapshot cannot advance the next handoff.
 Each completed or failed login consumes its exit checkpoint. A retry requires a
 changed exit. Capture-owned browser tabs close before final cookie cleanup; other
 tabs are not touched. Unsupported-browser responses pause with an explicit reason.
+
+The local companion resets Twitch local/session storage and reloads the page
+before credential entry. It classifies username rejection as a failed sign-in,
+without changing the pool account's existence/suspension state.

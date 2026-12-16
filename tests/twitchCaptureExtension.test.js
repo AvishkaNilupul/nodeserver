@@ -207,7 +207,7 @@ test("capture closes only its created tab before final cookie cleanup", async ()
     }),
   });
   vm.runInContext(
-    'clearCookies=async()=>cleanupEvents.push("clear");tabLoaded=async()=>{};cookies=async()=>[{name:"login",value:"fixture"},{name:"auth-token",value:"synthetic_auth"}]',
+    'clearCookies=async()=>cleanupEvents.push("clear");tabLoaded=async()=>{};prepareLoginTab=async()=>{};cookies=async()=>[{name:"login",value:"fixture"},{name:"auth-token",value:"synthetic_auth"}]',
     f.context,
   );
   await vm.runInContext(
@@ -216,4 +216,42 @@ test("capture closes only its created tab before final cookie cleanup", async ()
   );
   assert.deepEqual(events, ["clear", "remove:42", "clear"]);
   assert.match(vm.runInContext("lastStatus", f.context), /Saved fixture/);
+});
+test("login preparation clears only the target page storage and subscribes before reloading", async () => {
+  const f = fixture(),
+    events = [];
+  let complete;
+  f.context.window = {
+    localStorage: { clear: () => events.push("local") },
+    sessionStorage: { clear: () => events.push("session") },
+  };
+  f.context.chrome.scripting = {
+    executeScript: async (o) => {
+      assert.equal(o.target.tabId, 42);
+      o.func();
+    },
+  };
+  f.context.chrome.tabs = {
+    onUpdated: {
+      addListener: (fn) => {
+        events.push("listen");
+        complete = fn;
+      },
+      removeListener: () => events.push("unlisten"),
+    },
+    reload: async (id, options) => {
+      assert.equal(id, 42);
+      assert.equal(options.bypassCache, true);
+      events.push("reload");
+      complete(42, { status: "complete" });
+    },
+  };
+  await vm.runInContext("prepareLoginTab(42)", f.context);
+  assert.deepEqual(events, [
+    "local",
+    "session",
+    "listen",
+    "reload",
+    "unlisten",
+  ]);
 });
