@@ -85,6 +85,14 @@ function makeRouters(provider = getCaptureControl) {
     "/ip",
     respond((_c, r) => ({ ip: peerIp(r) })),
   );
+  agent.get(
+    "/jobs/:id/checkpoint",
+    respond((c, r) => c.checkpoint(r.params.id)),
+  );
+  agent.post(
+    "/stop",
+    respond((c, r) => c.agentStop(r.body.reason)),
+  );
   agent.post(
     "/poll",
     respond((c, r) => c.poll({ ...r.body, exitIp: peerIp(r) })),

@@ -26,6 +26,13 @@ test.before(async () => {
       return { recorded: true };
     },
     status: async () => ({ device: { paused: true } }),
+    checkpoint: async (id) => ({
+      job: { id, state: "captured", active: false },
+    }),
+    agentStop: async (reason) => {
+      last = { reason };
+      return { paused: true };
+    },
   }));
   const app = express();
   app.use(express.json());
@@ -65,4 +72,26 @@ test("request-body and untrusted forwarded IPs cannot spoof the checkpoint", asy
     });
     assert.equal(last.exitIp, "127.0.0.1");
   }
+});
+test("job checkpoint and local stop require the existing scoped agent key", async () => {
+  assert.equal((await fetch(url + "/agent/jobs/123/checkpoint")).status, 401);
+  assert.equal(
+    (await fetch(url + "/agent/stop", { method: "POST" })).status,
+    401,
+  );
+  const r = await fetch(url + "/agent/jobs/123/checkpoint", {
+    headers: { Authorization: "Bearer fixture_key" },
+  });
+  assert.equal(r.headers.get("cache-control"), "no-store");
+  assert.equal((await r.json()).job.state, "captured");
+  const stop = await fetch(url + "/agent/stop", {
+    method: "POST",
+    headers: {
+      Authorization: "Bearer fixture_key",
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ reason: "capture_interrupted" }),
+  });
+  assert.equal((await stop.json()).paused, true);
+  assert.equal(last.reason, "capture_interrupted");
 });

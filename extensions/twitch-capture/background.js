@@ -5,12 +5,17 @@ let heartbeatBusy = false;
 let rotationActive = false;
 let lastNordStatus = null;
 let lastRotationStatus = "";
+let localStop = null;
 let running = false,
   active = null,
   lastStatus = "Pair the companion from the Twitch dashboard.";
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 async function api(path, body, method = "POST", timeoutMs = 180000) {
-  const { pairingKey } = await chrome.storage.local.get("pairingKey");
+  const { pairingKey } = await withDeadline(
+    chrome.storage.local.get("pairingKey"),
+    "local_state_unavailable",
+    5000,
+  );
   if (!pairingKey) throw new Error("pairing_required");
   const r = await fetch(SERVER + "/api/twitch-capture-agent" + path, {
     method,
@@ -23,8 +28,59 @@ async function api(path, body, method = "POST", timeoutMs = 180000) {
     signal: AbortSignal.timeout(timeoutMs),
   });
   const d = await r.json();
-  if (!r.ok || !d.success) throw new Error(d.error || "server_unavailable");
+  if (!r.ok || !d.success)
+    throw Object.assign(new Error(d.error || "server_unavailable"), {
+      retryable: r.status >= 500,
+    });
   return d;
+}
+async function apiRead(path, timeoutMs = 5000) {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      return await api(path, undefined, "GET", timeoutMs);
+    } catch (error) {
+      const transient =
+        error.retryable === true ||
+        ["TypeError", "TimeoutError", "AbortError", "SyntaxError"].includes(
+          error.name,
+        );
+      if (!transient || attempt === 2) throw error;
+      await wait(500 * (attempt + 1));
+    }
+  }
+}
+async function withDeadline(operation, reason, ms = 8000) {
+  let timer;
+  try {
+    return await Promise.race([
+      operation,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(reason)), ms);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+async function stopLocal(reason, id) {
+  localStop = { reason, id, notified: localStop?.notified === true };
+  lastStatus =
+    "Stopped locally: " +
+    reason.replaceAll("_", " ") +
+    ". Review the dashboard, then use Check queue & VPN.";
+  // A failed stop notification must not become an endless mutation retry loop.
+  if (!localStop.notified) {
+    localStop.notified = true;
+    try {
+      await api("/stop", { reason }, "POST", 10000);
+    } catch {}
+  }
+  try {
+    await withDeadline(
+      chrome.storage.session.set({ halt: localStop }),
+      "local_state_unavailable",
+    );
+  } catch {}
 }
 async function exitIp() {
   const data = await api("/ip", undefined, "GET", 8000);
@@ -45,11 +101,19 @@ async function rotateVpn(rotation, initialIp) {
   let stage = "bridge";
   lastStatus = "Switching NordVPN to " + rotation.countryCode + "…";
   try {
-    const previous = (await chrome.storage.session.get("rotation")).rotation;
+    const previous = (
+      await withDeadline(
+        chrome.storage.session.get("rotation"),
+        "local_state_unavailable",
+      )
+    ).rotation;
     if (previous?.id === rotation.id) throw new Error("rotation_needs_review");
-    await chrome.storage.session.set({
-      rotation: { id: rotation.id, countryCode: rotation.countryCode },
-    });
+    await withDeadline(
+      chrome.storage.session.set({
+        rotation: { id: rotation.id, countryCode: rotation.countryCode },
+      }),
+      "local_state_unavailable",
+    );
     try {
       await NordBridge.connect(rotation.countryCode, rotation.id);
     } catch (e) {
@@ -122,22 +186,97 @@ async function rotateVpn(rotation, initialIp) {
   }
 }
 async function cookies() {
-  return (await chrome.cookies.getAll({ domain: "twitch.tv" })).filter((c) =>
+  return (
+    await withDeadline(
+      chrome.cookies.getAll({ domain: "twitch.tv" }),
+      "cookie_access_failed",
+    )
+  ).filter((c) =>
     ["twitch.tv", "www.twitch.tv", "id.twitch.tv"].includes(
       c.domain.replace(/^\./, ""),
     ),
   );
 }
 async function clearCookies() {
-  for (const c of await cookies()) {
-    try {
-      await chrome.cookies.remove({
-        url: "https://" + c.domain.replace(/^\./, "") + (c.path || "/"),
-        name: c.name,
-        storeId: c.storeId,
-        ...(c.partitionKey ? { partitionKey: c.partitionKey } : {}),
-      });
-    } catch {}
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const current = await cookies();
+    if (!current.length) return;
+    if (current.length > 500) throw new Error("cookie_cleanup_failed");
+    await Promise.allSettled(
+      current.map((c) =>
+        withDeadline(
+          chrome.cookies.remove({
+            url: "https://" + c.domain.replace(/^\./, "") + (c.path || "/"),
+            name: c.name,
+            storeId: c.storeId,
+            ...(c.partitionKey ? { partitionKey: c.partitionKey } : {}),
+          }),
+          "cookie_cleanup_failed",
+        ),
+      ),
+    );
+  }
+  if ((await cookies()).length) throw new Error("cookie_cleanup_failed");
+}
+async function closeCaptureTab(id) {
+  if (id == null) return;
+  try {
+    await withDeadline(chrome.tabs.get(id), "capture_cleanup_failed");
+    await withDeadline(chrome.tabs.remove(id), "capture_cleanup_failed");
+  } catch (error) {
+    if (!/No tab with id|Invalid tab ID/i.test(error.message || ""))
+      throw new Error("capture_cleanup_failed");
+  }
+}
+async function cleanupCapture(id) {
+  let failure;
+  try {
+    await closeCaptureTab(id);
+  } catch (error) {
+    failure = error;
+  }
+  try {
+    await clearCookies();
+  } catch {
+    failure ||= new Error("cookie_cleanup_failed");
+  }
+  if (failure) throw failure;
+}
+async function recoverLocal(manual = false) {
+  const saved = await withDeadline(
+    chrome.storage.session.get(["active", "halt"]),
+    "local_state_unavailable",
+  );
+  const halt = localStop || saved.halt;
+  const marker = saved.active;
+  if (!halt && !marker) return true;
+  localStop = halt || null;
+  if (halt && !manual) {
+    lastStatus =
+      "Stopped locally: " +
+      halt.reason.replaceAll("_", " ") +
+      ". Review the dashboard, then use Check queue & VPN.";
+    return false;
+  }
+  const id = halt?.id || marker?.id;
+  try {
+    // Cleanup does not replay the login or release a server hold after interruption.
+    await cleanupCapture(marker?.tabId);
+    if (id && (await apiRead("/jobs/" + id + "/checkpoint")).job.active) {
+      await stopLocal("capture_interrupted", id);
+      return false;
+    }
+    await withDeadline(
+      chrome.storage.session.remove(["active", "halt"]),
+      "local_state_unavailable",
+    );
+    localStop = null;
+    lastStatus =
+      "Local cleanup verified. Use the dashboard to review or resume.";
+    return false; // Any next credential handoff uses a separate, fresh tick.
+  } catch {
+    await stopLocal("local_recovery_failed", id);
+    return false;
   }
 }
 async function tabLoaded(id) {
@@ -168,13 +307,17 @@ async function tabLoaded(id) {
   });
 }
 async function prepareLoginTab(id) {
-  await chrome.scripting.executeScript({
-    target: { tabId: id },
-    func: () => {
-      window.localStorage.clear();
-      window.sessionStorage.clear();
-    },
-  });
+  await withDeadline(
+    chrome.scripting.executeScript({
+      target: { tabId: id },
+      func: () => {
+        window.localStorage.clear();
+        window.sessionStorage.clear();
+      },
+    }),
+    "login_tab_unavailable",
+    15000,
+  );
   // Register before reload so a fast cached page cannot race this listener.
   await new Promise((resolve, reject) => {
     const timeout = setTimeout(() => {
@@ -201,12 +344,16 @@ async function prepareLoginTab(id) {
 async function capture(job, initialIp) {
   // A fresh page must not inherit the previous account's client-side auth state.
   active = { id: job.id, nonce: job.nonce, tabId: null, challenge: false };
-  await chrome.storage.session.set({
-    active: { id: job.id, login: job.login },
-  });
   lastStatus = "Signing in: " + job.login;
-  let tab;
+  let tab,
+    saveAttempted = false;
   try {
+    await withDeadline(
+      chrome.storage.session.set({
+        active: { id: job.id, login: job.login },
+      }),
+      "local_state_unavailable",
+    );
     if (job.vpnRequired) {
       const nord = await nordStatus();
       if (
@@ -219,25 +366,42 @@ async function capture(job, initialIp) {
         throw new Error("capture_vpn_not_ready");
     }
     await clearCookies();
-    tab = await chrome.tabs.create({
-      url: "https://www.twitch.tv/login",
-      active: true,
-    });
+    tab = await withDeadline(
+      chrome.tabs.create({
+        url: "https://www.twitch.tv/login",
+        active: true,
+      }),
+      "login_tab_unavailable",
+    );
     active.tabId = tab.id;
+    await withDeadline(
+      chrome.storage.session.set({
+        active: { id: job.id, login: job.login, tabId: tab.id },
+      }),
+      "local_state_unavailable",
+    );
     await tabLoaded(tab.id);
     await prepareLoginTab(tab.id);
-    await chrome.scripting.executeScript({
-      target: { tabId: tab.id },
-      files: ["login.js"],
-    });
-    await chrome.tabs.sendMessage(tab.id, {
-      type: "capture_login",
-      login: job.login,
-      password: job.password,
-    });
+    await withDeadline(
+      chrome.scripting.executeScript({
+        target: { tabId: tab.id },
+        files: ["login.js"],
+      }),
+      "login_tab_unavailable",
+      15000,
+    );
+    await withDeadline(
+      chrome.tabs.sendMessage(tab.id, {
+        type: "capture_login",
+        login: job.login,
+        password: job.password,
+      }),
+      "login_tab_unavailable",
+    );
     job.password = "";
     let captured;
-    for (let i = 0; i < 100; i++) {
+    const deadline = Date.now() + 100000;
+    for (let i = 0; i < 100 && Date.now() < deadline; i++) {
       if (active.challenge) throw new Error("login_challenge");
       if (active.failure) throw new Error(active.failure);
       const current = await cookies();
@@ -256,11 +420,17 @@ async function capture(job, initialIp) {
     if (!captured) throw new Error("login_timeout");
     const finalIp = await exitIp();
     if (finalIp !== initialIp) throw new Error("capture_exit_changed");
-    const result = await api("/jobs/" + job.id + "/capture", {
-      nonce: job.nonce,
-      cookies: captured,
-      exitIp: finalIp,
-    });
+    saveAttempted = true;
+    const result = await api(
+      "/jobs/" + job.id + "/capture",
+      {
+        nonce: job.nonce,
+        cookies: captured,
+        exitIp: finalIp,
+      },
+      "POST",
+      60000,
+    );
     captured = null;
     lastStatus =
       "Saved " +
@@ -269,6 +439,26 @@ async function capture(job, initialIp) {
       result.cookieCount +
       " cookies. Ready for the next VPN checkpoint.";
   } catch (e) {
+    let committed;
+    if (saveAttempted) {
+      try {
+        committed = (await apiRead("/jobs/" + job.id + "/checkpoint")).job;
+      } catch {}
+    }
+    if (
+      committed?.state === "captured" &&
+      !committed.active &&
+      committed.holdReleased
+    ) {
+      lastStatus =
+        "Saved " + job.login + " · server confirmed after a lost reply.";
+      return;
+    }
+    if (saveAttempted) {
+      // The upload may still commit. Do not race it with a failure/hold release.
+      await stopLocal("capture_result_uncertain", job.id);
+      return;
+    }
     const reason = [
       "login_challenge",
       "login_failed",
@@ -281,22 +471,37 @@ async function capture(job, initialIp) {
       : "capture_failed";
     lastStatus = "Paused: " + reason.replaceAll("_", " ");
     try {
-      await api("/jobs/" + job.id + "/failed", { nonce: job.nonce, reason });
+      await api(
+        "/jobs/" + job.id + "/failed",
+        { nonce: job.nonce, reason },
+        "POST",
+        10000,
+      );
     } catch {
-      /* Held server job stays visible for operator review. */
+      await stopLocal("capture_result_uncertain", job.id);
     }
   } finally {
     job.password = "";
-    if (tab)
-      try {
-        await chrome.tabs.remove(tab.id);
-      } catch {}
-    await clearCookies();
+    try {
+      await cleanupCapture(tab?.id);
+      await withDeadline(
+        chrome.storage.session.remove("active"),
+        "local_state_unavailable",
+      );
+    } catch (error) {
+      await stopLocal(
+        ["capture_cleanup_failed", "local_state_unavailable"].includes(
+          error.message,
+        )
+          ? error.message
+          : "cookie_cleanup_failed",
+        job.id,
+      );
+    }
     active = null;
-    await chrome.storage.session.remove("active");
   }
 }
-async function tick() {
+async function tick(manualRecovery = false) {
   if (running) {
     if ((active || rotationActive) && !heartbeatBusy) {
       heartbeatBusy = true;
@@ -316,10 +521,14 @@ async function tick() {
     }
     return;
   }
-  const { pairingKey } = await chrome.storage.local.get("pairingKey");
-  if (!pairingKey) return;
   running = true;
   try {
+    const { pairingKey } = await withDeadline(
+      chrome.storage.local.get("pairingKey"),
+      "local_state_unavailable",
+    );
+    if (!pairingKey) return;
+    if (!(await recoverLocal(manualRecovery))) return;
     const ip = await exitIp();
     const d = await api("/poll", {
       exitIp: ip,
@@ -328,7 +537,9 @@ async function tick() {
     });
     if (d.command === "login") await capture(d.job, ip);
     else if (d.command === "rotate_vpn") await rotateVpn(d.rotation, ip);
-    else
+    else if (d.command === "wait_active" && d.job?.active) {
+      await stopLocal("capture_interrupted", String(d.job._id));
+    } else
       lastStatus =
         {
           paused: "Paused from dashboard.",
@@ -342,6 +553,10 @@ async function tick() {
             "Nord bridge unavailable or disconnected. No new login started.",
         }[d.command] || "Ready";
   } catch (e) {
+    if (e.message === "local_state_unavailable") {
+      await stopLocal("local_state_unavailable");
+      return;
+    }
     lastStatus =
       e.message === "agent_unauthorized"
         ? "Pairing key is invalid. Pair this browser again."
@@ -395,7 +610,7 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
     return true;
   }
   if (message.type === "check") {
-    tick();
+    tick(true);
     respond({ ok: true });
   }
 });

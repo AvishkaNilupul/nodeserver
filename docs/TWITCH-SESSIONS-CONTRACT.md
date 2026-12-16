@@ -116,3 +116,28 @@ tabs are not touched. Unsupported-browser responses pause with an explicit reaso
 The local companion resets Twitch local/session storage and reloads the page
 before credential entry. It classifies username rejection as a failed sign-in,
 without changing the pool account's existence/suspension state.
+
+## Failure and retry expectations
+
+| Operation | Limit and outcome |
+| --- | --- |
+| Job checkpoint read | Three attempts, 0.5/1-second backoff; stop immediately on authentication or rate limiting. |
+| Cookie cleanup | Two removal passes and final empty-jar verification; failure blocks local dispatch and pauses the queue. |
+| Initial page load / reload | 30-second event deadline; unsubscribe on success, failure or timeout. |
+| Browser API / storage operation | Explicit watchdog (5–15 seconds depending on operation). |
+| Login result | 100-second deadline and 100-iteration cap; one form submission. |
+| Cookie upload | One 60-second request. A lost reply is reconciled through the read-only job checkpoint. An uncertain commit remains held for review. |
+| Failure/stop notification | One request per outcome; a failed notification cannot become an automatic mutation retry loop. |
+| Interrupted worker | No credential replay. Cleanup the recorded tab and cookies, pause, and require a closed server job before clearing local recovery state. |
+| Publisher disconnect | One durable attempt marker and one mutation. Verification is read-only; uncertain state requires review. |
+
+Concurrent ticks take the local lock before any asynchronous storage read.
+While local recovery is blocked, periodic ticks cannot claim credentials. The
+explicit companion Check action can verify recovery after operator review; any
+subsequent handoff uses a separate fresh tick. Server custody, nonce, exact hold,
+country/exit and one-attempt publisher guards remain in force.
+
+The paired-agent checkpoint exposes only job identity, state, cookie count and
+hold-release status. It never returns passwords, nonce material, token hashes,
+cookie values or the encrypted backup. The paired-agent stop can pause, without
+resuming or releasing a hold. Existing scoped bearer authentication is required.

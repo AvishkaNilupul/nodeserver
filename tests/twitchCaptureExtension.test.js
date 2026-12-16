@@ -105,6 +105,7 @@ async function rotationFixture(alwaysFail = false, lostReply = false) {
     },
     setInterval() {},
     setTimeout(fn, ms) {
+      if (ms >= 5000) return 1; // API responses resolve before their watchdogs.
       clock += ms;
       fn();
     },
@@ -133,7 +134,7 @@ async function rotationFixture(alwaysFail = false, lostReply = false) {
     ),
     context,
   );
-  await Promise.resolve();
+  await new Promise(setImmediate); // Drain the initial unpaired startup tick.
   key = "fixture_pairing_key";
   return { context, results, connects: () => connects, probes: () => probes };
 }
@@ -191,6 +192,7 @@ test("capture closes only its created tab before final cookie cleanup", async ()
   Object.assign(f.context.chrome, {
     tabs: {
       create: async () => ({ id: 42 }),
+      get: async () => ({ id: 42 }),
       remove: async (id) => events.push("remove:" + id),
       sendMessage: async () => {},
     },
@@ -290,4 +292,286 @@ test("a closed initial tab rejects and removes its load listener", async () => {
     /login_tab_unavailable/,
   );
   assert.equal(listeners.size, 0);
+});
+test("stubborn cookies stop cleanup after two removal attempts", async () => {
+  const f = fixture();
+  let removals = 0,
+    reads = 0;
+  f.context.chrome.cookies = {
+    getAll: async () => {
+      reads++;
+      return [
+        { name: "login", domain: ".twitch.tv", path: "/", value: "fixture" },
+      ];
+    },
+    remove: async () => {
+      removals++;
+      throw new Error("cookie API unavailable");
+    },
+  };
+  await assert.rejects(
+    vm.runInContext("clearCookies()", f.context),
+    /cookie_cleanup_failed/,
+  );
+  assert.equal(removals, 2);
+  assert.equal(reads, 3);
+});
+test("cleanup retries one transient removal failure and verifies the empty jar", async () => {
+  const f = fixture();
+  let removals = 0,
+    jar = [
+      { name: "login", domain: ".twitch.tv", path: "/", value: "fixture" },
+    ];
+  f.context.chrome.cookies = {
+    getAll: async () => jar,
+    remove: async () => {
+      if (++removals === 1) throw new Error("temporary");
+      jar = [];
+    },
+  };
+  await vm.runInContext("clearCookies()", f.context);
+  assert.equal(removals, 2);
+});
+test("read retries stop at three network failures and do not retry authorization or rate limits", async () => {
+  for (const status of [0, 401, 429]) {
+    const f = fixture();
+    await Promise.resolve();
+    f.key("fixture_pairing_key");
+    f.context.setTimeout = (fn, ms) => {
+      if (ms < 5000) fn();
+      return 1;
+    };
+    let requests = 0;
+    f.context.fetch = async () => {
+      requests++;
+      if (!status) throw new TypeError("Failed to fetch");
+      return {
+        ok: false,
+        status,
+        json: async () => ({ success: false, error: "request_denied" }),
+      };
+    };
+    await assert.rejects(
+      vm.runInContext('apiRead("/jobs/fixture/checkpoint")', f.context),
+    );
+    assert.equal(requests, status ? 1 : 3);
+  }
+});
+async function captureFaultFixture() {
+  const f = await rotationFixture(),
+    events = [],
+    saved = {},
+    requests = [];
+  let outcome = "saved";
+  f.context.chrome.runtime.getManifest = () => ({ version: "0.2.6" });
+  f.context.chrome.storage.session = {
+    get: async () => ({ ...saved }),
+    set: async (v) => Object.assign(saved, v),
+    remove: async (keys) => {
+      for (const key of [].concat(keys)) delete saved[key];
+    },
+  };
+  f.context.chrome.tabs = {
+    get: async () => ({ id: 42 }),
+    create: async () => {
+      events.push("create");
+      return { id: 42 };
+    },
+    remove: async (id) => events.push("close:" + id),
+    sendMessage: async () => events.push("submit"),
+  };
+  f.context.chrome.scripting = { executeScript: async () => {} };
+  f.context.fetch = async (url, options) => {
+    requests.push({ url, method: options.method });
+    if (url.endsWith("/ip"))
+      return {
+        ok: true,
+        json: async () => ({ success: true, ip: "198.51.100.1" }),
+      };
+    if (url.endsWith("/capture")) throw new TypeError("Lost reply");
+    if (url.endsWith("/checkpoint")) {
+      if (outcome === "offline") throw new TypeError("Failed to fetch");
+      return {
+        ok: true,
+        json: async () => ({
+          success: true,
+          job: {
+            state: outcome === "active" ? "logging_in" : "captured",
+            active: outcome === "active",
+            holdReleased: outcome !== "active",
+          },
+        }),
+      };
+    }
+    if (url.endsWith("/failed") && outcome === "offline")
+      throw new TypeError("Failed to fetch");
+    return {
+      ok: true,
+      json: async () => ({ success: true, command: "paused" }),
+    };
+  };
+  f.context.events = events;
+  vm.runInContext(
+    'clearCookies=async()=>events.push("clear");tabLoaded=async()=>{};prepareLoginTab=async()=>{};cookies=async()=>[{name:"login",value:"fixture"},{name:"auth-token",value:"synthetic_auth"}]',
+    f.context,
+  );
+  return {
+    ...f,
+    events,
+    saved,
+    requests,
+    outcome: (v) => {
+      outcome = v;
+    },
+  };
+}
+const captureCall =
+  'capture({id:"fixture_job",nonce:"fixture_nonce",login:"fixture",password:"synthetic_password"},"198.51.100.1")';
+test("a lost save reply is reconciled by one read without repeating upload or login", async () => {
+  const f = await captureFaultFixture();
+  await vm.runInContext(captureCall, f.context);
+  assert.equal(f.requests.filter((r) => r.url.endsWith("/capture")).length, 1);
+  assert.equal(
+    f.requests.filter((r) => r.url.endsWith("/checkpoint")).length,
+    1,
+  );
+  assert.equal(f.requests.filter((r) => r.url.endsWith("/failed")).length, 0);
+  assert.equal(f.events.filter((x) => x === "submit").length, 1);
+  assert.match(vm.runInContext("lastStatus", f.context), /server confirmed/);
+  assert.equal(f.saved.active, undefined);
+});
+test("an uncertain save stops locally without racing its commit or retrying mutations", async () => {
+  const f = await captureFaultFixture();
+  f.outcome("offline");
+  await vm.runInContext(captureCall, f.context);
+  for (let i = 0; i < 4; i++) await vm.runInContext("tick()", f.context);
+  assert.equal(f.requests.filter((r) => r.url.endsWith("/capture")).length, 1);
+  assert.equal(
+    f.requests.filter((r) => r.url.endsWith("/checkpoint")).length,
+    3,
+  );
+  assert.equal(f.requests.filter((r) => r.url.endsWith("/failed")).length, 0);
+  assert.equal(f.requests.filter((r) => r.url.endsWith("/stop")).length, 1);
+  assert.equal(f.requests.filter((r) => r.url.endsWith("/poll")).length, 0);
+  assert.equal(f.saved.halt.reason, "capture_result_uncertain");
+});
+test("a failed login notification is sent once before local review blocks further work", async () => {
+  const f = await captureFaultFixture();
+  f.outcome("offline");
+  f.context.chrome.tabs.sendMessage = async () => {
+    throw new Error("tab closed");
+  };
+  await vm.runInContext(captureCall, f.context);
+  for (let i = 0; i < 3; i++) await vm.runInContext("tick()", f.context);
+  assert.equal(f.requests.filter((r) => r.url.endsWith("/failed")).length, 1);
+  assert.equal(f.requests.filter((r) => r.url.endsWith("/capture")).length, 0);
+  assert.equal(f.requests.filter((r) => r.url.endsWith("/stop")).length, 1);
+  assert.equal(f.requests.filter((r) => r.url.endsWith("/poll")).length, 0);
+});
+test("failed final cleanup blocks all later credential polls", async () => {
+  const f = await captureFaultFixture();
+  vm.runInContext(
+    'let clears=0;clearCookies=async()=>{if(++clears>1)throw Error("cookie_cleanup_failed")}',
+    f.context,
+  );
+  await vm.runInContext(captureCall, f.context);
+  for (let i = 0; i < 4; i++) await vm.runInContext("tick()", f.context);
+  assert.equal(f.saved.halt.reason, "cookie_cleanup_failed");
+  assert.equal(f.requests.filter((r) => r.url.endsWith("/poll")).length, 0);
+  assert.equal(f.requests.filter((r) => r.url.endsWith("/stop")).length, 1);
+});
+test("an interrupted worker preserves the hold and requires a closed job before local recovery", async () => {
+  const f = await captureFaultFixture();
+  f.outcome("active");
+  f.saved.active = { id: "fixture_job", login: "fixture", tabId: 42 };
+  await vm.runInContext("tick()", f.context);
+  assert.equal(f.saved.halt.reason, "capture_interrupted");
+  assert.equal(f.requests.filter((r) => r.url.endsWith("/poll")).length, 0);
+  assert.equal(f.events.filter((x) => x === "submit").length, 0);
+  await vm.runInContext("tick()", f.context);
+  assert.equal(f.requests.filter((r) => r.url.endsWith("/stop")).length, 1);
+  f.outcome("saved");
+  await vm.runInContext("tick(true)", f.context);
+  assert.equal(f.saved.halt, undefined);
+  assert.equal(f.saved.active, undefined);
+  assert.equal(f.requests.filter((r) => r.url.endsWith("/poll")).length, 0);
+  await vm.runInContext("tick()", f.context);
+  assert.equal(f.requests.filter((r) => r.url.endsWith("/poll")).length, 1);
+});
+test("simultaneous ticks lock before the asynchronous pairing read", async () => {
+  const f = await captureFaultFixture();
+  let resolve,
+    reads = 0;
+  f.context.chrome.storage.local.get = () => {
+    reads++;
+    if (reads > 1)
+      return Promise.resolve({ pairingKey: "fixture_pairing_key" });
+    return new Promise((r) => {
+      resolve = r;
+    });
+  };
+  const first = vm.runInContext("tick()", f.context);
+  await vm.runInContext("tick()", f.context);
+  resolve({ pairingKey: "fixture_pairing_key" });
+  await first;
+  assert.equal(reads, 3); // One dispatch tick plus keys for IP and poll requests.
+  assert.equal(f.requests.filter((r) => r.url.endsWith("/poll")).length, 1);
+});
+test("an empty login cookie jar ends at its deadline after one submission", async () => {
+  const f = await captureFaultFixture();
+  vm.runInContext("cookies=async()=>[]", f.context);
+  await vm.runInContext(captureCall, f.context);
+  assert.equal(f.events.filter((x) => x === "submit").length, 1);
+  assert.equal(f.requests.filter((r) => r.url.endsWith("/failed")).length, 1);
+  assert.equal(f.requests.filter((r) => r.url.endsWith("/capture")).length, 0);
+  assert.match(vm.runInContext("lastStatus", f.context), /login timeout/);
+  assert.equal(vm.runInContext("active", f.context), null);
+});
+test("failed tab closure still attempts cookie cleanup and prevents the next login", async () => {
+  const f = await captureFaultFixture();
+  f.context.chrome.tabs.remove = async () => {
+    throw new Error("browser unavailable");
+  };
+  await vm.runInContext(captureCall, f.context);
+  assert.equal(f.events.filter((x) => x === "clear").length, 2);
+  assert.equal(f.saved.halt.reason, "capture_cleanup_failed");
+  await vm.runInContext("tick()", f.context);
+  assert.equal(f.requests.filter((r) => r.url.endsWith("/poll")).length, 0);
+});
+test("a lost credential response ends in review rather than repeated credential polls", async () => {
+  const f = await captureFaultFixture();
+  const baseFetch = f.context.fetch;
+  let polls = 0;
+  f.context.fetch = async (url, options) => {
+    if (!url.endsWith("/poll")) return baseFetch(url, options);
+    polls++;
+    if (polls === 1) throw new TypeError("Lost credential reply");
+    return {
+      ok: true,
+      json: async () => ({
+        success: true,
+        command: "wait_active",
+        job: { _id: "fixture_job", active: true },
+      }),
+    };
+  };
+  for (let i = 0; i < 4; i++) await vm.runInContext("tick()", f.context);
+  assert.equal(polls, 2);
+  assert.equal(f.events.filter((x) => x === "submit").length, 0);
+  assert.equal(f.saved.halt.reason, "capture_interrupted");
+  assert.equal(f.requests.filter((r) => r.url.endsWith("/stop")).length, 1);
+});
+test("an unavailable pairing-key read times out before any request is sent", async () => {
+  const f = fixture();
+  await new Promise(setImmediate);
+  f.context.chrome.storage.local.get = () => new Promise(() => {});
+  f.context.setTimeout = (fn) => {
+    fn();
+    return 1;
+  };
+  await assert.rejects(
+    vm.runInContext('api("/poll", {})', f.context),
+    /local_state_unavailable/,
+  );
+  assert.equal(f.calls.length, 0);
 });

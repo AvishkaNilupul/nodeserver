@@ -124,6 +124,38 @@ function createCaptureControl({
     );
     return status();
   }
+  async function agentStop(reason) {
+    check(
+      [
+        "cookie_cleanup_failed",
+        "capture_cleanup_failed",
+        "capture_interrupted",
+        "capture_result_uncertain",
+        "local_state_unavailable",
+        "local_recovery_failed",
+      ].includes(reason),
+      "invalid_stop_reason",
+      400,
+    );
+    await Devices.updateOne(
+      { _id: "primary" },
+      { $set: { paused: true, status: reason, lastSeenAt: now() } },
+    );
+    return { paused: true };
+  }
+  async function checkpoint(id) {
+    const j = await getJob(id);
+    return {
+      job: {
+        id: String(j._id),
+        login: j.login,
+        state: j.state,
+        active: j.active,
+        cookieCount: j.cookieCount,
+        holdReleased: !!j.holdReleasedAt,
+      },
+    };
+  }
   async function setVpn(body) {
     check(
       ["manual", "automatic"].includes(body?.mode),
@@ -777,6 +809,8 @@ function createCaptureControl({
     pair,
     auth,
     setPaused,
+    agentStop,
+    checkpoint,
     setVpn,
     rotateNow,
     rotationResult,
