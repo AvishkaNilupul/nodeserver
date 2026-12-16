@@ -248,3 +248,229 @@ test("token, integrity and unknown failures are never retried by the claim gate"
     assert.equal(reads, 1);
   }
 });
+
+function fullCandidateFixture() {
+  const f = fixture();
+  f.sales[0].source = "noclaim";
+  f.sales[0].drops = Array.from({ length: 3 }, () => ({
+    game: "Overwatch",
+    name: "Reward",
+    campaign: "Event",
+    itemKey: "reward|overwatch",
+  }));
+  f.campaigns[0].drops = Array.from({ length: 3 }, (_, i) => ({
+    name: "Reward",
+    dropId: "time-based-" + i,
+    benefitId: "benefit-" + i,
+  }));
+  f.inventory.drops = Array.from({ length: 3 }, (_, i) => ({
+    benefitId: "benefit-" + i,
+    dropId: "claimed-" + i,
+    gameId: "515025",
+    count: 1,
+    awardedAt: "2026-11-20",
+    source: "gameEventDrop",
+  }));
+  return f;
+}
+
+test("a generated no-claim duplicate-name group requires all exact candidate benefits, never one arbitrary match", () => {
+  const r = claimedEvidence(fullCandidateFixture());
+  assert.deepEqual(r.rewards.map((r) => r.benefitId).sort(), [
+    "benefit-0",
+    "benefit-1",
+    "benefit-2",
+  ]);
+  assert.equal(r.rewards.length, 3);
+  assert.ok(r.rewards.every((r) => r.quantity === 1 && r.claimedCount === 1));
+  assert.equal(r.publisherDeliveryVerified, false);
+});
+
+for (const [name, change] of [
+  ["missing generated-snapshot source", (f) => delete f.sales[0].source],
+  [
+    "manual snapshot",
+    (f) => {
+      f.sales[0].source = "manual";
+    },
+  ],
+  [
+    "imported snapshot",
+    (f) => {
+      f.sales[0].source = "operator_import";
+    },
+  ],
+  [
+    "other producer",
+    (f) => {
+      f.sales[0].source = "webbot";
+    },
+  ],
+  ["missing time-based ID", (f) => delete f.campaigns[0].drops[1].dropId],
+  [
+    "duplicate time-based ID",
+    (f) => {
+      f.campaigns[0].drops[1].dropId = f.campaigns[0].drops[0].dropId;
+    },
+  ],
+  ["missing benefit ID", (f) => delete f.campaigns[0].drops[1].benefitId],
+  [
+    "shared benefit ID",
+    (f) => {
+      f.campaigns[0].drops[1].benefitId = f.campaigns[0].drops[0].benefitId;
+    },
+  ],
+  [
+    "only a subset was sold",
+    (f) => {
+      f.sales[0].drops.pop();
+    },
+  ],
+  [
+    "sold multiplicity exceeds catalog",
+    (f) => {
+      f.sales[0].drops.push({ ...f.sales[0].drops[0] });
+    },
+  ],
+  [
+    "catalog has additional same-name candidate",
+    (f) => {
+      f.campaigns[0].drops.push({
+        name: "Reward",
+        dropId: "extra-time-based",
+        benefitId: "extra-benefit",
+      });
+    },
+  ],
+  [
+    "two sold rows contribute to the same group",
+    (f) => {
+      f.sales.push({
+        ...f.sales[0],
+        _id: "second-sale",
+        drops: f.sales[0].drops.map((r) => ({ ...r })),
+      });
+    },
+  ],
+])
+  test("full candidate proof rejects " + name, () => {
+    const f = fullCandidateFixture();
+    change(f);
+    assert.throws(() => claimedEvidence(f), /sold_benefit_ambiguous/);
+  });
+
+for (const [name, change, code] of [
+  [
+    "one exact candidate missing",
+    (f) => {
+      f.inventory.drops.pop();
+    },
+    "sold_reward_not_claimed",
+  ],
+  [
+    "same-name claim with another benefit",
+    (f) => {
+      f.inventory.drops[1].benefitId = "unrelated";
+      f.inventory.drops[1].name = "Reward";
+    },
+    "sold_reward_not_claimed",
+  ],
+  [
+    "duplicate claimed row",
+    (f) => {
+      f.inventory.drops.push({ ...f.inventory.drops[0] });
+    },
+    "sold_reward_not_claimed",
+  ],
+  [
+    "wrong game for a candidate",
+    (f) => {
+      f.inventory.drops[1].gameId = "other-game";
+    },
+    "sold_reward_not_claimed",
+  ],
+  [
+    "in-progress claim without game-event proof",
+    (f) => {
+      f.inventory.drops[1].source = "inProgressClaimed";
+    },
+    "sold_reward_not_claimed",
+  ],
+  [
+    "one candidate has zero quantity",
+    (f) => {
+      f.inventory.drops[1].count = 0;
+    },
+    "sold_reward_quantity_incomplete",
+  ],
+  [
+    "one candidate has fractional quantity",
+    (f) => {
+      f.inventory.drops[1].count = 0.5;
+    },
+    "sold_reward_quantity_incomplete",
+  ],
+  [
+    "one candidate predates campaign",
+    (f) => {
+      f.inventory.drops[1].awardedAt = "2026-10-01";
+    },
+    "sold_reward_campaign_unproven",
+  ],
+  [
+    "one candidate postdates campaign",
+    (f) => {
+      f.inventory.drops[1].awardedAt = "2026-12-10";
+    },
+    "sold_reward_campaign_unproven",
+  ],
+  [
+    "one matching copy remains unclaimed",
+    (f) => {
+      f.inventory.inProgress.push({
+        game: "Overwatch",
+        campaign: "Event",
+        name: "Reward",
+        claimed: false,
+      });
+    },
+    "sold_reward_still_unclaimed",
+  ],
+  [
+    "wrong account identity",
+    (f) => {
+      f.inventory.twitchId = "different-account";
+    },
+    "claim_identity_mismatch",
+  ],
+])
+  test("full candidate proof retains the guard for " + name, () => {
+    const f = fullCandidateFixture();
+    change(f);
+    assert.throws(() => claimedEvidence(f), new RegExp(code));
+  });
+
+for (const placement of ["before", "after"])
+  test("full candidate proof rejects a benefit also promised under another name " + placement + " the group", () => {
+    const f = fullCandidateFixture();
+    f.campaigns[0].drops.push({
+      name: "Alias reward",
+      dropId: "alias-time-based",
+      benefitId: "benefit-0",
+    });
+    const alias = {
+      name: "Alias reward",
+      game: "Overwatch",
+      campaign: "Event",
+      itemKey: "alias reward|overwatch",
+    };
+    if (placement === "before") f.sales[0].drops.unshift(alias);
+    else f.sales[0].drops.push(alias);
+    assert.throws(() => claimedEvidence(f), /sold_benefit_ambiguous/);
+  });
+
+test("full candidate proof rejects a whitespace-only time-based ID", () => {
+  const f = fullCandidateFixture();
+  f.campaigns[0].drops[1].dropId = "   ";
+  assert.throws(() => claimedEvidence(f), /sold_benefit_ambiguous/);
+});

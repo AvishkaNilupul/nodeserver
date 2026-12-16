@@ -45,12 +45,20 @@ function claimedEvidence({
     "claim_inventory_missing",
   );
   const rewards = [];
+  const groupKey = (item) => normal(item.campaign) + "|" + normal(item.name);
+  const groupSales = new Map();
+  for (const sale of sales) {
+    if (!Array.isArray(sale.drops)) continue;
+    for (const key of new Set(sale.drops.map(groupKey)))
+      groupSales.set(key, (groupSales.get(key) || 0) + 1);
+  }
   for (const sale of sales) {
     check(
       Array.isArray(sale.drops) && sale.drops.length > 0,
       "sold_reward_snapshot_missing",
     );
     const needed = new Map();
+    const coveredGroups = new Set();
     for (const item of sale.drops) {
       check(
         isOverwatch(item.game) && item.name && item.campaign,
@@ -65,7 +73,6 @@ function claimedEvidence({
         (d) => normal(d.name) === normal(item.name),
       );
       const ids = [...new Set(rows.map((d) => d.benefitId).filter(Boolean))];
-      check(ids.length === 1, "sold_benefit_ambiguous");
       const start = new Date(campaign.startAt).getTime();
       const end = new Date(campaign.endAt).getTime();
       check(
@@ -76,6 +83,46 @@ function claimedEvidence({
           start < end,
         "campaign_window_missing",
       );
+      if (ids.length > 1) {
+        const group = groupKey(item);
+        if (coveredGroups.has(group)) continue;
+        const quantity = sale.drops.filter((d) => groupKey(d) === group).length;
+        // Generated no-claim snapshots retain one entry per earned drop but
+        // omit its IDs. Verify the entire canonical candidate set; never pick
+        // an ID from a shared name or infer a mapping for a partial/imported set.
+        check(
+          sale.source === "noclaim" &&
+            groupSales.get(group) === 1 &&
+            quantity > 1 &&
+            rows.length === quantity &&
+            ids.length === quantity &&
+            rows.every(
+              (d) => typeof d.dropId === "string" && d.dropId.trim(),
+            ) &&
+            new Set(rows.map((d) => d.dropId)).size === quantity &&
+            ids.every(
+              (id) =>
+                typeof id === "string" &&
+                id.trim() &&
+                campaign.drops.filter((d) => d.benefitId === id).length === 1,
+            ),
+          "sold_benefit_ambiguous",
+        );
+        for (const benefitId of ids)
+          needed.set(campaign.campaignId + ":" + benefitId, {
+            campaign,
+            item,
+            benefitId,
+            quantity: 1,
+            start,
+            end,
+            mapping: "complete_campaign_candidate_set",
+            soldGroupQuantity: quantity,
+          });
+        coveredGroups.add(group);
+        continue;
+      }
+      check(ids.length === 1, "sold_benefit_ambiguous");
       const key = campaign.campaignId + ":" + ids[0];
       const prior = needed.get(key);
       needed.set(key, {
@@ -126,6 +173,9 @@ function claimedEvidence({
         rewardId: drop.dropId,
         quantity: r.quantity,
         claimedCount: drop.count,
+        ...(r.mapping
+          ? { mapping: r.mapping, soldGroupQuantity: r.soldGroupQuantity }
+          : {}),
       });
     }
   }
@@ -173,7 +223,7 @@ function createClaimGate({
             { poolAccountId: String(pool._id) },
           ],
         },
-        { projection: { game: 1, soldAt: 1, drops: 1 } },
+        { projection: { game: 1, soldAt: 1, drops: 1, source: 1 } },
       )
       .sort({ _id: 1 })
       .toArray();
