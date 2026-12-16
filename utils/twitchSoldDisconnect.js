@@ -356,7 +356,11 @@ function createSoldDisconnect({
       const existing = await db
         .collection("twitchcapturejobs")
         .findOne({ login: item.login }, { sort: { createdAt: -1 } });
-      if (existing?.localDisconnect && existing.batchId === batch._id) {
+      if (
+        existing?.localDisconnect &&
+        existing.batchId === batch._id &&
+        !item.forceFreshLocal
+      ) {
         await update(item, {
           state: "capturing",
           captureId: String(existing._id),
@@ -377,6 +381,7 @@ function createSoldDisconnect({
       await update(item, {
         state: "capturing",
         captureId: String(queued.id),
+        forceFreshLocal: false,
         ...(item.captureId ? { priorCaptureId: item.captureId } : {}),
       });
       return;
@@ -498,6 +503,21 @@ function createSoldDisconnect({
         20000,
       );
       renew.unref();
+      const device = (await capture.status()).device;
+      if (device.paused) {
+        const source =
+          device.rotation?.state === "failed"
+            ? device.rotation.reason
+            : device.status;
+        const reason = /^[a-z][a-z0-9_]{1,100}$/.test(source || "")
+          ? "capture_" + source
+          : "capture_queue_paused";
+        await batches.updateOne(
+          { _id: batch._id, leaseOwner: lease },
+          { $set: { paused: true, reason, updatedAt: now() } },
+        );
+        return;
+      }
       const item = await items.findOne(
         {
           batchId: batch._id,

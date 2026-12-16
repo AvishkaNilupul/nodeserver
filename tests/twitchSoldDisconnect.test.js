@@ -376,19 +376,17 @@ test("Mac mode queues a local capture even when a stored jar exists, without ser
     holdReleasedAt: clock,
   };
   t._id = (await db.collection("twitchreusetests").insertOne(t)).insertedId;
-  await db
-    .collection("twitchcapturejobs")
-    .updateOne(
-      { _id: j._id },
-      {
-        $set: {
-          state: "captured",
-          active: false,
-          localOutcome: "verified",
-          localTestId: t._id,
-        },
+  await db.collection("twitchcapturejobs").updateOne(
+    { _id: j._id },
+    {
+      $set: {
+        state: "captured",
+        active: false,
+        localOutcome: "verified",
+        localTestId: t._id,
       },
-    );
+    },
+  );
   await service.tick();
   assert.equal((await item()).state, "verified");
   assert.equal(calls.execute, 0);
@@ -412,5 +410,48 @@ test("migration to Mac preserves the previous successful capture and creates onl
   assert.notEqual(r.captureId, old);
   await service.tick();
   assert.equal(calls.capture, 2);
+  assert.equal(calls.execute, 0);
+});
+
+test("a device-level VPN pause propagates to the batch while a capture is only queued", async () => {
+  await service.start();
+  device.paused = true;
+  device.status = "vpn_failed";
+  device.rotation = { state: "failed", reason: "vpn_rotation_timeout" };
+  await service.tick();
+  const s = await service.status();
+  assert.equal(s.batch.paused, true);
+  assert.equal(s.batch.reason, "capture_vpn_rotation_timeout");
+  assert.equal(calls.capture, 0);
+});
+test("explicit pre-attempt local recovery creates one fresh context without retrying a publisher request", async () => {
+  const s = await service.start();
+  await db
+    .collection("twitchdisconnectbatches")
+    .updateOne({ active: true }, { $set: { executionHost: "mac" } });
+  const old = (
+    await db
+      .collection("twitchcapturejobs")
+      .insertOne({
+        login,
+        localDisconnect: true,
+        batchId: s.batch._id,
+        state: "captured",
+        active: false,
+        createdAt: clock,
+      })
+  ).insertedId;
+  await db
+    .collection("twitchdisconnectitems")
+    .updateOne(
+      { login },
+      { $set: { forceFreshLocal: true, priorCaptureId: String(old) } },
+    );
+  await service.tick();
+  assert.equal(calls.capture, 1);
+  assert.equal((await item()).forceFreshLocal, false);
+  assert.notEqual((await item()).captureId, String(old));
+  await service.tick();
+  assert.equal(calls.capture, 1);
   assert.equal(calls.execute, 0);
 });

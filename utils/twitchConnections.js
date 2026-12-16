@@ -375,10 +375,19 @@ function createClient({
     identity(user, expected);
     requireValue(
       Array.isArray(user.inventory?.gameEventDrops) &&
-        Array.isArray(user.inventory?.dropCampaignsInProgress),
+        Object.hasOwn(user.inventory, "dropCampaignsInProgress") &&
+        (user.inventory.dropCampaignsInProgress === null ||
+          Array.isArray(user.inventory.dropCampaignsInProgress)),
       "missing_inventory",
     );
-    return { userId: user.id, login: user.login, inventory: user.inventory };
+    return {
+      userId: user.id,
+      login: user.login,
+      inventory: {
+        ...user.inventory,
+        dropCampaignsInProgress: user.inventory.dropCampaignsInProgress ?? [],
+      },
+    };
   }
 
   async function observe(target) {

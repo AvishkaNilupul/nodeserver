@@ -575,3 +575,34 @@ test("local raw inventory is identity checked and contains no session credential
   assert.ok(Array.isArray(r.inventory.gameEventDrops));
   assert.ok(!JSON.stringify(r).includes(TOKEN));
 });
+
+test("an explicit null active-campaign list is a complete empty list, not missing inventory", async () => {
+  const raw = JSON.stringify({
+    data: {
+      currentUser: {
+        id: "12345",
+        login: target.login,
+        inventory: { gameEventDrops: [], dropCampaignsInProgress: null },
+      },
+    },
+  });
+  const f = fixture({ raw });
+  assert.deepEqual(
+    (await f.client.claimInventory(target)).inventory.dropCampaignsInProgress,
+    [],
+  );
+});
+test("an absent or malformed active-campaign list still cannot pass claim inventory", async () => {
+  for (const progress of [undefined, {}, "unknown"]) {
+    const inventory = { gameEventDrops: [] };
+    if (progress !== undefined) inventory.dropCampaignsInProgress = progress;
+    const f = fixture({
+      raw: JSON.stringify({
+        data: { currentUser: { id: "12345", login: target.login, inventory } },
+      }),
+    });
+    await assert.rejects(f.client.claimInventory(target), {
+      code: "missing_inventory",
+    });
+  }
+});
