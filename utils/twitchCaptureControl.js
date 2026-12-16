@@ -771,9 +771,10 @@ function createCaptureControl({
       const held = await pools().updateOne(
         {
           _id: p._id,
-          status: "available",
+          status: p.status,
           clientSecret: p.clientSecret,
           claimedNote: p.claimedNote ?? { $exists: false },
+          claimedAt: p.claimedAt ?? null,
           listed: { $ne: true },
           manualSold: { $ne: true },
           soldGames: p.soldGames ?? { $exists: false },

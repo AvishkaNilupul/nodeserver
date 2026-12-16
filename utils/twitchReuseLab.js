@@ -389,7 +389,7 @@ function createLab({
       const held = await pools().updateOne(
         {
           _id: pool._id,
-          status: "available",
+          status: pool.status,
           clientSecret: pool.clientSecret,
           listed: { $ne: true },
           manualSold: { $ne: true },

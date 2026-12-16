@@ -94,6 +94,14 @@ async function custody(db, pool, { holdNote, fleet, now = Date.now() } = {}) {
           new Date(s.soldAt).getTime() <= now - 7 * 86400000,
       ) &&
       soldGames.every(ow));
+  // The farm stamps this only after removing the account from its bots. It is
+  // a completed handoff, not an active reservation. Disconnects temporarily
+  // hold and restore the exact original claimed state without recycling it.
+  const idleSpent =
+    sold.length > 0 &&
+    ownerRetainedScope &&
+    pool.status === "claimed" &&
+    /^spent — /i.test(String(pool.claimedNote || "").trim());
   const activeUnits = listings.reduce(
     (n, l) =>
       n +
@@ -111,7 +119,7 @@ async function custody(db, pool, { holdNote, fleet, now = Date.now() } = {}) {
   const checks = {
     poolIdle: holdNote
       ? pool.status === "claimed" && pool.claimedNote === holdNote
-      : pool.status === "available",
+      : pool.status === "available" || idleSpent,
     reviewed:
       !pool.manualSold && !pool.listed && pool.lastCheckStatus !== "suspended",
     hasFarmIdentity: !!pool.clientSecret && /^\d+$/.test(pool.twitchId || ""),
@@ -146,6 +154,7 @@ async function custody(db, pool, { holdNote, fleet, now = Date.now() } = {}) {
     fleet: fleetEvidence,
     checkedAt: new Date(now).toISOString(),
     soldGames,
+    idleSpent,
     scope: hasHistory ? "owner_retained_overwatch_drop_access" : "idle_unsold",
   };
 }
