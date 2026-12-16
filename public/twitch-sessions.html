@@ -169,6 +169,16 @@
             <button id="pauseSoldBatch">Pause sold-account test</button>
             <button id="resumeSoldBatch">Resume sold-account test</button>
           </div>
+          <label
+            >Browser profiles
+            <select id="soldBatchLanes">
+              <option value="1">One profile</option>
+              <option value="2">Two profiles in parallel</option>
+            </select>
+          </label>
+          <div class="actions">
+            <button id="saveSoldBatchLanes">Apply profiles while paused</button>
+          </div>
           <div id="soldBatchRows"></div>
         </article>
         <div class="grid">
@@ -177,6 +187,17 @@
             <p>
               Keep Twitch Capture open on this Mac. It handles sign-in, VPN
               rotation and cookie capture; sessions are encrypted on the server.
+            </p>
+            <label
+              >Browser profile
+              <select id="captureProfile">
+                <option value="primary">Twitch Capture</option>
+                <option value="secondary">Twitch Capture 2</option>
+              </select>
+            </label>
+            <p class="fine">
+              Use separate Chrome profiles, each paired here with its own Nord
+              connection.
             </p>
             <div id="captureDevice" class="session">Checking companion…</div>
             <div class="actions">

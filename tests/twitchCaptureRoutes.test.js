@@ -128,3 +128,42 @@ test("local disconnect permit routes keep agent authentication and observed-IP b
   assert.equal(r.status, 200);
   assert.equal(last.exitIp, "127.0.0.1");
 });
+
+test("agent device selection comes only from its bearer key, ignoring body and query lane spoofing", async () => {
+  const selected = [];
+  const { agent } = makeRouters(
+    (deviceId = "primary") => ({
+      ready: async () => {},
+      auth: async () => ({ _id: "secondary" }),
+      poll: async () => {
+        selected.push(deviceId);
+        return { command: "idle" };
+      },
+    }),
+    (deviceId) => ({
+      permit: async () => {
+        selected.push(deviceId);
+        return { permitted: true };
+      },
+    }),
+  );
+  const app = express();
+  app.use(express.json());
+  app.use(agent);
+  const srv = app.listen(0, "127.0.0.1");
+  await new Promise((r) => srv.once("listening", r));
+  try {
+    const root = "http://127.0.0.1:" + srv.address().port;
+    for (const path of ["/poll", "/jobs/123/local/permit"]) {
+      const r = await fetch(root + path + "?deviceId=primary", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ deviceId: "primary" }),
+      });
+      assert.equal(r.status, 200);
+    }
+    assert.deepEqual(selected, ["secondary", "secondary"]);
+  } finally {
+    await new Promise((r) => srv.close(r));
+  }
+});

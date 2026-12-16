@@ -11,7 +11,8 @@ function makeRouters(
     return async (req, res) => {
       res.set("Cache-Control", "no-store");
       try {
-        const control = provider();
+        const control =
+          req.captureControl || provider(req.query.deviceId || "primary");
         await control.ready();
         res.json({ success: true, ...(await action(control, req)) });
       } catch (e) {
@@ -77,7 +78,9 @@ function makeRouters(
     try {
       const c = provider();
       await c.ready();
-      await c.auth(req.get("Authorization"));
+      const d = await c.auth(req.get("Authorization"));
+      req.captureDeviceId = d?._id || "primary";
+      req.captureControl = provider(req.captureDeviceId);
       next();
     } catch (e) {
       res.status(e.status || 500).json({ success: false, error: errorCode(e) });
@@ -118,7 +121,10 @@ function makeRouters(
     agent.post(
       "/jobs/:id/local/" + action,
       respond((_c, r) =>
-        macProvider()[action](r.params.id, { ...r.body, exitIp: peerIp(r) }),
+        macProvider(r.captureDeviceId)[action](r.params.id, {
+          ...r.body,
+          exitIp: peerIp(r),
+        }),
       ),
     );
   }

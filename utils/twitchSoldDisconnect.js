@@ -19,6 +19,7 @@ function createSoldDisconnect({
   db,
   lab,
   capture,
+  captureFor = () => capture,
   now = () => new Date(),
   claimGate,
   checkCustody = custody,
@@ -28,6 +29,65 @@ function createSoldDisconnect({
   const items = db.collection("twitchdisconnectitems");
   const gate = claimGate || createClaimGate({ db, now: () => now().getTime() });
   let busy = false;
+  const laneIds = (batch) => batch.deviceIds || ["primary"];
+  const controls = (batch) => laneIds(batch).map((id) => captureFor(id));
+  async function pauseControls(batch, paused) {
+    for (const c of controls(batch)) await c.setPaused(paused);
+  }
+  async function setLanes(deviceIds) {
+    check(
+      Array.isArray(deviceIds) &&
+        deviceIds.length >= 1 &&
+        deviceIds.length <= 2 &&
+        deviceIds[0] === "primary" &&
+        new Set(deviceIds).size === deviceIds.length &&
+        deviceIds.every((id) => ["primary", "secondary"].includes(id)),
+      "invalid_capture_lanes",
+      400,
+    );
+    const batch = await batches.findOne({
+      active: true,
+      state: "running",
+      paused: true,
+    });
+    check(batch && !batch.reason, "pause_batch_before_lane_change");
+    check(batch.executionHost === "mac", "parallel_capture_requires_mac");
+    check(
+      !(await db.collection("twitchcapturejobs").findOne({ active: true })),
+      "capture_queue_not_idle",
+    );
+    check(
+      !(await db.collection("twitchreusetests").findOne({ active: true })),
+      "reuse_lab_not_idle",
+    );
+    for (const id of deviceIds) {
+      const c = captureFor(id);
+      await c.ready();
+      const d = (await c.status()).device;
+      check(
+        d.online &&
+          d.paired &&
+          d.paused &&
+          !d.currentJobId &&
+          d.vpnReady &&
+          d.vpnMode === "automatic" &&
+          !["pending", "issued"].includes(d.rotation?.state),
+        "capture_lane_not_ready",
+      );
+    }
+    const saved = await batches.updateOne(
+      {
+        _id: batch._id,
+        active: true,
+        state: "running",
+        paused: true,
+        reason: { $in: [null, ""] },
+      },
+      { $set: { deviceIds, updatedAt: now() } },
+    );
+    check(saved.matchedCount === 1, "sold_batch_changed");
+    return status();
+  }
   async function ready() {
     await Promise.all([
       batches.createIndex(
@@ -195,13 +255,13 @@ function createSoldDisconnect({
         { _id: batch._id },
         { $set: { paused: true, updatedAt: now() } },
       );
-      await capture.setPaused(true);
+      await pauseControls(batch, true);
     } else {
-      check(
-        (await capture.status()).device.online,
-        "capture_companion_offline",
-      );
-      await capture.setPaused(false);
+      for (const c of controls(batch)) {
+        const d = (await c.status()).device;
+        check(d.online && d.paired, "capture_companion_offline");
+      }
+      await pauseControls(batch, false);
       await batches.updateOne(
         { _id: batch._id },
         { $set: { paused: false, reason: "", updatedAt: now() } },
@@ -215,7 +275,7 @@ function createSoldDisconnect({
       { $set: { ...values, updatedAt: now() } },
     );
   }
-  async function ensureRunning(batch, lease) {
+  async function ensureRunning(batch, lease, lane = capture) {
     check(
       await batches.findOne({
         _id: batch._id,
@@ -226,9 +286,9 @@ function createSoldDisconnect({
       }),
       "sold_batch_paused_or_lease_lost",
     );
-    check(!(await capture.status()).device.paused, "capture_queue_paused");
+    check(!(await lane.status()).device.paused, "capture_queue_paused");
   }
-  async function processItem(batch, item, lease) {
+  async function processItem(batch, item, lease, lane = capture) {
     const tests = db.collection("twitchreusetests");
     const actor = "sold-batch:" + batch._id;
     if (batch.executionHost === "mac" && item.captureId) {
@@ -286,7 +346,7 @@ function createSoldDisconnect({
     if (testJob) {
       const id = String(testJob._id);
       if (testJob.state === "planned" && !testJob.attemptAt) {
-        await ensureRunning(batch, lease);
+        await ensureRunning(batch, lease, lane);
         testJob = await lab.execute(id);
       } else if (testJob.attemptAt && testJob.active) {
         testJob = await lab.recheck(id);
@@ -343,7 +403,7 @@ function createSoldDisconnect({
       rewardCount: claims.rewards.length,
     });
     if (batch.executionHost === "mac") {
-      await ensureRunning(batch, lease);
+      await ensureRunning(batch, lease, lane);
       if (item.captureId)
         check(
           !(await tests.findOne({
@@ -372,7 +432,7 @@ function createSoldDisconnect({
         "prior_capture_failure_no_retry",
       );
       const queued = (
-        await capture.enqueue([item.login], {
+        await lane.enqueue([item.login], {
           localDisconnect: true,
           batchId: batch._id,
         })
@@ -433,8 +493,8 @@ function createSoldDisconnect({
         !existing || existing.state === "captured",
         "prior_capture_failure_no_retry",
       );
-      await ensureRunning(batch, lease);
-      const result = (await capture.enqueue([item.login])).results[0];
+      await ensureRunning(batch, lease, lane);
+      const result = (await lane.enqueue([item.login])).results[0];
       check(result.success, result.error || "capture_enqueue_failed");
       await update(item, { state: "capturing", captureId: String(result.id) });
       return;
@@ -455,7 +515,7 @@ function createSoldDisconnect({
       apps.length === 1 && game?.connected === true,
       "publisher_connection_ambiguous",
     );
-    await ensureRunning(batch, lease);
+    await ensureRunning(batch, lease, lane);
     testJob = await lab.prepare(
       {
         login: item.login,
@@ -503,8 +563,14 @@ function createSoldDisconnect({
         20000,
       );
       renew.unref();
-      const device = (await capture.status()).device;
-      if (device.paused) {
+      const lanes = [];
+      for (const id of laneIds(batch)) {
+        const control = captureFor(id);
+        lanes.push({ id, control, device: (await control.status()).device });
+      }
+      const stopped = lanes.find((l) => l.device.paused);
+      if (stopped) {
+        const device = stopped.device;
         const source =
           device.rotation?.state === "failed"
             ? device.rotation.reason
@@ -514,14 +580,43 @@ function createSoldDisconnect({
           : "capture_queue_paused";
         await batches.updateOne(
           { _id: batch._id, leaseOwner: lease },
-          { $set: { paused: true, reason, updatedAt: now() } },
+          {
+            $set: {
+              paused: true,
+              reason,
+              errorDeviceId: stopped.id,
+              updatedAt: now(),
+            },
+          },
         );
+        await pauseControls(batch, true);
         return;
       }
+      const activeCaptures =
+        batch.executionHost === "mac"
+          ? await db
+              .collection("twitchcapturejobs")
+              .find({ active: true }, { projection: { _id: 1, deviceId: 1 } })
+              .toArray()
+          : [];
+      const free = lanes.find(
+        (l) =>
+          l.device.online &&
+          !l.device.currentJobId &&
+          !activeCaptures.some((j) => (j.deviceId || "primary") === l.id),
+      );
+      const activeIds = activeCaptures.map((j) => String(j._id));
       const item = await items.findOne(
         {
           batchId: batch._id,
           state: { $nin: TERMINAL },
+          ...(batch.executionHost === "mac"
+            ? {
+                captureId: free
+                  ? { $nin: activeIds }
+                  : { $exists: true, $nin: activeIds },
+              }
+            : {}),
           $or: [{ nextAt: { $exists: false } }, { nextAt: { $lte: now() } }],
         },
         { sort: { position: 1 } },
@@ -563,7 +658,7 @@ function createSoldDisconnect({
         }
       }
       try {
-        await processItem(batch, item, lease);
+        await processItem(batch, item, lease, free?.control || capture);
       } catch (e) {
         const code = errorCode(e);
         const frame = String(e?.stack || "").match(
@@ -601,7 +696,7 @@ function createSoldDisconnect({
               },
             },
           );
-          await capture.setPaused(true);
+          await pauseControls(batch, true);
         }
       }
     } finally {
@@ -614,7 +709,7 @@ function createSoldDisconnect({
         );
     }
   }
-  return { ready, status, start, pause, tick };
+  return { ready, status, start, pause, tick, setLanes };
 }
 let instance, timer;
 function getSoldDisconnect() {
@@ -623,6 +718,7 @@ function getSoldDisconnect() {
       db: require("mongoose").connection.db,
       lab: require("./twitchReuseLab").getLab(),
       capture: require("./twitchCaptureControl").getCaptureControl(),
+      captureFor: require("./twitchCaptureControl").getCaptureControl,
     });
   return instance;
 }

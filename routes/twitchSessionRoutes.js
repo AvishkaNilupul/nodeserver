@@ -71,6 +71,10 @@ function makeRouter(
     run((_lab, req) => soldProvider().pause(req.body.paused)),
   );
   router.post(
+    "/api/twitch-sessions/sold-overwatch/lanes",
+    run((_lab, req) => soldProvider().setLanes(req.body.deviceIds)),
+  );
+  router.post(
     "/api/twitch-sessions/tests",
     run((lab, req) =>
       lab.prepare(req.body, req.session.admin.id || req.session.admin.username),

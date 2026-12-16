@@ -1,6 +1,11 @@
 const mongoose = require("mongoose");
 const schema = new mongoose.Schema(
   {
+    deviceId: {
+      type: String,
+      enum: ["primary", "secondary"],
+      default: "primary",
+    },
     login: { type: String, required: true },
     userId: String,
     poolId: mongoose.Schema.Types.ObjectId,

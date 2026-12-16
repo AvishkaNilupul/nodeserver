@@ -109,7 +109,13 @@ function createMacDisconnect({
   Tests,
   now = () => new Date(),
   farmValidation = validateFarm,
+  deviceId = "primary",
 }) {
+  check(
+    ["primary", "secondary"].includes(deviceId),
+    "invalid_capture_device",
+    400,
+  );
   const jobs = db.collection("twitchcapturejobs"),
     devices = db.collection("twitchcapturedevices");
   async function jobFor(id, body, running = false) {
@@ -124,6 +130,11 @@ function createMacDisconnect({
       job?.localDisconnect && job.active && job.state === "captured",
       "local_session_not_active",
     );
+    check(
+      (job.deviceId || "primary") === deviceId,
+      "capture_device_mismatch",
+      403,
+    );
     check(job.holdReleasedAt, "local_capture_hold_not_released");
     check(JSON.stringify(body).length <= 1000000, "local_payload_too_large");
     check(
@@ -133,7 +144,7 @@ function createMacDisconnect({
     );
     check(fingerprint(body.exitIp) === job.exitHash, "local_exit_changed");
     check(
-      await devices.findOne({ _id: "primary", currentJobId: job._id }),
+      await devices.findOne({ _id: deviceId, currentJobId: job._id }),
       "local_device_slot_changed",
     );
     if (running) {
@@ -298,22 +309,26 @@ function createMacDisconnect({
       { $set: { active: false, finishedAt: now() } },
     );
     await devices.updateOne(
-      { _id: "primary", currentJobId: job._id },
+      { _id: deviceId, currentJobId: job._id },
       { $unset: { currentJobId: "" }, $set: { status: "waiting_vpn" } },
     );
     return { finished: true, outcome: job.localOutcome };
   }
   return { prepare, permit, result, abort, finish };
 }
-let instance;
-function getMacDisconnect() {
-  if (!instance)
-    instance = createMacDisconnect({
-      db: require("mongoose").connection.db,
-      Sessions: require("../models/TwitchSession"),
-      Tests: require("../models/TwitchReuseTest"),
-    });
-  return instance;
+const instances = new Map();
+function getMacDisconnect(deviceId = "primary") {
+  if (!instances.has(deviceId))
+    instances.set(
+      deviceId,
+      createMacDisconnect({
+        deviceId,
+        db: require("mongoose").connection.db,
+        Sessions: require("../models/TwitchSession"),
+        Tests: require("../models/TwitchReuseTest"),
+      }),
+    );
+  return instances.get(deviceId);
 }
 module.exports = {
   createMacDisconnect,

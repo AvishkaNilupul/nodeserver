@@ -455,3 +455,184 @@ test("explicit pre-attempt local recovery creates one fresh context without retr
   assert.equal(calls.capture, 1);
   assert.equal(calls.execute, 0);
 });
+
+async function parallelFixture() {
+  for (const name of ["second", "third"]) {
+    await db
+      .collection("unclaimedaccounts")
+      .insertOne({
+        login: name,
+        loginLower: name,
+        game: "Overwatch",
+        status: "sold",
+        soldAt: new Date("2026-09-01"),
+      });
+    await db
+      .collection("availableaccounts")
+      .insertOne({
+        usernameLower: name,
+        twitchId: name,
+        status: "available",
+        soldGames: ["overwatch"],
+      });
+  }
+  const devices = Object.fromEntries(
+    ["primary", "secondary"].map((id) => [
+      id,
+      {
+        id,
+        online: true,
+        paired: true,
+        paused: true,
+        vpnReady: true,
+        vpnMode: "automatic",
+        rotation: {},
+      },
+    ]),
+  );
+  const captureFor = (id) => ({
+    ready: async () => {},
+    status: async () => ({ device: devices[id] }),
+    setPaused: async (paused) => {
+      devices[id].paused = paused;
+    },
+    enqueue: async (names, options) => {
+      const row = {
+        login: names[0],
+        deviceId: id,
+        active: true,
+        state: "queued",
+        createdAt: clock,
+        ...options,
+      };
+      row._id = (
+        await db.collection("twitchcapturejobs").insertOne(row)
+      ).insertedId;
+      return { results: [{ success: true, id: row._id }] };
+    },
+  });
+  const runner = createSoldDisconnect({
+    db,
+    now: () => clock,
+    capture: captureFor("primary"),
+    captureFor,
+    claimGate: async () => ({ rewards: [{ benefitId: "benefit" }] }),
+    checkCustody: async () => {},
+    lab: {
+      execute: async () => {
+        throw new Error("server must never disconnect Mac jobs");
+      },
+    },
+  });
+  await runner.ready();
+  const started = await runner.start();
+  await runner.pause(true);
+  await runner.setLanes(["primary", "secondary"]);
+  await runner.pause(false);
+  return { runner, devices, batch: started.batch };
+}
+
+test("two browser lanes overlap accounts, keep one job per lane, and drain exact membership after cleanup", async () => {
+  const { runner, batch } = await parallelFixture();
+  await runner.tick();
+  await runner.tick();
+  await Promise.all([runner.tick(), runner.tick()]);
+  const active = await db
+    .collection("twitchcapturejobs")
+    .find({ active: true })
+    .toArray();
+  assert.equal(active.length, 2);
+  assert.deepEqual(active.map((j) => j.deviceId).sort(), [
+    "primary",
+    "secondary",
+  ]);
+  assert.equal(new Set(active.map((j) => j.login)).size, 2);
+  const done = active.find((j) => j.deviceId === "secondary");
+  const held = active.find((j) => j.deviceId === "primary");
+  const testRow = {
+    captureJobId: done._id,
+    executionHost: "mac",
+    active: false,
+    state: "verified",
+    holdReleasedAt: clock,
+  };
+  testRow._id = (
+    await db.collection("twitchreusetests").insertOne(testRow)
+  ).insertedId;
+  // Verified proof alone cannot release a lane: browser cleanup still owns it.
+  await db
+    .collection("twitchcapturejobs")
+    .updateOne(
+      { _id: done._id },
+      {
+        $set: {
+          localOutcome: "verified",
+          localTestId: testRow._id,
+          state: "captured",
+        },
+      },
+    );
+  await runner.tick();
+  assert.equal(await db.collection("twitchcapturejobs").countDocuments({}), 2);
+  await db
+    .collection("twitchcapturejobs")
+    .updateOne({ _id: done._id }, { $set: { active: false } });
+  await runner.tick();
+  const completed = await db
+    .collection("twitchdisconnectitems")
+    .findOne({ login: done.login });
+  assert.equal(completed.state, "verified");
+  await runner.tick();
+  const next = await db
+    .collection("twitchcapturejobs")
+    .findOne({ active: true, _id: { $ne: held._id } });
+  assert.equal(next.deviceId, "secondary");
+  assert.notEqual(next.login, held.login);
+  assert.equal((await runner.status()).batch.active, true);
+  const all = await db
+    .collection("twitchdisconnectitems")
+    .find({ batchId: batch._id })
+    .toArray();
+  assert.equal(all.length, 3);
+  assert.equal(all.filter((i) => i.state === "verified").length, 1);
+  assert.equal(all.filter((i) => i.state === "capturing").length, 2);
+});
+
+test("parallel lane enrollment requires a paused idle batch and both isolated companions ready", async () => {
+  const { runner, devices } = await parallelFixture();
+  await assert.rejects(
+    runner.setLanes(["primary"]),
+    /pause_batch_before_lane_change/,
+  );
+  await runner.pause(true);
+  devices.secondary.online = false;
+  await assert.rejects(
+    runner.setLanes(["primary", "secondary"]),
+    /capture_lane_not_ready/,
+  );
+  devices.secondary.online = true;
+  await runner.setLanes(["primary", "secondary"]);
+  await runner.pause(false);
+  await runner.tick();
+  await runner.pause(true);
+  await assert.rejects(runner.setLanes(["primary"]), /capture_queue_not_idle/);
+  assert.deepEqual((await runner.status()).batch.deviceIds, [
+    "primary",
+    "secondary",
+  ]);
+});
+
+test("a second-lane failure pauses both lanes without replaying either account", async () => {
+  const { runner, devices } = await parallelFixture();
+  await runner.tick();
+  await runner.tick();
+  devices.secondary.paused = true;
+  devices.secondary.status = "disconnect_requires_review";
+  await runner.tick();
+  const s = await runner.status();
+  assert.equal(s.batch.paused, true);
+  assert.equal(s.batch.errorDeviceId, "secondary");
+  assert.equal(devices.primary.paused, true);
+  await runner.tick();
+  assert.equal(await db.collection("twitchcapturejobs").countDocuments({}), 2);
+});

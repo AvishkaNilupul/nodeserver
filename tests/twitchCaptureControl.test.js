@@ -710,3 +710,93 @@ test("a capture slot cannot close while its publisher test still owns a hold", a
     });
   await assert.rejects(control.close(r.job.id), /local_unlink_requires_review/);
 });
+
+test("separate pairing keys bind each browser to its own queue, slot and job callbacks", async () => {
+  const secondary = createCaptureControl({
+    db,
+    Devices,
+    Jobs,
+    deviceId: "secondary",
+    now: () => clock,
+    fleet: async () => ({ configs: 75, hits: 0 }),
+    lab: {
+      ready: async () => {},
+      importJars: async () => ({
+        results: [{ success: true, session: { cookieCount: 12 } }],
+      }),
+    },
+  });
+  await secondary.ready();
+  const key1 = (await control.pair()).pairingKey;
+  const key2 = (await secondary.pair()).pairingKey;
+  assert.equal((await control.auth("Bearer " + key1))._id, "primary");
+  assert.equal((await control.auth("Bearer " + key2))._id, "secondary");
+  const p2 = {
+    ...pool,
+    _id: new mongoose.Types.ObjectId(),
+    username: "other",
+    usernameLower: "other",
+    twitchId: "56789",
+    clientSecret: "synthetic_second_farm_token",
+  };
+  await db.collection("availableaccounts").insertOne(p2);
+  await control.enqueue(["fixture"]);
+  await secondary.enqueue(["other"]);
+  await control.setPaused(false);
+  await secondary.setPaused(false);
+  const [a, b] = await Promise.all([
+    control.poll(input(first)),
+    secondary.poll(input(second)),
+  ]);
+  assert.equal(a.job.login, "fixture");
+  assert.equal(b.job.login, "other");
+  assert.equal((await control.status()).jobs.length, 1);
+  assert.equal((await secondary.status()).jobs.length, 1);
+  await assert.rejects(
+    secondary.checkpoint(a.job.id),
+    /capture_device_mismatch/,
+  );
+  await assert.rejects(
+    secondary.complete(a.job.id, {
+      nonce: a.job.nonce,
+      cookies: [],
+      exitIp: first,
+    }),
+    /capture_device_mismatch/,
+  );
+  await assert.rejects(
+    control.close(b.job.id, "operator_closed", true),
+    /capture_device_mismatch/,
+  );
+  await secondary.complete(b.job.id, {
+    nonce: b.job.nonce,
+    cookies: [],
+    exitIp: second,
+  });
+  assert.equal(String((await control.status()).device.currentJobId), a.job.id);
+  assert.equal((await control.status()).device.paused, false);
+  await secondary.agentStop("capture_interrupted");
+  assert.equal((await control.status()).device.paused, false);
+  assert.equal((await Jobs.findById(a.job.id)).active, true);
+});
+
+test("legacy jobs stay with primary and duplicate accounts cannot enter another lane", async () => {
+  const secondary = createCaptureControl({
+    db,
+    Devices,
+    Jobs,
+    deviceId: "secondary",
+    lab: { ready: async () => {} },
+  });
+  await secondary.ready();
+  const j = (await control.enqueue(["fixture"])).results[0];
+  await Jobs.collection.updateOne({ _id: j.id }, { $unset: { deviceId: "" } });
+  assert.equal(
+    (await secondary.enqueue(["fixture"])).results[0].error,
+    "already_queued",
+  );
+  await secondary.setPaused(false);
+  assert.equal((await secondary.poll(input(second))).command, "idle");
+  await control.setPaused(false);
+  assert.equal((await control.poll(input(first))).job.login, "fixture");
+});

@@ -41,23 +41,33 @@ function createCaptureControl({
   lab,
   fleet,
   now = () => new Date(),
+  deviceId = "primary",
 }) {
+  check(
+    ["primary", "secondary"].includes(deviceId),
+    "invalid_capture_device",
+    400,
+  );
+  const scope = {
+    deviceId: deviceId === "primary" ? { $in: [null, "primary"] } : deviceId,
+  };
   const pools = () => db.collection("availableaccounts");
   const note = (j) => "twitch-capture:" + j._id;
   async function ready() {
     await Promise.all([Devices.init(), Jobs.init(), lab.ready()]);
     await Devices.updateOne(
-      { _id: "primary" },
+      { _id: deviceId },
       { $setOnInsert: { paused: true, status: "not_paired" } },
       { upsert: true },
     );
   }
   async function status() {
-    const d = await Devices.findById("primary").lean();
+    const d = await Devices.findById(deviceId).lean();
     return {
       device: {
+        id: deviceId,
         paired: !!(await Devices.exists({
-          _id: "primary",
+          _id: deviceId,
           tokenHash: { $exists: true },
         })),
         paused: d.paused,
@@ -82,19 +92,23 @@ function createCaptureControl({
           reason: d.rotationReason,
         },
       },
-      jobs: (await Jobs.find().sort({ createdAt: -1 }).limit(50).lean()).map(
-        jobView,
-      ),
+      jobs: (
+        await Jobs.find(scope).sort({ createdAt: -1 }).limit(50).lean()
+      ).map(jobView),
     };
   }
   async function pair() {
     check(
-      !(await Jobs.exists({ active: true, state: { $ne: "queued" } })),
+      !(await Jobs.exists({
+        ...scope,
+        active: true,
+        state: { $ne: "queued" },
+      })),
       "capture_running",
     );
     const key = crypto.randomBytes(32).toString("hex");
     await Devices.updateOne(
-      { _id: "primary" },
+      { _id: deviceId },
       { $set: { tokenHash: fingerprint(key), paused: true, status: "paired" } },
     );
     return { pairingKey: key };
@@ -105,7 +119,10 @@ function createCaptureControl({
       "agent_unauthorized",
       401,
     );
-    const d = await Devices.findById("primary")
+    const d = await Devices.findOne({
+      _id: { $in: ["primary", "secondary"] },
+      tokenHash: fingerprint(value.slice(7)),
+    })
       .select("+tokenHash +lastExitHash")
       .lean();
     check(
@@ -122,7 +139,7 @@ function createCaptureControl({
   async function setPaused(paused) {
     check(typeof paused === "boolean", "invalid_pause", 400);
     await Devices.updateOne(
-      { _id: "primary" },
+      { _id: deviceId },
       { $set: { paused, status: paused ? "paused" : "ready" } },
     );
     return status();
@@ -142,30 +159,28 @@ function createCaptureControl({
       400,
     );
     await Devices.updateOne(
-      { _id: "primary" },
+      { _id: deviceId },
       { $set: { paused: true, status: reason, lastSeenAt: now() } },
     );
-    const device = await Devices.findById("primary").lean();
+    const device = await Devices.findById(deviceId).lean();
     if (device?.currentJobId) {
       const job = await Jobs.findById(device.currentJobId).lean();
       if (job?.localDisconnect && job.batchId)
-        await db
-          .collection("twitchdisconnectbatches")
-          .updateOne(
-            { _id: job.batchId, active: true },
-            {
-              $set: {
-                paused: true,
-                reason,
-                ...(/^(?:local|graphql|transport|integrity|publisher|sold|custody|session|token|identity|invalid|missing)_[a-z0-9_]{1,100}$/.test(
-                  detail || "",
-                )
-                  ? { localError: detail }
-                  : {}),
-                updatedAt: now(),
-              },
+        await db.collection("twitchdisconnectbatches").updateOne(
+          { _id: job.batchId, active: true },
+          {
+            $set: {
+              paused: true,
+              reason,
+              ...(/^(?:local|graphql|transport|integrity|publisher|sold|custody|session|token|identity|invalid|missing)_[a-z0-9_]{1,100}$/.test(
+                detail || "",
+              )
+                ? { localError: detail }
+                : {}),
+              updatedAt: now(),
             },
-          );
+          },
+        );
     }
     return { paused: true };
   }
@@ -202,7 +217,7 @@ function createCaptureControl({
     );
     const saved = await Devices.updateOne(
       {
-        _id: "primary",
+        _id: deviceId,
         paused: true,
         currentJobId: null,
         rotationState: noRotation,
@@ -226,7 +241,7 @@ function createCaptureControl({
     const id = crypto.randomBytes(16).toString("hex");
     const saved = await Devices.updateOne(
       {
-        _id: "primary",
+        _id: deviceId,
         currentJobId: null,
         rotationState: noRotation,
         vpnCountry: d.vpnCountry,
@@ -257,10 +272,14 @@ function createCaptureControl({
   }
   async function rotateNow() {
     check(
-      !(await Jobs.exists({ active: true, state: { $ne: "queued" } })),
+      !(await Jobs.exists({
+        ...scope,
+        active: true,
+        state: { $ne: "queued" },
+      })),
       "capture_running",
     );
-    const d = await Devices.findById("primary").lean();
+    const d = await Devices.findById(deviceId).lean();
     check(d.lastSeenAt && now() - d.lastSeenAt < 45000, "companion_offline");
     await requestRotation(d);
     return status();
@@ -271,7 +290,7 @@ function createCaptureControl({
       "invalid_rotation_id",
       400,
     );
-    const d = await Devices.findById("primary")
+    const d = await Devices.findById(deviceId)
       .select("+rotationExitHash")
       .lean();
     check(d.rotationId === body.id, "vpn_rotation_changed");
@@ -319,7 +338,7 @@ function createCaptureControl({
       });
     const saved = await Devices.updateOne(
       {
-        _id: "primary",
+        _id: deviceId,
         rotationId: body.id,
         rotationState: "issued",
         currentJobId: null,
@@ -352,6 +371,7 @@ function createCaptureControl({
           now: now().getTime(),
         });
         const j = await Jobs.create({
+          deviceId,
           login: name,
           userId: String(p.twitchId),
           poolId: p._id,
@@ -381,6 +401,11 @@ function createCaptureControl({
       .select("+farmHash +holdCipher +nonceHash +exitHash")
       .lean();
     check(j, "capture_missing", 404);
+    check(
+      (j.deviceId || "primary") === deviceId,
+      "capture_device_mismatch",
+      403,
+    );
     return j;
   }
   async function release(j) {
@@ -462,7 +487,7 @@ function createCaptureControl({
         { $set: { state: "review", reason: errorCode(e) } },
       );
       await Devices.updateOne(
-        { _id: "primary", currentJobId: j._id },
+        { _id: deviceId, currentJobId: j._id },
         { $set: { paused: true, status: "capture_hold_changed" } },
       );
       throw e;
@@ -470,7 +495,7 @@ function createCaptureControl({
     // Save the consumed exit while the job still owns its device slot. A racing
     // poll must not hand out the next account against the old checkpoint.
     await Devices.updateOne(
-      { _id: "primary", currentJobId: j._id },
+      { _id: deviceId, currentJobId: j._id },
       {
         $set: {
           ...(!skip ? { paused: true, status: "paused" } : {}),
@@ -497,21 +522,21 @@ function createCaptureControl({
       },
     );
     await Devices.updateOne(
-      { _id: "primary", currentJobId: j._id },
+      { _id: deviceId, currentJobId: j._id },
       {
         $unset: { currentJobId: "" },
       },
     );
     if (skip)
       await Devices.updateOne(
-        { _id: "primary", currentJobId: null, paused: false },
+        { _id: deviceId, currentJobId: null, paused: false },
         { $set: { status: "ready" } },
       ); // Never undo an operator pause or overwrite a subsequent handoff.
     return status();
   }
   async function poll(body) {
     check(body && net.isIP(body.exitIp), "exit_ip_required", 400);
-    let d = await Devices.findById("primary")
+    let d = await Devices.findById(deviceId)
       .select("+lastExitHash +vpnVerifiedExitHash")
       .lean();
     const exitHash = fingerprint(body.exitIp);
@@ -525,7 +550,7 @@ function createCaptureControl({
       ? body.nord.countryCode
       : "";
     await Devices.updateOne(
-      { _id: "primary" },
+      { _id: deviceId },
       {
         $set: {
           lastSeenAt: now(),
@@ -545,7 +570,7 @@ function createCaptureControl({
       if (now() - (d.rotationStartedAt || d.rotationRequestedAt) > 120000) {
         await Devices.updateOne(
           {
-            _id: "primary",
+            _id: deviceId,
             rotationId: d.rotationId,
             rotationState: d.rotationState,
           },
@@ -567,7 +592,7 @@ function createCaptureControl({
       if (!vpnReady) return { command: "bridge_required" };
       const issued = await Devices.updateOne(
         {
-          _id: "primary",
+          _id: deviceId,
           rotationId: d.rotationId,
           rotationState: "pending",
           currentJobId: null,
@@ -593,9 +618,15 @@ function createCaptureControl({
           .select("+farmHash +holdCipher")
           .lean()
       : null;
+    if (j)
+      check(
+        (j.deviceId || "primary") === deviceId,
+        "capture_device_mismatch",
+        403,
+      );
     if (j && !j.active) {
       await Devices.updateOne(
-        { _id: "primary", currentJobId: j._id },
+        { _id: deviceId, currentJobId: j._id },
         { $unset: { currentJobId: "" } },
       );
       // A completion can have changed the exit checkpoint after this poll's
@@ -605,18 +636,18 @@ function createCaptureControl({
     if (j && j.state !== "queued")
       return { command: "wait_active", job: jobView(j) };
     if (!j)
-      j = await Jobs.findOne({ active: true, state: "queued" })
+      j = await Jobs.findOne({ ...scope, active: true, state: "queued" })
         .sort({ createdAt: 1 })
         .select("+farmHash")
         .lean();
     if (!j) {
-      await Devices.updateOne({ _id: "primary" }, { $set: { status: "idle" } });
+      await Devices.updateOne({ _id: deviceId }, { $set: { status: "idle" } });
       return { command: "idle" };
     }
     if (d.vpnMode === "automatic") {
       if (!vpnReady) {
         await Devices.updateOne(
-          { _id: "primary" },
+          { _id: deviceId },
           { $set: { status: "nord_bridge_required" } },
         );
         return { command: "bridge_required" };
@@ -636,7 +667,7 @@ function createCaptureControl({
     }
     if (!changed) {
       await Devices.updateOne(
-        { _id: "primary" },
+        { _id: deviceId },
         { $set: { status: "waiting_vpn" } },
       );
       return { command: "change_vpn" };
@@ -644,7 +675,7 @@ function createCaptureControl({
     if (!d.currentJobId) {
       const reserved = await Devices.updateOne(
         {
-          _id: "primary",
+          _id: deviceId,
           paused: false,
           currentJobId: null,
           rotationState: noRotation,
@@ -693,7 +724,7 @@ function createCaptureControl({
       );
       const evidence = await custody(db, p, { fleet, now: now().getTime() });
       check(
-        !(await Devices.exists({ _id: "primary", paused: true })),
+        !(await Devices.exists({ _id: deviceId, paused: true })),
         "capture_paused",
       );
       const before = Object.fromEntries(
@@ -742,7 +773,7 @@ function createCaptureControl({
       );
       check(saved.modifiedCount === 1, "capture_changed");
       await Devices.updateOne(
-        { _id: "primary" },
+        { _id: deviceId },
         { $set: { status: "logging_in" } },
       );
       return {
@@ -774,7 +805,7 @@ function createCaptureControl({
           },
         );
         await Devices.updateOne(
-          { _id: "primary", currentJobId: j._id },
+          { _id: deviceId, currentJobId: j._id },
           {
             $unset: { currentJobId: "" },
             $set: { paused: true, status: "paused" },
@@ -830,7 +861,7 @@ function createCaptureControl({
     );
     await release(j);
     const checkpoint = await Devices.updateOne(
-      { _id: "primary", currentJobId: j._id },
+      { _id: deviceId, currentJobId: j._id },
       {
         $set: {
           lastExitHash: j.exitHash,
@@ -846,7 +877,7 @@ function createCaptureControl({
         { $set: { active: false, finishedAt: now() } },
       );
       await Devices.updateOne(
-        { _id: "primary", currentJobId: j._id },
+        { _id: deviceId, currentJobId: j._id },
         { $unset: { currentJobId: "" } },
       );
     }
@@ -909,15 +940,19 @@ function createCaptureControl({
     failed,
   };
 }
-let instance;
-function getCaptureControl() {
-  if (!instance)
-    instance = createCaptureControl({
-      db: require("mongoose").connection.db,
-      Devices: require("../models/TwitchCaptureDevice"),
-      Jobs: require("../models/TwitchCaptureJob"),
-      lab: require("./twitchReuseLab").getLab(),
-    });
-  return instance;
+const instances = new Map();
+function getCaptureControl(deviceId = "primary") {
+  if (!instances.has(deviceId))
+    instances.set(
+      deviceId,
+      createCaptureControl({
+        deviceId,
+        db: require("mongoose").connection.db,
+        Devices: require("../models/TwitchCaptureDevice"),
+        Jobs: require("../models/TwitchCaptureJob"),
+        lab: require("./twitchReuseLab").getLab(),
+      }),
+    );
+  return instances.get(deviceId);
 }
 module.exports = { createCaptureControl, getCaptureControl };

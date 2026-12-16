@@ -415,3 +415,59 @@ test("pre-attempt eligibility skips close their plan and keep the sale history",
     ["overwatch"],
   );
 });
+
+test("publisher permits and cleanup remain bound to the paired lane even with a valid other-lane nonce", async () => {
+  await db
+    .collection("twitchcapturejobs")
+    .updateOne({ _id: job._id }, { $set: { deviceId: "secondary" } });
+  const primarySlot = new m.Types.ObjectId();
+  await db
+    .collection("twitchcapturedevices")
+    .updateOne({ _id: "primary" }, { $set: { currentJobId: primarySlot } });
+  await db
+    .collection("twitchcapturedevices")
+    .insertOne({ _id: "secondary", currentJobId: job._id });
+  const secondary = createMacDisconnect({
+    db,
+    Sessions,
+    Tests,
+    now: () => clock,
+    deviceId: "secondary",
+    farmValidation: async () => {},
+  });
+  await assert.rejects(prepare(), /capture_device_mismatch/);
+  const p = await secondary.prepare(id(), body);
+  await assert.rejects(
+    service.permit(id(), { ...body, testId: p.testId }),
+    /capture_device_mismatch/,
+  );
+  await secondary.permit(id(), { ...body, testId: p.testId });
+  await assert.rejects(
+    secondary.permit(id(), { ...body, testId: p.testId }),
+    /test_already_started/,
+  );
+  assert.equal(await Tests.countDocuments({ attemptAt: { $ne: null } }), 1);
+  await secondary.result(id(), {
+    nonce: NONCE,
+    exitIp: IP,
+    testId: p.testId,
+    after: after(),
+  });
+  await assert.rejects(
+    service.finish(id(), { nonce: NONCE, exitIp: IP, cleanupVerified: true }),
+    /capture_device_mismatch/,
+  );
+  await secondary.finish(id(), {
+    nonce: NONCE,
+    exitIp: IP,
+    cleanupVerified: true,
+  });
+  const primary = await db
+    .collection("twitchcapturedevices")
+    .findOne({ _id: "primary" });
+  const second = await db
+    .collection("twitchcapturedevices")
+    .findOne({ _id: "secondary" });
+  assert.equal(String(primary.currentJobId), String(primarySlot));
+  assert.equal(second.currentJobId, undefined);
+});

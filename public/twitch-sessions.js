@@ -402,7 +402,12 @@
       });
   };
   const captureApi = (path = "", body) =>
-    api(path, body, undefined, "/api/twitch-capture");
+    api(
+      path + "?deviceId=" + $("captureProfile").value,
+      body,
+      undefined,
+      "/api/twitch-capture",
+    );
   let pairingKey = "";
   let vpnSettingsLoaded = false;
   async function soldBatchLoad() {
@@ -411,8 +416,11 @@
     $("startSoldBatch").disabled = !!b?.active;
     $("pauseSoldBatch").disabled = !b?.active || b.paused;
     $("resumeSoldBatch").disabled = !b?.active || !b.paused;
+    $("saveSoldBatchLanes").disabled = !b?.active || !b.paused;
+    if (document.activeElement !== $("soldBatchLanes"))
+      $("soldBatchLanes").value = String(b?.deviceIds?.length || 1);
     $("soldBatchStatus").textContent = b
-      ? `${b.total} accounts · ${b.state}${b.active && b.paused ? " · paused" : ""}${b.reason ? " · " + human(b.reason) : ""} · ` +
+      ? `${b.total} accounts · ${b.deviceIds?.length || 1} browser profile(s) · ${b.state}${b.active && b.paused ? " · paused" : ""}${b.reason ? " · " + human(b.reason) : ""} · ` +
         Object.entries(data.counts || {})
           .map(([key, count]) => `${human(key)}: ${count}`)
           .join(" · ")
@@ -442,10 +450,29 @@
       await api("/sold-overwatch/pause", { paused: false });
       await soldBatchLoad();
     });
+  $("saveSoldBatchLanes").onclick = () =>
+    work(async () => {
+      await api("/sold-overwatch/lanes", {
+        deviceIds:
+          $("soldBatchLanes").value === "2"
+            ? ["primary", "secondary"]
+            : ["primary"],
+      });
+      await soldBatchLoad();
+    });
+  $("captureProfile").onchange = () => {
+    vpnSettingsLoaded = false;
+    pairingKey = "";
+    $("copyCaptureKey").disabled = true;
+    work(captureLoad);
+  };
   async function captureLoad() {
+    const profileId = $("captureProfile").value;
     await soldBatchLoad();
+    if (profileId !== $("captureProfile").value) return;
     const data = await captureApi(),
       device = data.device;
+    if (profileId !== $("captureProfile").value) return;
     $("captureCount").textContent = data.jobs.filter((j) => j.active).length;
     const box = $("captureDevice");
     box.replaceChildren(
@@ -587,7 +614,9 @@
   };
   $("pairCapture").onclick = () =>
     work(async () => {
+      const profileId = $("captureProfile").value;
       const data = await captureApi("/pair", {});
+      if (profileId !== $("captureProfile").value) return;
       pairingKey = data.pairingKey;
       $("copyCaptureKey").disabled = false;
       message(
