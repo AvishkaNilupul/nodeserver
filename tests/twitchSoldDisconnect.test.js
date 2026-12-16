@@ -456,7 +456,7 @@ test("explicit pre-attempt local recovery creates one fresh context without retr
   assert.equal(calls.execute, 0);
 });
 
-async function parallelFixture() {
+async function parallelFixture({ claimGate } = {}) {
   for (const name of ["second", "third"]) {
     await db
       .collection("unclaimedaccounts")
@@ -516,7 +516,8 @@ async function parallelFixture() {
     now: () => clock,
     capture: captureFor("primary"),
     captureFor,
-    claimGate: async () => ({ rewards: [{ benefitId: "benefit" }] }),
+    claimGate:
+      claimGate || (async () => ({ rewards: [{ benefitId: "benefit" }] })),
     checkCustody: async () => {},
     lab: {
       execute: async () => {
@@ -531,6 +532,49 @@ async function parallelFixture() {
   await runner.pause(false);
   return { runner, devices, batch: started.batch };
 }
+
+test("worker catch preserves a companion pause during eligibility and pauses both lanes", async () => {
+  let batchId;
+  const stop = {
+    paused: true,
+    reason: "disconnect_requires_review",
+    errorDeviceId: "secondary",
+    localError: "local_operation_failed",
+  };
+  const { runner, devices, batch } = await parallelFixture({
+    claimGate: async () => {
+      // The worker holds its lease when the companion records this stop.
+      await db.collection("twitchdisconnectbatches").updateOne(
+        { _id: batchId, paused: false },
+        { $set: stop },
+      );
+      devices.secondary.paused = true;
+      return { rewards: [{ benefitId: "benefit" }] };
+    },
+  });
+  batchId = batch._id;
+  const poolBefore = await db.collection("availableaccounts").find().toArray();
+  const salesBefore = await db.collection("unclaimedaccounts").find().toArray();
+  await runner.tick();
+  const saved = await db
+    .collection("twitchdisconnectbatches")
+    .findOne({ _id: batchId });
+  for (const [key, value] of Object.entries(stop))
+    assert.equal(saved[key], value, key);
+  assert.equal(devices.primary.paused, true);
+  assert.equal(devices.secondary.paused, true);
+  await runner.tick();
+  assert.equal(await db.collection("twitchcapturejobs").countDocuments(), 0);
+  assert.equal(await db.collection("twitchreusetests").countDocuments(), 0);
+  assert.deepEqual(
+    await db.collection("availableaccounts").find().toArray(),
+    poolBefore,
+  );
+  assert.deepEqual(
+    await db.collection("unclaimedaccounts").find().toArray(),
+    salesBefore,
+  );
+});
 
 test("two browser lanes overlap accounts, keep one job per lane, and drain exact membership after cleanup", async () => {
   const { runner, batch } = await parallelFixture();

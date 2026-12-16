@@ -695,7 +695,9 @@ function createSoldDisconnect({
           await update(item, { state: "skipped", reason: code });
         } else {
           await batches.updateOne(
-            { _id: batch._id },
+            // A companion stop can race an in-flight eligibility read. Keep
+            // its original diagnosis instead of replacing it with lease loss.
+            { _id: batch._id, paused: false },
             {
               $set: {
                 paused: true,
