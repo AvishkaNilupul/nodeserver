@@ -192,3 +192,59 @@ test("unclaimed future campaigns do not block a fulfilled old sale", () => {
 });
 test("missing history cannot use pool timestamps as sale time", () =>
   assert.throws(() => saleAge([], NOW), /sold_history_missing/));
+
+test("Twitch service-error retries are reads with bounded backoff", async () => {
+  const { readClaimInventory } = require("../utils/twitchSoldClaimGate");
+  let reads = 0;
+  const waits = [];
+  const result = await readClaimInventory(
+    async () => {
+      if (++reads < 3) throw Error("service error");
+      return { ok: true };
+    },
+    "synthetic",
+    async (ms) => waits.push(ms),
+  );
+  assert.equal(result.ok, true);
+  assert.equal(reads, 3);
+  assert.deepEqual(waits, [1000, 2000]);
+});
+test("persistent claim-read service error becomes a symbolic infrastructure stop", async () => {
+  const { readClaimInventory } = require("../utils/twitchSoldClaimGate");
+  let reads = 0;
+  await assert.rejects(
+    readClaimInventory(
+      async () => {
+        reads++;
+        throw Error("service error");
+      },
+      "synthetic",
+      async () => {},
+    ),
+    /claim_inventory_unavailable/,
+  );
+  assert.equal(reads, 3);
+});
+test("token, integrity and unknown failures are never retried by the claim gate", async () => {
+  const { readClaimInventory } = require("../utils/twitchSoldClaimGate");
+  for (const error of [
+    Object.assign(Error("service error"), { code: "integrity_failed" }),
+    Object.assign(Error("service error"), { code: "token_invalid" }),
+    Error("unexpected"),
+  ]) {
+    let reads = 0;
+    await assert.rejects(
+      readClaimInventory(
+        async () => {
+          reads++;
+          throw error;
+        },
+        "synthetic",
+        async () => {
+          assert.fail("unexpected retry");
+        },
+      ),
+    );
+    assert.equal(reads, 1);
+  }
+});

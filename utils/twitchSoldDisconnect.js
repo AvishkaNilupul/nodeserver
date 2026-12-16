@@ -483,7 +483,7 @@ function createSoldDisconnect({
             : "unknown",
         };
         const stop =
-          /(?:requires_review|lease_lost|queue_paused|lab_operation_failed|transport|rate_limited|http_failed|graphql_failed|no_user)/.test(
+          /(?:requires_review|lease_lost|queue_paused|lab_operation_failed|transport|rate_limited|http_failed|graphql_failed|no_user|inventory_unavailable|session_validation_unavailable)/.test(
             code,
           );
         if (!stop) {

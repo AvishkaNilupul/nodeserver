@@ -1,5 +1,6 @@
 "use strict";
 const { check, fingerprint } = require("./twitchSessionVault");
+const { setTimeout: delay } = require("node:timers/promises");
 const DAY = 86400000;
 const isOverwatch = (v) => /^overwatch(?: 2)?$/i.test(v || "");
 const normal = (v) =>
@@ -138,6 +139,19 @@ function claimedEvidence({
   };
 }
 
+async function readClaimInventory(inventory, token, wait = delay) {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      return await inventory(token);
+    } catch (e) {
+      // Observed Twitch transient after Connections reads. This retries only
+      // the read, never a login, grant mutation, or integrity rejection.
+      if (e.code || !/^service error$/i.test(e.message || "")) throw e;
+      check(attempt < 2, "claim_inventory_unavailable", 503);
+      await wait((attempt + 1) * 1000);
+    }
+  }
+}
 function createClaimGate({
   db,
   inventory = require("./twitchInventory").fetchInventory,
@@ -193,11 +207,17 @@ function createClaimGate({
     return claimedEvidence({
       sales,
       campaigns,
-      inventory: await inventory(pool.clientSecret),
+      inventory: await readClaimInventory(inventory, pool.clientSecret),
       login: pool.usernameLower,
       userId: pool.twitchId,
       now: now(),
     });
   };
 }
-module.exports = { saleAge, claimedEvidence, createClaimGate, isOverwatch };
+module.exports = {
+  saleAge,
+  claimedEvidence,
+  createClaimGate,
+  isOverwatch,
+  readClaimInventory,
+};
