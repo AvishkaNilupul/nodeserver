@@ -978,6 +978,7 @@ mongoose
     // still counted them as spendable supply, because a dead token keeps its
     // last "ok" forever. See the sweep section in utils/accountPoolChecker.js.
     accountPoolChecker.start();
+    require("./utils/autoRecycler").start();
     // Listen for admins confirming a Telegram link from inside the app's bot.
     // No-op when TG_TOKEN is unset.
     telegramBot.start();

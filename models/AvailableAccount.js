@@ -41,6 +41,8 @@ const availableAccountSchema = new mongoose.Schema(
     // are treated as an empty set; manual spent-account recycling stamps this
     // list so claim-time allocation never re-farms a sold game.
     soldGames: { type: [String], default: [] },
+    recycleCount: { type: Number, default: 0 },
+    lastRecycledAt: Date,
 
     // Append-only trail of pool usage. Writers cap this to the newest 50
     // entries so long-lived accounts cannot grow the document unbounded.

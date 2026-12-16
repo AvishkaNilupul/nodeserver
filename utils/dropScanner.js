@@ -425,7 +425,7 @@ function logStatusChange(acc, prev, worker) {
     logEvent({
       category: "accounts",
       action,
-      actor: "scanner",
+      actor: (worker && worker.auditActor) || "scanner",
       severity,
       subject: acc.login || "",
       subjectId: acc._id,
@@ -743,7 +743,7 @@ async function scanAccount(acc, worker) {
 // server. Runs on a dedicated ephemeral server lane so it neither blocks nor is
 // blocked by the rotation lanes; the in-flight set is what actually stops it
 // racing a background scan of the same account.
-async function scanAccountNow(id) {
+async function scanAccountNow(id, options = {}) {
   const sid = String(id);
   if (inFlight.has(sid)) {
     return { ok: false, error: "This account is already being scanned" };
@@ -752,6 +752,7 @@ async function scanAccountNow(id) {
   if (!acc) return { ok: false, error: "Account not found" };
   inFlight.add(sid);
   const w = makeWorker(LOCAL_HOST);
+  if (options.actor) w.auditActor = options.actor;
   w.scanning = true;
   w.currentLogin = maskedLogin(acc);
   try {

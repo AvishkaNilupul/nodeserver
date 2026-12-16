@@ -57,6 +57,7 @@
   th,td { text-align:left; padding:12px 14px; border-bottom:1px solid var(--line); vertical-align:top; } th { color:var(--muted); font-size:11px; text-transform:uppercase; letter-spacing:.05em; white-space:nowrap; background:var(--surface-2); } tr:last-child td { border-bottom:0; }
   .chips { display:flex; gap:5px; flex-wrap:wrap; } .chip { display:inline-flex; align-items:center; border-radius:999px; padding:3px 8px; font-size:11px; font-weight:650; background:var(--surface-2); color:var(--muted); white-space:nowrap; } .chip.good { background:#ecfdf3; color:var(--green); } .chip.bad { background:#fef3f2; color:var(--red); } .chip.warn { background:#fffaeb; color:var(--yellow); }
   .games { display:flex; flex-direction:column; gap:4px; min-width:230px; } .game { white-space:nowrap; } .game small { color:var(--muted); }
+  .lifecycle { margin-bottom:18px; } .lifecycle table { min-width:0; } .recycler-status { padding:12px 15px; font-size:12px; color:var(--muted); white-space:pre-line; }
   .empty { padding:42px; text-align:center; color:var(--muted); } .result { margin-top:5px; font-size:11px; color:var(--muted); } .result.good { color:var(--green); } .result.bad { color:var(--red); }
   @media (max-width:900px){ .page { padding:18px 14px 40px; } .head-actions { margin-left:0; width:100%; } }
 </style>
@@ -79,6 +80,11 @@
   <main class="page">
     <div class="head"><div><h1>Spent accounts</h1><div class="sub">Manual review for accounts whose sold inventory is exhausted.</div></div><div class="head-actions"><button id="refresh">Refresh</button><button class="primary" id="bulk" disabled>Recycle selected</button></div></div>
     <div class="warning">Recycling reuses an account a buyer already has the login for. Sold games are permanently blocked; other games may still be farmed and re-sold — the original buyer still holds the login.</div>
+    <section class="panel lifecycle" id="lifecycle" hidden>
+      <div class="toolbar"><strong>Auto-recycler</strong><span class="count" id="recycler-switch"></span><button id="run-recycler">Run now</button></div>
+      <div class="recycler-status" id="recycler-status" role="status"></div>
+      <div class="table-wrap"><table aria-label="Account lifecycle counts"><thead><tr><th>Lifecycle</th><th>Accounts</th></tr></thead><tbody id="lifecycle-counts"></tbody></table></div>
+    </section>
     <section class="panel"><div class="toolbar"><strong>Review queue</strong><span class="count" id="count">Loading…</span><span class="spacer" id="updated"></span></div><div class="table-wrap"><table><thead><tr><th><input type="checkbox" id="all" aria-label="Select all recyclable accounts"></th><th>Username</th><th>Games sold</th><th>Cooldown</th><th>State</th><th>Last rescan</th><th>Action</th></tr></thead><tbody id="rows"><tr><td colspan="7" class="empty">Loading…</td></tr></tbody></table></div></section>
   </main>
   <script src="/admin-nav.js"></script>
@@ -96,14 +102,45 @@
     // A full scan of the drop archive costs the server several seconds, so the
     // list is served from a short-lived snapshot. Refresh asks for a new one.
     function stamp(d) { const at=d.gatheredAt?new Date(d.gatheredAt):new Date(); const age=Math.round((d.ageMs||0)/1000); $("updated").textContent="Scanned " + at.toLocaleTimeString() + (age>2 ? " · cached " + age + "s ago" : ""); }
-    async function load(force) { $("rows").innerHTML='<tr><td colspan="7" class="empty">Loading…</td></tr>'; try { const d=await api('/spent-accounts/list' + (force?'?fresh=1':'')); accounts=(d.accounts||[]).map(a=>({...a,_selected:false})); stamp(d); render(); } catch (e) { $("rows").innerHTML='<tr><td colspan="7" class="empty">' + esc(e.message) + '</td></tr>'; } }
+    async function load(force) { $("rows").innerHTML='<tr><td colspan="7" class="empty">Loading…</td></tr>'; try { const d=await api('/spent-accounts/list' + (force?'?fresh=1':'')); accounts=(d.accounts||[]).map(a=>({...a,_selected:false})); stamp(d); render(); await loadLifecycle(); } catch (e) { $("rows").innerHTML='<tr><td colspan="7" class="empty">' + esc(e.message) + '</td></tr>'; } }
+    async function loadLifecycle() {
+      try {
+        const d=await api('/spent-accounts/lifecycle');
+        $("lifecycle").hidden=!d.enabled;
+        if(!d.enabled)return;
+        const a=d.autoRecycler||{}, last=a.lastTick;
+        $("recycler-switch").textContent=a.enabled?'On':'Off';
+        $("run-recycler").disabled=!a.enabled||a.running;
+        const date=v=>v?new Date(v).toLocaleString():'—';
+        $("recycler-status").textContent='Last tick: '+date(last&&last.at)+(last?' · '+last.status+' · '+JSON.stringify(last.counts||{})+(last.stoppedEarly?' · stopped: '+last.stoppedEarly:''):'')+
+          '\nNext tick: '+date(a.nextTick)+'\nLast error: '+(last&&last.lastError||'—');
+        const c=d.counts||{}, rows=[];
+        const stuckLabels={farmingWithoutListing:'No-claim farming >3 days without listing',unverified:'Unverified on 3 ticks',poolTokenCandidate:'Pool token check candidates',expiredDrops:'Expired drops still blocking',disconnectNotReused:'Disconnect unused >7 days'};
+        const add=(label,count)=>rows.push('<tr><td>'+esc(label)+'</td><td>'+esc(count)+'</td></tr>');
+        [['recyclable','Recyclable'],['recycledAvailable','Recycled · available'],['recycledFarming','Recycled · farming'],['recycledListed','Recycled · listed'],['resoldAfterRecycle','Resold after recycle'],['deadToken','Dead token']].forEach(([k,label])=>add(label,c[k]||0));
+        [['waiting','Waiting · '],['reuseReady','Reuse ready · '],['awaitingDisconnect','Awaiting Twitch disconnect · '],['stuck','Stuck · ']].forEach(([k,label])=>Object.entries(c[k]||{}).forEach(([name,count])=>add(label+(k==='stuck'?stuckLabels[name]||name:name),count)));
+        $("lifecycle-counts").innerHTML=rows.join('');
+      } catch(e) { $("recycler-status").textContent=e.message; }
+    }
+    $("run-recycler").addEventListener('click',async()=>{
+      $("run-recycler").disabled=true;
+      $("recycler-status").textContent='Running recycle tick…';
+      try {
+        const d=await api('/spent-accounts/auto-recycle/run',{method:'POST',body:'{}'});
+        $("recycler-status").textContent=d.message||'Recycle run started';
+        // The run continues on the server; refresh the card until it finishes.
+        let polls=0; const poll=async()=>{ polls++; await loadLifecycle(); const s=await api('/spent-accounts/lifecycle').catch(()=>null); if (s&&s.autoRecycler&&s.autoRecycler.running&&polls<120) setTimeout(poll,5000); else load(); };
+        setTimeout(poll,3000);
+      }
+      catch(e) { await loadLifecycle(); $("recycler-status").textContent=e.message; }
+    });
     // Apply a recycle result to its row in place. A recycled account is now
     // "available" in the pool and reads as "already recycled" — exactly what a
     // re-gather would report — so a click no longer pays for a whole rescan of
     // the archive just to learn what the result already told us.
     function applyResult(login, result) { results.set(login, result); const a=accounts.find(x=>x.username===login); if(!a||!result) return; a._selected=false; if (result.recycled) { a.recyclable=false; a.status="available"; a.reason="already recycled"; if (result.soldGames) a.soldGames=result.soldGames; } else if (result.status==="token_reclaimed") { a.recyclable=false; a.reason="token reclaimed by buyer, cannot recycle"; } }
-    async function recycle(login) { const a=accounts.find(x=>x.username===login); if (!a) return; a._selected=false; a.recyclable=false; render(); let result; try { const d=await api('/spent-accounts/recycle',{method:'POST',body:JSON.stringify({login})}); result=d.result; } catch(e) { result={recycled:false,reason:e.message}; a.recyclable=true; } applyResult(login,result); render(); }
-    $("rows").addEventListener("change", (e) => { const login=e.target.dataset.select; if (!login) return; const a=accounts.find(x=>x.username===login); if(a) a._selected=e.target.checked; render(); }); $("rows").addEventListener("click", (e) => { const login=e.target.dataset.recycle; if(login) recycle(login); }); $("all").addEventListener("change", () => { accounts.forEach(a=>{if(a.recyclable)a._selected=$("all").checked;}); render(); }); $("refresh").addEventListener("click",()=>load(true)); $("bulk").addEventListener("click", async () => { const selected=accounts.filter(a=>a._selected).map(a=>a.username); if(!selected.length)return; const btn=$("bulk"), label=btn.textContent; btn.disabled=true; btn.textContent="Recycling " + selected.length + "…"; try { const d=await api('/spent-accounts/recycle-bulk',{method:'POST',body:JSON.stringify(selected)}); (d.results||[]).forEach(r=>applyResult(r.login,r)); } catch(e) { selected.forEach(login=>applyResult(login,{recycled:false,reason:e.message})); } btn.textContent=label; render(); });
+    async function recycle(login) { const a=accounts.find(x=>x.username===login); if (!a) return; a._selected=false; a.recyclable=false; render(); let result; try { const d=await api('/spent-accounts/recycle',{method:'POST',body:JSON.stringify({login})}); result=d.result; } catch(e) { result={recycled:false,reason:e.message}; a.recyclable=true; } applyResult(login,result); render(); loadLifecycle(); }
+    $("rows").addEventListener("change", (e) => { const login=e.target.dataset.select; if (!login) return; const a=accounts.find(x=>x.username===login); if(a) a._selected=e.target.checked; render(); }); $("rows").addEventListener("click", (e) => { const login=e.target.dataset.recycle; if(login) recycle(login); }); $("all").addEventListener("change", () => { accounts.forEach(a=>{if(a.recyclable)a._selected=$("all").checked;}); render(); }); $("refresh").addEventListener("click",()=>load(true)); $("bulk").addEventListener("click", async () => { const selected=accounts.filter(a=>a._selected).map(a=>a.username); if(!selected.length)return; const btn=$("bulk"), label=btn.textContent; btn.disabled=true; btn.textContent="Recycling " + selected.length + "…"; try { const d=await api('/spent-accounts/recycle-bulk',{method:'POST',body:JSON.stringify(selected)}); (d.results||[]).forEach(r=>applyResult(r.login,r)); } catch(e) { selected.forEach(login=>applyResult(login,{recycled:false,reason:e.message})); } btn.textContent=label; render(); loadLifecycle(); });
     $("logoutBtn").addEventListener("click", async () => { try { await fetch("/admin-logout", { method:"POST", credentials:"same-origin" }); } catch {} location.href="/admin-login.html"; });
     fetch('/whoami',{credentials:'same-origin'}).then(r=>{if(!r.ok) location.href='/admin-login.html';}).catch(()=>location.href='/admin-login.html'); load();
   </script>

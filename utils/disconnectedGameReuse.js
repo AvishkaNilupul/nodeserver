@@ -150,6 +150,7 @@ async function loadEvidence(
     ignoreSoldAt = null,
     ignoreSetId = "",
     knownUserIds = new Map(),
+    exactBotLogins = false,
   } = {},
 ) {
   games = enabledGames({ reuseDisconnectedSoldGames: games });
@@ -244,8 +245,8 @@ async function loadEvidence(
               $in: scoped.map((p) => p.clientSecret).filter(Boolean),
             },
           },
-          { login: { $in: scopedLogins.map(rx) } },
-          { twitchId: { $in: scoped.map((p) => p.twitchId).filter(Boolean) } },
+          { login: { $in: exactBotLogins ? spellings(scoped.flatMap((p) => [p.username, p.usernameLower])) : scopedLogins.map(rx) } },
+          ...(!exactBotLogins ? [{ twitchId: { $in: scoped.map((p) => p.twitchId).filter(Boolean) } }] : []),
         ],
       },
       {

@@ -217,6 +217,7 @@ const POOL_FIELDS = {
 // rows are fetched.
 async function gatherSpentAccounts(options = {}) {
   const scope = Array.isArray(options.logins) ? uniqueLower(options.logins) : null;
+  const poolFields = options.autoHistory === true ? { ...POOL_FIELDS, lastRecycledAt: 1 } : POOL_FIELDS;
   let pool;
   let dropRows;
   let botRows;
@@ -229,7 +230,7 @@ async function gatherSpentAccounts(options = {}) {
     // carry capitals and DropLog.login stores them exactly as the pool does.
     pool = await AvailableAccount.find(
       { status: { $in: ["claimed", "available"] }, usernameLower: { $in: scope } },
-      { ...POOL_FIELDS, clientSecret: 1 },
+      { ...poolFields, clientSecret: 1 },
     ).lean();
     const variants = [...new Set([...scope, ...pool.map((row) => row.username).filter(Boolean)])];
     candidates = scope;
@@ -252,7 +253,7 @@ async function gatherSpentAccounts(options = {}) {
     [pool, botRows] = await Promise.all([
       AvailableAccount.find(
         { status: { $in: ["claimed", "available"] }, usernameLower: { $in: candidates } },
-        POOL_FIELDS,
+        poolFields,
       ).lean(),
       loadBots(candidates),
     ]);
@@ -393,6 +394,7 @@ let inFlight = null;
 
 function invalidateListSnapshot() {
   snapshot = null;
+  require("../utils/recycleLifecycle").invalidate();
 }
 
 function listSnapshot(force) {
@@ -440,7 +442,8 @@ function recycleFilter(pool) {
   };
 }
 
-async function recycleRow(row, homes) {
+async function recycleRow(row, homes, options = {}) {
+  const actor = options.actor || "spent-accounts";
   if (!row) {
     return { login: "", recycled: false, status: "not_found", reason: "spent account not found" };
   }
@@ -461,7 +464,7 @@ async function recycleRow(row, homes) {
       if (!row.recyclable) {
         return { login, recycled: false, status: "not_eligible", reason: row.reason || "not eligible" };
       }
-      return recycleFarmSpentRow(row);
+      return recycleFarmSpentRow(row, options);
     }
     return { login, recycled: false, status: "out_of_scope", reason: "needs pool import — no BotAccount to rescan" };
   }
@@ -470,7 +473,9 @@ async function recycleRow(row, homes) {
   }
   let scanResult = null;
   try {
-    scanResult = await dropScanner.scanAccountNow(row.botId);
+    scanResult = options.actor
+      ? await dropScanner.scanAccountNow(row.botId, { actor: options.actor })
+      : await dropScanner.scanAccountNow(row.botId);
   } catch {
     // Treated as "could not verify" below — never as a dead token.
   }
@@ -478,6 +483,12 @@ async function recycleRow(row, homes) {
   const status = fresh && fresh.lastScanStatus;
   // Recycle only on a positive, fresh "token still works" signal.
   const healthy = !!scanResult && scanResult.ok === true && status === "ok";
+  if (options.beforeCommit) {
+    // Auto mode only: a hold that appeared during the token check skips this
+    // account (lease loss / switch off still throw and end the run).
+    const stop = await options.beforeCommit(row);
+    if (stop) return stop;
+  }
   if (!healthy) {
     if (DEAD_TOKEN_STATUSES.has(status)) {
       // A scan actually reached Twitch and the token is gone/suspended — the
@@ -486,7 +497,7 @@ async function recycleRow(row, homes) {
         { _id: row._pool._id },
         { $set: { claimedNote: "sold — token reclaimed by buyer" } },
       );
-      await recordPoolUsage(row._pool._id, { event: "sold", actor: "spent-accounts", note: "sold — token reclaimed by buyer" });
+      await recordPoolUsage(row._pool._id, { event: "sold", actor, note: "sold — token reclaimed by buyer" });
       return { login, recycled: false, status: "token_reclaimed", reason: "token reclaimed by buyer" };
     }
     // Transient (mid-scan collision, stale id, timeout, network error). Do NOT
@@ -519,15 +530,17 @@ async function recycleRow(row, homes) {
         // itself stays on record: soldGames, the pool-usage log and the no-claim
         // spent view all keep it.
         manualSold: false,
+        lastRecycledAt: new Date(),
       },
+      $inc: { recycleCount: 1 },
     },
   );
   if (!(update.modifiedCount || update.nModified)) {
     return { login, recycled: false, status: "not_eligible", reason: "pool row changed before recycle" };
   }
-  const cycleClosure = await closeRecycledCycles(row._pool);
-  await recordPoolUsage(row._pool._id, { event: "recycled", actor: "spent-accounts", note: "recycled — sold games excluded" + (row.manualSold ? ", hand-sold flag cleared" : ""), game: "" });
-  await recordAutoFarmEvent({ type: "recycled", count: 1, actor: "spentAccountsTab", reason: "manual recycle" });
+  const cycleClosure = await closeRecycledCycles(row._pool, actor);
+  await recordPoolUsage(row._pool._id, { event: "recycled", actor, note: "recycled — sold games excluded" + (row.manualSold ? ", hand-sold flag cleared" : ""), game: "" });
+  await recordAutoFarmEvent({ type: "recycled", count: 1, actor: options.actor || "spentAccountsTab", reason: options.actor ? "automatic recycle" : "manual recycle" });
   return { login, recycled: true, status: "recycled", soldGames, cycleClosure };
 }
 
@@ -537,7 +550,8 @@ async function recycleRow(row, homes) {
 // excluded — the same end state the managed-bot path produces. A dead/reclaimed
 // token is branded so it never resurfaces as recyclable; a transient Twitch
 // error is NOT branded (fail closed, let the operator retry).
-async function recycleFarmSpentRow(row) {
+async function recycleFarmSpentRow(row, options = {}) {
+  const actor = options.actor || "spent-accounts";
   const login = row.username;
   const clientSecret = row._pool.clientSecret;
   let healthy = false;
@@ -552,6 +566,12 @@ async function recycleFarmSpentRow(row) {
     if (e && e.code === "token_invalid") tokenDead = true;
     else error = (e && e.message) || String(e);
   }
+  if (options.beforeCommit) {
+    // Auto mode only: a hold that appeared during the token check skips this
+    // account (lease loss / switch off still throw and end the run).
+    const stop = await options.beforeCommit(row);
+    if (stop) return stop;
+  }
   if (tokenDead) {
     await AvailableAccount.updateOne(
       { _id: row._pool._id },
@@ -559,7 +579,7 @@ async function recycleFarmSpentRow(row) {
     );
     await recordPoolUsage(row._pool._id, {
       event: "sold",
-      actor: "spent-accounts",
+      actor,
       note: "sold — token reclaimed by buyer",
     });
     return { login, recycled: false, status: "token_reclaimed", reason: "token reclaimed by buyer" };
@@ -583,24 +603,26 @@ async function recycleFarmSpentRow(row) {
         soldGames,
         // See recycleRow: the operator's click is the review the flag waits for.
         manualSold: false,
+        lastRecycledAt: new Date(),
       },
+      $inc: { recycleCount: 1 },
     },
   );
   if (!(update.modifiedCount || update.nModified)) {
     return { login, recycled: false, status: "not_eligible", reason: "pool row changed before recycle" };
   }
-  const cycleClosure = await closeRecycledCycles(row._pool);
+  const cycleClosure = await closeRecycledCycles(row._pool, actor);
   await recordPoolUsage(row._pool._id, {
     event: "recycled",
-    actor: "spent-accounts",
+    actor,
     note: "recycled — sold games excluded" + (row.manualSold ? ", hand-sold flag cleared" : ""),
     game: "",
   });
   await recordAutoFarmEvent({
     type: "recycled",
     count: 1,
-    actor: "spentAccountsTab",
-    reason: "manual recycle (farm-spent)",
+    actor: options.actor || "spentAccountsTab",
+    reason: options.actor ? "automatic recycle (farm-spent)" : "manual recycle (farm-spent)",
   });
   return { login, recycled: true, status: "recycled", soldGames, cycleClosure };
 }
@@ -635,22 +657,62 @@ async function recycleHomes(rows) {
 // both far cheaper than a full-archive scan and strictly safer than reusing the
 // list snapshot: every guard — on an active listing, still deployed, stock left
 // to sell — is read at the moment of the write, not up to a minute earlier.
-async function recycleBodies(bodies) {
+async function recycleBodies(bodies, options = {}) {
   const logins = await loginsForBodies(bodies);
   const rows = logins.length ? await gatherSpentAccounts({ logins }) : [];
   const homes = await recycleHomes(rows).catch(() => null);
   const results = [];
-  for (const body of bodies) {
-    const row = matchRow(rows, body);
-    results.push(
-      row
-        ? await recycleRow(row, homes)
-        : { login: String((body && body.login) || ""), recycled: false, status: "not_found", reason: "spent account not found" },
-    );
+  const autoGuard = options.prepare ? await options.prepare(rows) : null;
+  try {
+    for (const body of bodies) {
+      if (options.shouldStop && options.shouldStop()) break;
+      const row = matchRow(rows, body);
+      if (options.beforeEach) await options.beforeEach(row);
+      const held = autoGuard && autoGuard(row);
+      const result = held || (row
+        ? await recycleRow(row, homes, options)
+        : { login: String((body && body.login) || ""), recycled: false, status: "not_found", reason: "spent account not found" });
+      results.push(result);
+      if (options.onResult) await options.onResult(result);
+    }
+  } finally {
+    if (results.some((result) => result.recycled)) invalidateListSnapshot();
   }
-  if (results.some((result) => result.recycled)) invalidateListSnapshot();
   return results;
 }
+
+// The existing session guard also protects these endpoints. JSON + an exact
+// browser Origin check fences the run action against cross-site requests.
+function requireRecyclerOrigin(req, res, next) {
+  const origin = req.get("origin");
+  const expected = req.protocol + "://" + req.get("host");
+  if (!req.is("application/json") || origin !== expected || req.get("sec-fetch-site") === "cross-site") {
+    // 400, not 403: the page's api() helper reads 401/403 as "logged out".
+    return res.status(400).json({ success: false, message: "Same-origin JSON request required" });
+  }
+  next();
+}
+router.get("/spent-accounts/lifecycle", requireSuperadmin, async (req, res) => {
+  try {
+    res.json({ success: true, ...await require("../utils/recycleLifecycle").publicView() });
+  } catch {
+    res.status(500).json({ success: false, message: "Lifecycle counts unavailable" });
+  }
+});
+// A run can take minutes (paced token checks), longer than the proxy waits for
+// a response, so it starts in the background; the page polls /lifecycle.
+router.post("/spent-accounts/auto-recycle/run", requireSuperadmin, requireRecyclerOrigin, async (req, res) => {
+  try {
+    const recycler = require("../utils/autoRecycler");
+    const state = recycler.status();
+    if (!state.enabled) return res.status(409).json({ success: false, message: "autoFarm.autoRecycle is off" });
+    if (state.running) return res.status(409).json({ success: false, message: "A recycle run is already in progress" });
+    recycler.tick().catch(() => {});
+    res.status(202).json({ success: true, message: "Recycle run started", result: { status: "started" } });
+  } catch {
+    res.status(500).json({ success: false, message: "Auto-recycle run failed to start" });
+  }
+});
 
 router.get("/spent-accounts/list", requireSuperadmin, async (req, res) => {
   try {
@@ -719,3 +781,9 @@ module.exports.invalidateListSnapshot = invalidateListSnapshot;
 
 module.exports.recycleRow = recycleRow;
 module.exports.recycleFarmSpentRow = recycleFarmSpentRow;
+
+module.exports.recycleBodies = recycleBodies;
+module.exports.listSnapshot = listSnapshot;
+module.exports.RECYCLE_BATCH = RECYCLE_BATCH;
+
+module.exports.requireRecyclerOrigin = requireRecyclerOrigin;

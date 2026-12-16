@@ -56,6 +56,12 @@ const AUTO_FARM_DEFAULTS = {
   noclaimRelistRecycled: false,
   // Verified Twitch-side disconnect permits a new sale cycle. Empty = OFF.
   reuseDisconnectedSoldGames: [],
+  autoRecycle: false,
+  autoRecycleEveryMin: 30,
+  autoRecycleMaxPerTick: 60,
+  autoRecycleSettleDays: 7,
+  autoRecyclePaceMs: 2000,
+  recycleDigest: false,
   // Unclaimed-farms v3 pricing / bundles / bulk knobs (docs/UNCLAIMED-BUNDLES-
   // CONTRACT.md). Read through getUnclaimedPricing(); all live-editable.
   unclaimedPriceFloorUsd: 0.75,
@@ -1457,6 +1463,15 @@ function getAutoFarm() {
     (Array.isArray(out.reuseDisconnectedSoldGames) ? out.reuseDisconnectedSoldGames : [])
       .filter((g) => typeof g === "string").map(normGameName).filter(Boolean),
   )];
+  out.autoRecycle = out.autoRecycle === true;
+  out.recycleDigest = out.recycleDigest === true;
+  for (const [key, min, max] of [
+    ["autoRecycleEveryMin", 10, 1440], ["autoRecycleMaxPerTick", 1, 200],
+    ["autoRecycleSettleDays", 1, 365], ["autoRecyclePaceMs", 500, 60000],
+  ]) {
+    const value = Number(out[key]);
+    out[key] = Number.isFinite(value) ? Math.max(min, Math.min(max, Math.floor(value))) : AUTO_FARM_DEFAULTS[key];
+  }
   // A saved empty Plati category means "use the default" — Plati's Twitch
   // drops section is fixed, so blank should never silently disable Plati.
   if (!out.platiCategoryId)
