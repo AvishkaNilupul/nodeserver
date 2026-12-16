@@ -46,6 +46,7 @@ const fsp = require("fs/promises");
 const mongoose = require("mongoose");
 const hosts = require("./botHosts");
 const settings = require("./settings");
+const { noclaimRelistEligibility } = require("./noclaimRelistEligibility");
 const pricingEngine = require("./pricing");
 const pricingEvidenceMod = require("./pricingEvidence");
 const { classifyKind } = require("./marketPricing");
@@ -4572,6 +4573,7 @@ async function reconcileRowsPass(opts = {}) {
 
 // Scan candidates + list new sellable accounts into their item's ONE listing.
 async function scanAndListPass() {
+  const relistRecycled = settings.getAutoFarm().noclaimRelistRecycled === true;
   const cands = [];
   try {
     cands.push(...(await collectNoClaimCandidates()));
@@ -4611,10 +4613,49 @@ async function scanAndListPass() {
   // "manual" = committed to an owner's hand-made no-claim listing.
   const ledgered = await UnclaimedAccount.find(
     { status: { $in: ["listed", "sold", "removed", "manual"] } },
-    { loginLower: 1, source: 1 },
+    relistRecycled
+      ? { loginLower: 1, source: 1, poolAccountId: 1, status: 1, soldAt: 1, lastCheckedAt: 1 }
+      : { loginLower: 1, source: 1 },
   ).lean();
   const already = new Set(ledgered.map((l) => l.source + ":" + (l.loginLower || "")));
-  const soldBySecret = await soldMapForSecrets(secrets);
+  // OFF retains the exact legacy reads and projections. ON already has the
+  // pool rows above; read every BotAccount twin's dated sale markers once.
+  const soldBySecret = relistRecycled ? null : await soldMapForSecrets(secrets);
+  const botSalesBySecret = new Map();
+  const ledgersByLogin = new Map();
+  const ledgersByPool = new Map();
+  if (relistRecycled) {
+    const bots = secrets.length ? await BotAccount.find(
+      { clientSecret: { $in: secrets } },
+      { clientSecret: 1, soldAt: 1, soldBulkOrderId: 1, resellerId: 1 },
+    ).lean() : [];
+    for (const b of bots) {
+      if (!botSalesBySecret.has(b.clientSecret)) botSalesBySecret.set(b.clientSecret, []);
+      botSalesBySecret.get(b.clientSecret).push(b);
+    }
+    for (const l of ledgered) {
+      const key = l.source + ":" + (l.loginLower || "");
+      if (!ledgersByLogin.has(key)) ledgersByLogin.set(key, []);
+      ledgersByLogin.get(key).push(l);
+      if (l.source !== "noclaim" || !l.poolAccountId) continue;
+      const id = String(l.poolAccountId);
+      if (!ledgersByPool.has(id)) ledgersByPool.set(id, []);
+      ledgersByPool.get(id).push(l);
+    }
+  }
+  const mayRelist = (cand, game, login = cand.login) => {
+    const pool = poolBySecret.get(cand.clientSecret);
+    const ledgers = [...new Set([
+      ...(ledgersByLogin.get("noclaim:" + String(login || "").toLowerCase()) || []),
+      ...(ledgersByLogin.get("noclaim:" + String(cand.login || "").toLowerCase()) || []),
+      ...(ledgersByPool.get(String(pool && pool._id)) || []),
+    ])];
+    const result = noclaimRelistEligibility({
+      pool, game, ledgers, botSales: botSalesBySecret.get(cand.clientSecret) || [],
+    });
+    // Chunk A never creates a second ledger or rewrites a historical one.
+    return result.allowed && !result.historicalLedger;
+  };
 
   // Per-game cap bookkeeping for THIS pass. A fresh count each pass, then the
   // in-pass reservation map below increments as units are attached, so a batch
@@ -4637,9 +4678,13 @@ async function scanAndListPass() {
   const notOwned = [];
   for (const c of cands) {
     const key = c.source + ":" + String(c.login || "").toLowerCase();
-    if (already.has(key)) continue;
+    if (relistRecycled && c.source === "noclaim") {
+      if (!mayRelist(c, c.game)) continue;
+    } else {
+      if (already.has(key)) continue;
+      if (c.source === "noclaim" && soldBySecret.get(c.clientSecret)) continue;
+    }
     if (!c.login && c.source === "noclaim") continue; // config without login
-    if (c.source === "noclaim" && soldBySecret.get(c.clientSecret)) continue;
     // Manual-sold accounts (sold by the operator by hand) keep farming but are
     // NEVER attached to an auto-listing — skip them entirely.
     if (c.source === "noclaim") {
@@ -4732,6 +4777,9 @@ async function scanAndListPass() {
       // only one game per account — otherwise a listing titled "Rainbow Six
       // Siege" advertises Call of Duty / Delta Force drops.
       const { game, drops } = pickListingGroup(cand.game, sellable);
+      // Inventory may select a different game from the bot's FavouriteGame.
+      // Never let that fallback sell the very game recorded in soldGames.
+      if (relistRecycled && cand.source === "noclaim" && !mayRelist(cand, game, login)) return;
       const signature = signatureFor(game, drops);
       if (!signature.key) return;
       const prev = setLocks.get(signature.key) || Promise.resolve();
@@ -5657,6 +5705,7 @@ module.exports = {
   credentialForLedger,
   activeListingsForLogin,
   soldMapForSecrets,
+  scanAndListPass,
   // v3 bundles / pricing / lots / reprice
   catalogForGames,
   classificationForSet,

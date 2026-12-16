@@ -51,6 +51,9 @@ const AUTO_FARM_DEFAULTS = {
   // marketplaces the auto-farmer uses. Ships ON per the owner's build request;
   // pause from the Unclaimed farms tab (writes unclaimedAutoListPaused).
   unclaimedAutoList: true,
+  // Recycled no-claim accounts may list a different game. Literal true only.
+  // Sold/removed ledger histories remain blocked until cycle-aware delivery.
+  noclaimRelistRecycled: false,
   // Unclaimed-farms v3 pricing / bundles / bulk knobs (docs/UNCLAIMED-BUNDLES-
   // CONTRACT.md). Read through getUnclaimedPricing(); all live-editable.
   unclaimedPriceFloorUsd: 0.75,
