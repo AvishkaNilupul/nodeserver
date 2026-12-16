@@ -231,6 +231,9 @@ app.post("/webhooks/g2g/orders", globalLimiter, g2gSellerApiRoutes);
 app.use(express.json({ limit: "100kb" }));
 app.use(express.urlencoded({ extended: true, limit: "100kb" }));
 
+// Authenticated SSH-local handoff runs inside the existing SOOP farm process.
+app.use(require("./routes/soopStudioRoutes"));
+
 const sessionMiddleware = session({
   secret: process.env.SESSION_SECRET,
   resave: false,
