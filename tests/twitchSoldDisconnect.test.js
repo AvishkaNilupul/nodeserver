@@ -45,7 +45,8 @@ test.beforeEach(async () => {
       calls.custody++;
     },
     claimGate: async () => {
-      if (failGate) throw coded(failGate);
+      if (failGate)
+        throw failGate instanceof Error ? failGate : coded(failGate);
       return { rewards: [{ benefitId: "benefit" }] };
     },
     capture: {
@@ -299,15 +300,13 @@ test("two runner instances share a database lease", async () => {
 });
 
 test("uncertain prior publisher attempts never execute again", async () => {
-  await db
-    .collection("twitchreusetests")
-    .insertOne({
-      login,
-      actor: "earlier",
-      state: "closed_unresolved",
-      attemptAt: new Date("2026-12-15"),
-      active: false,
-    });
+  await db.collection("twitchreusetests").insertOne({
+    login,
+    actor: "earlier",
+    state: "closed_unresolved",
+    attemptAt: new Date("2026-12-15"),
+    active: false,
+  });
   await service.start();
   await service.tick();
   assert.equal((await item()).state, "review");
@@ -317,16 +316,14 @@ test("uncertain prior publisher attempts never execute again", async () => {
 test("verification is bounded and pauses while retaining the original attempted test", async () => {
   const s = await service.start();
   const id = (
-    await db
-      .collection("twitchreusetests")
-      .insertOne({
-        login,
-        actor: "sold-batch:" + s.batch._id,
-        state: "awaiting_verify",
-        attemptAt: clock,
-        active: true,
-        createdAt: clock,
-      })
+    await db.collection("twitchreusetests").insertOne({
+      login,
+      actor: "sold-batch:" + s.batch._id,
+      state: "awaiting_verify",
+      attemptAt: clock,
+      active: true,
+      createdAt: clock,
+    })
   ).insertedId;
   for (let i = 0; i < 12; i++) {
     await service.tick();
@@ -340,4 +337,14 @@ test("verification is bounded and pauses while retaining the original attempted 
     (await db.collection("twitchreusetests").findOne({ _id: id })).active,
     true,
   );
+});
+
+test("unknown failures keep only secret-free class and source location", async () => {
+  failGate = new TypeError("secret_cookie_value");
+  await service.start();
+  await service.tick();
+  const s = await service.status();
+  assert.equal(s.batch.paused, true);
+  assert.equal(s.batch.errorClass, "TypeError");
+  assert.ok(!JSON.stringify(s).includes("secret_cookie_value"));
 });

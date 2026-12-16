@@ -473,26 +473,40 @@ function createSoldDisconnect({
         await processItem(batch, item, lease);
       } catch (e) {
         const code = errorCode(e);
+        const frame = String(e?.stack || "").match(
+          /\/(utils|routes)\/([a-zA-Z0-9_-]+\.js):(\d+):\d+/,
+        );
+        const diagnostic = {
+          errorClass: /^[A-Za-z]{1,40}$/.test(e?.name || "") ? e.name : "Error",
+          errorLocation: frame
+            ? frame[1] + "/" + frame[2] + ":" + frame[3]
+            : "unknown",
+        };
         const stop =
           /(?:requires_review|lease_lost|queue_paused|lab_operation_failed|transport|rate_limited|http_failed|graphql_failed|no_user)/.test(
             code,
           );
         if (!stop) {
-          const orphan = await db
-            .collection("twitchreusetests")
-            .findOne({
-              login: item.login,
-              actor: "sold-batch:" + batch._id,
-              active: true,
-              state: "planned",
-              attemptAt: null,
-            });
+          const orphan = await db.collection("twitchreusetests").findOne({
+            login: item.login,
+            actor: "sold-batch:" + batch._id,
+            active: true,
+            state: "planned",
+            attemptAt: null,
+          });
           if (orphan) await lab.close(String(orphan._id));
           await update(item, { state: "skipped", reason: code });
         } else {
           await batches.updateOne(
             { _id: batch._id },
-            { $set: { paused: true, reason: code, updatedAt: now() } },
+            {
+              $set: {
+                paused: true,
+                reason: code,
+                ...diagnostic,
+                updatedAt: now(),
+              },
+            },
           );
           await capture.setPaused(true);
         }
