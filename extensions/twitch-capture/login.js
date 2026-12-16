@@ -30,7 +30,10 @@
         password = "";
         clearInterval(interval);
         chrome.runtime
-          .sendMessage({ type: "capture_login_error", reason: "login_failed" })
+          .sendMessage({
+            type: "capture_login_error",
+            reason: "username_rejected",
+          })
           .catch(() => {});
         return;
       }

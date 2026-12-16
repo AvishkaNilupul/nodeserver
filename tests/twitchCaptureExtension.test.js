@@ -255,3 +255,39 @@ test("login preparation clears only the target page storage and subscribes befor
     "unlisten",
   ]);
 });
+test("initial tab load cannot lose completion while its first status read is pending", async () => {
+  const f = fixture(),
+    listeners = new Set();
+  f.context.setTimeout = (fn) => setTimeout(fn, 20);
+  f.context.chrome.tabs = {
+    onUpdated: {
+      addListener: (fn) => listeners.add(fn),
+      removeListener: (fn) => listeners.delete(fn),
+    },
+    get: async () => {
+      // Chrome finishes during the asynchronous read, whose snapshot is stale.
+      for (const fn of listeners) fn(42, { status: "complete" });
+      return { status: "loading" };
+    },
+  };
+  await vm.runInContext("tabLoaded(42)", f.context);
+  assert.equal(listeners.size, 0);
+});
+test("a closed initial tab rejects and removes its load listener", async () => {
+  const f = fixture(),
+    listeners = new Set();
+  f.context.chrome.tabs = {
+    onUpdated: {
+      addListener: (fn) => listeners.add(fn),
+      removeListener: (fn) => listeners.delete(fn),
+    },
+    get: async () => {
+      throw new Error("No tab with id");
+    },
+  };
+  await assert.rejects(
+    vm.runInContext("tabLoaded(42)", f.context),
+    /login_tab_unavailable/,
+  );
+  assert.equal(listeners.size, 0);
+});

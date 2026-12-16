@@ -151,5 +151,5 @@ test("a rejected username stops without attempting a password", () => {
   f.run();
   assert.equal(f.counts().submitClicks, 0);
   assert.equal(f.messages[0].type, "capture_login_error");
-  assert.equal(f.messages[0].reason, "login_failed");
+  assert.equal(f.messages[0].reason, "username_rejected");
 });

@@ -494,3 +494,13 @@ test("a failed login consumes its exit and requires a different exit on retry", 
   assert.equal((await control.poll(input(first))).command, "change_vpn");
   assert.equal((await control.poll(input(second))).command, "login");
 });
+for (const reason of ["username_rejected", "login_tab_unavailable"])
+  test("capture history retains the symbolic " + reason + " failure", async () => {
+    const r = await queued();
+    await control.failed(r.job.id, { nonce: r.job.nonce, reason });
+    const j = await Jobs.findById(r.job.id).lean();
+    assert.equal(j.reason, reason);
+    assert.equal(j.active, false);
+    assert.ok(j.holdReleasedAt);
+    assert.equal((await control.status()).device.paused, true);
+  });

@@ -761,6 +761,8 @@ function createCaptureControl({
         "login_timeout",
         "login_challenge",
         "login_failed",
+        "username_rejected",
+        "login_tab_unavailable",
         "browser_unsupported",
         "operator_stopped",
       ].includes(body.reason)

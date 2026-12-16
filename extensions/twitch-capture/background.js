@@ -141,21 +141,30 @@ async function clearCookies() {
   }
 }
 async function tabLoaded(id) {
-  const t = await chrome.tabs.get(id);
-  if (t.status === "complete") return;
   await new Promise((resolve, reject) => {
+    let settled = false;
     const timeout = setTimeout(() => {
-      chrome.tabs.onUpdated.removeListener(onUpdate);
-      reject(new Error("login_timeout"));
+      finish(new Error("login_timeout"));
     }, 30000);
+    function finish(error) {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeout);
+      chrome.tabs.onUpdated.removeListener(onUpdate);
+      if (error) reject(error);
+      else resolve();
+    }
     function onUpdate(tabId, info) {
-      if (tabId === id && info.status === "complete") {
-        clearTimeout(timeout);
-        chrome.tabs.onUpdated.removeListener(onUpdate);
-        resolve();
-      }
+      if (tabId === id && info.status === "complete") finish();
     }
     chrome.tabs.onUpdated.addListener(onUpdate);
+    // Subscribe before the async status read; its loading snapshot can be stale.
+    chrome.tabs.get(id).then(
+      (tab) => {
+        if (tab.status === "complete") finish();
+      },
+      () => finish(new Error("login_tab_unavailable")),
+    );
   });
 }
 async function prepareLoginTab(id) {
@@ -263,6 +272,8 @@ async function capture(job, initialIp) {
     const reason = [
       "login_challenge",
       "login_failed",
+      "username_rejected",
+      "login_tab_unavailable",
       "login_timeout",
       "browser_unsupported",
     ].includes(e.message)
@@ -344,7 +355,9 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
     message.type === "capture_login_error" &&
     active &&
     sender.tab?.id === active.tabId &&
-    ["browser_unsupported", "login_failed"].includes(message.reason)
+    ["browser_unsupported", "login_failed", "username_rejected"].includes(
+      message.reason,
+    )
   ) {
     active.failure = message.reason;
     respond({ ok: true });
