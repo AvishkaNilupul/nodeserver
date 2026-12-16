@@ -61,7 +61,8 @@ capture jobs retain the evidence, without values or credentials.
 
 Start and pause controls govern a queue of at most ten new logins per request.
 Each handoff repeats custody checks and holds the exact pool row before returning
-credentials. Normal sign-in challenges stop and pause the queue. A successful
+credentials. Account-specific login failures and sign-in challenges skip that
+account after verified cleanup, without solving the challenge. A successful
 capture validates the same numeric identity, encrypts its jar, restores only the
 original hold fields, and clears local Twitch cookies. Interrupted jobs remain
 held and visible, with manual close/release after three minutes. A restart cannot
@@ -111,7 +112,8 @@ job becomes inactive; a stale device snapshot cannot advance the next handoff.
 
 Each completed or failed login consumes its exit checkpoint. A retry requires a
 changed exit. Capture-owned browser tabs close before final cookie cleanup; other
-tabs are not touched. Unsupported-browser responses pause with an explicit reason.
+tabs are not touched. Unsupported-browser sign-in responses are recorded with an
+explicit reason and skipped after verified cleanup.
 
 The local companion resets Twitch local/session storage and reloads the page
 before credential entry. It classifies username rejection as a failed sign-in,
@@ -126,6 +128,7 @@ without changing the pool account's existence/suspension state.
 | Initial page load / reload | 30-second event deadline; unsubscribe on success, failure or timeout. |
 | Browser API / storage operation | Explicit watchdog (5–15 seconds depending on operation). |
 | Login result | 100-second deadline and 100-iteration cap; one form submission. |
+| Account-specific login failure | Username rejection, failed login, unsupported-browser sign-in response, timeout, closed tab or challenge becomes inactive/skipped after verified cleanup and exact hold release. Continue to the next queued account; no automatic requeue. |
 | Cookie upload | One 60-second request. A lost reply is reconciled through the read-only job checkpoint. An uncertain commit remains held for review. |
 | Failure/stop notification | One request per outcome; a failed notification cannot become an automatic mutation retry loop. |
 | Interrupted worker | No credential replay. Cleanup the recorded tab and cookies, pause, and require a closed server job before clearing local recovery state. |
@@ -141,3 +144,10 @@ The paired-agent checkpoint exposes only job identity, state, cookie count and
 hold-release status. It never returns passwords, nonce material, token hashes,
 cookie values or the encrypted backup. The paired-agent stop can pause, without
 resuming or releasing a hold. Existing scoped bearer authentication is required.
+
+Skip-and-continue requires the current companion to confirm cleanup before its
+failure report. An older companion without that confirmation still pauses. The
+server consumes the failed exit before publishing a skipped job, keeps its device
+slot until that checkpoint is saved and preserves concurrent operator pauses.
+Unknown capture errors, VPN, cleanup, interrupted-worker,
+uncertain-save and changed-hold failures retain their stop/review behavior.

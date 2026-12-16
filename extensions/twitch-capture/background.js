@@ -346,7 +346,8 @@ async function capture(job, initialIp) {
   active = { id: job.id, nonce: job.nonce, tabId: null, challenge: false };
   lastStatus = "Signing in: " + job.login;
   let tab,
-    saveAttempted = false;
+    saveAttempted = false,
+    failureReason = null;
   try {
     await withDeadline(
       chrome.storage.session.set({
@@ -459,7 +460,7 @@ async function capture(job, initialIp) {
       await stopLocal("capture_result_uncertain", job.id);
       return;
     }
-    const reason = [
+    failureReason = [
       "login_challenge",
       "login_failed",
       "username_rejected",
@@ -469,25 +470,13 @@ async function capture(job, initialIp) {
     ].includes(e.message)
       ? e.message
       : "capture_failed";
-    lastStatus = "Paused: " + reason.replaceAll("_", " ");
-    try {
-      await api(
-        "/jobs/" + job.id + "/failed",
-        { nonce: job.nonce, reason },
-        "POST",
-        10000,
-      );
-    } catch {
-      await stopLocal("capture_result_uncertain", job.id);
-    }
+    lastStatus = "Cleaning up: " + failureReason.replaceAll("_", " ");
   } finally {
     job.password = "";
+    let cleaned = false;
     try {
       await cleanupCapture(tab?.id);
-      await withDeadline(
-        chrome.storage.session.remove("active"),
-        "local_state_unavailable",
-      );
+      cleaned = true;
     } catch (error) {
       await stopLocal(
         ["capture_cleanup_failed", "local_state_unavailable"].includes(
@@ -497,6 +486,35 @@ async function capture(job, initialIp) {
           : "cookie_cleanup_failed",
         job.id,
       );
+    }
+    if (cleaned) {
+      if (failureReason) {
+        try {
+          const result = await api(
+            "/jobs/" + job.id + "/failed",
+            { nonce: job.nonce, reason: failureReason, cleanupVerified: true },
+            "POST",
+            10000,
+          );
+          lastStatus = result.skipped
+            ? "Skipped " +
+              job.login +
+              ": " +
+              failureReason.replaceAll("_", " ") +
+              (result.continuing ? ". Continuing queue." : ". Queue paused.")
+            : "Paused: " + failureReason.replaceAll("_", " ");
+        } catch {
+          await stopLocal("capture_result_uncertain", job.id);
+        }
+      }
+      try {
+        await withDeadline(
+          chrome.storage.session.remove("active"),
+          "local_state_unavailable",
+        );
+      } catch {
+        await stopLocal("local_state_unavailable", job.id);
+      }
     }
     active = null;
   }

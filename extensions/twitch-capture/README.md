@@ -8,7 +8,10 @@ this profile's extension storage; Twitch passwords stay in memory during the job
 The dashboard queues at most ten logins per request. Start/pause there. Each job
 checks custody, holds the pool account, performs ordinary Twitch sign-in, validates
 and encrypts the resulting jar on the server, and clears Twitch browser cookies.
-CAPTCHA/email challenges stop the queue for operator review. No automatic challenge
+Rejected usernames, unsupported-browser sign-in responses, login timeouts,
+closed login tabs and CAPTCHA/email challenges skip that account after its tab
+and cookies are cleared. The reason stays in
+history for review and the remaining queue continues. No automatic challenge
 solving, publisher disconnect, farm-token replacement, or marketplace action occurs.
 
 NordVPN controls this browser profile's egress. Manual mode waits for an operator
@@ -51,3 +54,10 @@ After a worker interruption, the companion closes only its recorded tab, verifie
 cookie cleanup and pauses if the server job is still active. Review/close that job
 in the dashboard, then click **Check queue & VPN** to clear the local stop. This
 does not resume a paused server queue; resume it from the dashboard when ready.
+
+Account failures are finalized only after verified cleanup. Skipping releases
+only that account's hold, consumes its exit checkpoint and never requeues it.
+The next account still requires a verified new VPN exit. Your manual pause is
+preserved. VPN, cleanup, unknown capture, changed-hold and uncertain-save
+problems stop the run for review. Older companions without cleanup confirmation
+retain pause-on-failure behavior; use the current companion for automatic skipping.

@@ -503,10 +503,133 @@ for (const reason of ["username_rejected", "login_tab_unavailable"])
       const j = await Jobs.findById(r.job.id).lean();
       assert.equal(j.reason, reason);
       assert.equal(j.active, false);
+      assert.equal(j.state, "cancelled"); // Old clients provide no cleanup proof.
       assert.ok(j.holdReleasedAt);
       assert.equal((await control.status()).device.paused, true);
     },
   );
+for (const reason of [
+  "username_rejected",
+  "login_failed",
+  "login_timeout",
+  "login_tab_unavailable",
+  "login_challenge",
+  "browser_unsupported",
+])
+  test(
+    "verified cleanup skips " + reason + " and hands out only the next account",
+    async () => {
+      const r = await queued();
+      await db.collection("availableaccounts").insertOne({
+        ...pool,
+        _id: new mongoose.Types.ObjectId(),
+        username: "next_fixture",
+        usernameLower: "next_fixture",
+        twitchId: "67890",
+        clientSecret: "synthetic_next_token",
+      });
+      await control.enqueue(["next_fixture"]);
+      const result = await control.failed(r.job.id, {
+        nonce: r.job.nonce,
+        reason,
+        cleanupVerified: true,
+      });
+      assert.equal(result.skipped, true);
+      assert.equal(result.continuing, true);
+      const j = await Jobs.findById(r.job.id).lean();
+      assert.equal(j.state, "skipped");
+      assert.equal(j.reason, reason);
+      assert.equal(j.active, false);
+      assert.ok(j.holdReleasedAt);
+      assert.equal(
+        (await db.collection("availableaccounts").findOne({ _id: pool._id }))
+          .status,
+        "available",
+      );
+      assert.equal((await control.poll(input(first))).command, "change_vpn");
+      const next = await control.poll(input(second));
+      assert.equal(next.command, "login");
+      assert.equal(next.job.login, "next_fixture");
+      assert.equal((await control.poll(input(second))).command, "wait_active");
+      assert.equal(imports.length, 0);
+      noSecrets(result);
+    },
+  );
+test("skip never resumes a queue paused by the operator", async () => {
+  const r = await queued();
+  await control.setPaused(true);
+  const result = await control.failed(r.job.id, {
+    nonce: r.job.nonce,
+    reason: "username_rejected",
+    cleanupVerified: true,
+  });
+  assert.equal(result.skipped, true);
+  assert.equal(result.continuing, false);
+  assert.equal(result.device.paused, true);
+  assert.equal((await control.poll(input(second))).command, "paused");
+});
+test("global or unknown failures still pause after verified cleanup", async () => {
+  const r = await queued();
+  const result = await control.failed(r.job.id, {
+    nonce: r.job.nonce,
+    reason: "unclassified_capture_failure",
+    cleanupVerified: true,
+  });
+  assert.equal(result.skipped, false);
+  assert.equal(result.device.paused, true);
+});
+test("a changed hold prevents skipping and stops the queue for review", async () => {
+  const r = await queued();
+  await db
+    .collection("availableaccounts")
+    .updateOne({ _id: pool._id }, { $set: { claimedNote: "external hold" } });
+  await assert.rejects(
+    control.failed(r.job.id, {
+      nonce: r.job.nonce,
+      reason: "username_rejected",
+      cleanupVerified: true,
+    }),
+    /capture_hold_changed/,
+  );
+  const j = await Jobs.findById(r.job.id).lean();
+  assert.equal(j.state, "review");
+  assert.equal(j.active, true);
+  assert.equal((await control.status()).device.paused, true);
+  assert.equal(
+    (await db.collection("availableaccounts").findOne({ _id: pool._id }))
+      .claimedNote,
+    "external hold",
+  );
+});
+test("skipping saves its exit before retiring the job despite a racing poll", async () => {
+  const r = await queued(),
+    original = Jobs.updateOne;
+  let raced = false;
+  Jobs.updateOne = async function (filter, update, ...rest) {
+    if (update?.$set?.state === "skipped" && update.$set.active === false) {
+      raced = true;
+      const d = await Devices.findById("primary")
+        .select("+lastExitHash")
+        .lean();
+      assert.equal(
+        d.lastExitHash,
+        require("../utils/twitchSessionVault").fingerprint(first),
+      );
+      assert.equal((await control.poll(input(first))).command, "wait_active");
+    }
+    return original.call(this, filter, update, ...rest);
+  };
+  try {
+    await control.failed(r.job.id, {
+      nonce: r.job.nonce,
+      reason: "username_rejected",
+      cleanupVerified: true,
+    });
+  } finally {
+    Jobs.updateOne = original;
+  }
+  assert.equal(raced, true);
+});
 test("agent interruption pauses without releasing or replaying a handed-out credential", async () => {
   const r = await queued();
   await control.agentStop("capture_interrupted");

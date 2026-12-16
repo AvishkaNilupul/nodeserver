@@ -575,3 +575,51 @@ test("an unavailable pairing-key read times out before any request is sent", asy
   );
   assert.equal(f.calls.length, 0);
 });
+test("account failure is reported only after verified cleanup and then continues", async () => {
+  const f = await captureFaultFixture(),
+    original = f.context.fetch;
+  let body;
+  f.context.chrome.tabs.sendMessage = async () => {
+    throw new Error("username_rejected");
+  };
+  f.context.fetch = async (url, options) => {
+    if (!url.endsWith("/failed")) return original(url, options);
+    f.events.push("failure reported");
+    body = JSON.parse(options.body);
+    return {
+      ok: true,
+      json: async () => ({ success: true, skipped: true, continuing: true }),
+    };
+  };
+  await vm.runInContext(captureCall, f.context);
+  assert.equal(body.cleanupVerified, true);
+  assert.equal(body.reason, "username_rejected");
+  assert.deepEqual(f.events, [
+    "clear",
+    "create",
+    "close:42",
+    "clear",
+    "failure reported",
+  ]);
+  assert.match(
+    vm.runInContext("lastStatus", f.context),
+    /Skipped fixture.*Continuing queue/,
+  );
+  assert.equal(f.saved.active, undefined);
+  assert.equal(f.saved.halt, undefined);
+});
+test("cleanup failure cannot publish a skippable outcome", async () => {
+  const f = await captureFaultFixture();
+  f.context.chrome.tabs.sendMessage = async () => {
+    throw new Error("username_rejected");
+  };
+  vm.runInContext(
+    'let clearCalls=0;clearCookies=async()=>{if(++clearCalls>1)throw Error("cookie_cleanup_failed")}',
+    f.context,
+  );
+  await vm.runInContext(captureCall, f.context);
+  assert.equal(f.requests.filter((r) => r.url.endsWith("/failed")).length, 0);
+  assert.equal(f.requests.filter((r) => r.url.endsWith("/stop")).length, 1);
+  assert.equal(f.saved.halt.reason, "cookie_cleanup_failed");
+  assert.ok(f.saved.active);
+});

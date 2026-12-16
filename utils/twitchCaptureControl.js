@@ -395,7 +395,13 @@ function createCaptureControl({
     );
     await Jobs.updateOne({ _id: j._id }, { $set: { holdReleasedAt: now() } });
   }
-  async function close(id, reason = "operator_closed", fromAgent = false) {
+  async function close(
+    id,
+    reason = "operator_closed",
+    fromAgent = false,
+    continueQueue = false,
+  ) {
+    const skip = fromAgent && continueQueue;
     let j = await getJob(id);
     check(j.active, "capture_already_closed");
     check(
@@ -416,13 +422,35 @@ function createCaptureControl({
         { _id: j._id },
         { $set: { state: "review", reason: errorCode(e) } },
       );
+      await Devices.updateOne(
+        { _id: "primary", currentJobId: j._id },
+        { $set: { paused: true, status: "capture_hold_changed" } },
+      );
       throw e;
     }
+    // Save the consumed exit while the job still owns its device slot. A racing
+    // poll must not hand out the next account against the old checkpoint.
+    await Devices.updateOne(
+      { _id: "primary", currentJobId: j._id },
+      {
+        $set: {
+          ...(!skip ? { paused: true, status: "paused" } : {}),
+          ...(["logging_in", "captured"].includes(j.state) && j.exitHash
+            ? { lastExitHash: j.exitHash }
+            : {}),
+        },
+      },
+    );
     await Jobs.updateOne(
       { _id: j._id },
       {
         $set: {
-          state: j.state === "captured" ? "captured" : "cancelled",
+          state:
+            j.state === "captured"
+              ? "captured"
+              : skip
+                ? "skipped"
+                : "cancelled",
           active: false,
           reason,
           finishedAt: now(),
@@ -433,15 +461,13 @@ function createCaptureControl({
       { _id: "primary", currentJobId: j._id },
       {
         $unset: { currentJobId: "" },
-        $set: {
-          paused: true,
-          status: "paused",
-          ...(["logging_in", "captured"].includes(j.state) && j.exitHash
-            ? { lastExitHash: j.exitHash }
-            : {}),
-        },
       },
     );
+    if (skip)
+      await Devices.updateOne(
+        { _id: "primary", currentJobId: null, paused: false },
+        { $set: { status: "ready" } },
+      ); // Never undo an operator pause or overwrite a subsequent handoff.
     return status();
   }
   async function poll(body) {
@@ -787,8 +813,19 @@ function createCaptureControl({
       typeof body.nonce === "string" && fingerprint(body.nonce) === j.nonceHash,
       "capture_nonce_mismatch",
     );
-    return close(
-      id,
+    const reason = [
+      "login_timeout",
+      "login_challenge",
+      "login_failed",
+      "username_rejected",
+      "login_tab_unavailable",
+      "browser_unsupported",
+      "operator_stopped",
+    ].includes(body.reason)
+      ? body.reason
+      : "capture_failed";
+    const skip =
+      body.cleanupVerified === true &&
       [
         "login_timeout",
         "login_challenge",
@@ -796,12 +833,13 @@ function createCaptureControl({
         "username_rejected",
         "login_tab_unavailable",
         "browser_unsupported",
-        "operator_stopped",
-      ].includes(body.reason)
-        ? body.reason
-        : "capture_failed",
-      true,
-    );
+      ].includes(reason);
+    const result = await close(id, reason, true, skip);
+    return {
+      ...result,
+      skipped: skip,
+      continuing: skip && !result.device.paused,
+    };
   }
   return {
     ready,
