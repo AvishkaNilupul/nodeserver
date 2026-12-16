@@ -339,7 +339,7 @@ test("read-only preview: off does zero Mongo reads", async (t) => {
       {
         chunkA: 0,
         chunkB: 0,
-        chunkC: null,
+        chunkC: {},
         historicalLedgersBlocked: 0,
       },
     );
@@ -380,7 +380,7 @@ test("read-only preview counts newly allowed pool rows and reports the B hold", 
     {
       chunkA: 1,
       chunkB: 0,
-      chunkC: null,
+      chunkC: {},
       historicalLedgersBlocked: 1,
     },
   );

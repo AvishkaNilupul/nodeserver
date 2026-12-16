@@ -445,16 +445,14 @@ async function recycledPoolCount(game) {
   } catch {
     return 0;
   }
-  return AvailableAccount.countDocuments({
-    $and: [
-      {
-        ...ready,
-        claimedNote: new RegExp("^recycled after " + escapeRe(game) + "$", "i"),
-        soldGames: { $ne: normGame(game) },
-      },
-      pristineGuard,
-    ],
-  });
+  const base = {
+    ...ready,
+    claimedNote: new RegExp("^recycled after " + escapeRe(game) + "$", "i"),
+  };
+  const sold = await require("../../disconnectedGameReuse").farmExclusion(
+    game, base, { soldGames: { $ne: normGame(game) } },
+  );
+  return AvailableAccount.countDocuments({ $and: [{ ...base, ...sold }, pristineGuard] });
 }
 
 // Decide one campaign.
@@ -989,6 +987,7 @@ async function diffAgainstLegacy(verdict) {
 
 module.exports = {
   decideCampaign,
+  recycledPoolCount,
   diffAgainstLegacy,
   probeGate,
   reuseCandidate,

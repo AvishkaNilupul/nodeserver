@@ -16,6 +16,7 @@ function noclaimRelistEligibility({
   botSales = [],
   ledgers = [],
   game,
+  reuseEvidence = null,
 } = {}) {
   const blocked = (reason) => ({
     allowed: false,
@@ -26,6 +27,7 @@ function noclaimRelistEligibility({
   if (pool.manualSold) return blocked("manual sold");
   const g = normGameName(game);
   if (!g) return blocked("no candidate game");
+  const reused = require("./disconnectedGameReuse").matchesEvidence(reuseEvidence, pool, g);
   const claimedAt = timestamp(pool.claimedAt);
   if (!Number.isFinite(claimedAt))
     return blocked("missing or invalid claim time");
@@ -38,7 +40,7 @@ function noclaimRelistEligibility({
     const s = typeof sold === "string" ? normGameName(sold) : "";
     if (!s) return blocked("invalid sold game");
     // Keywords and full labels both cover each other, as in the farm gates.
-    if (s.includes(g) || g.includes(s))
+    if ((s.includes(g) || g.includes(s)) && !reused)
       return blocked("sold for candidate game");
   }
   const recycledGames = (pool.soldGames || []).length > 0;

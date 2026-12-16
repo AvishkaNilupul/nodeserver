@@ -1302,6 +1302,10 @@ async function claimPoolAccounts(
   const notInNoclaim = fence.exclude.length
     ? { clientSecret: { $gt: "", $nin: fence.exclude } }
     : {};
+  const soldExclusion = await require("./disconnectedGameReuse").farmExclusion(
+    targetGame, { ...readyPoolQuery(), ...clean, ...notListed, ...notInNoclaim },
+    targetGame ? { soldGames: { $ne: targetGame } } : {},
+  );
   for (const extra of passes) {
     while (claimed.length < n) {
       let pristineGuard;
@@ -1324,7 +1328,7 @@ async function claimPoolAccounts(
               ...extra,
               ...clean,
               ...notListed,
-              ...(targetGame ? { soldGames: { $ne: targetGame } } : {}),
+              ...soldExclusion,
               ...notInNoclaim,
             },
             pristineGuard,
@@ -6165,6 +6169,7 @@ module.exports = {
   activeAutoBotCount,
   autoSeatCapacity,
   readyPoolQuery,
+  claimPoolAccounts,
   isAutoFarmClaimNote,
   recyclableClaimQuery,
   WILDCARD_CREDIT_CAP,

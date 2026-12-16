@@ -5,16 +5,27 @@ const { noclaimRelistEligibility } = require("./noclaimRelistEligibility");
 // Mongo process. Does not connect, read configs, fetch inventory or publish.
 // This counts the SCAN GATE, not ready-to-sell stock: claimedNote supplies the
 // game's label, and actual fleet membership/credentials/holdings are not read.
-// null means not implemented, not zero eligible accounts.
-async function countRecycledReuseAllowance(settings = {}) {
+// games overrides only the read-only chunk C measurement, never saved settings.
+async function countRecycledReuseAllowance(settings = {}, games) {
   const af = settings.autoFarm || settings;
   const result = {
     chunkA: 0,
     chunkB: 0,
-    chunkC: null,
+    chunkC: {},
     historicalLedgersBlocked: 0,
   };
-  if (af.noclaimRelistRecycled !== true) return result; // zero Mongo reads OFF
+  const reuse = require("./disconnectedGameReuse");
+  const enabled = reuse.enabledGames(games === undefined ? af : { reuseDisconnectedSoldGames: games });
+  if (enabled.length) {
+    const pools = await require("../models/AvailableAccount").find({ status: { $in: ["available", "claimed"] } }, reuse.POOL_FIELDS).lean();
+    const evidence = await reuse.loadEvidence(pools, { games: enabled });
+    for (const game of enabled) {
+      const counts = { available: 0, claimed: 0 };
+      for (const pool of pools) if (reuse.evidenceFor(evidence, pool, game)) counts[pool.status]++;
+      result.chunkC[game] = counts;
+    }
+  }
+  if (af.noclaimRelistRecycled !== true) return result; // zero Mongo reads with both switches OFF
   const Pool = require("../models/AvailableAccount");
   const Bot = require("../models/BotAccount");
   const Ledger = require("../models/UnclaimedAccount");

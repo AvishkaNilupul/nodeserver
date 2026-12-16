@@ -360,15 +360,12 @@ async function farmFreshAccounts({
   }
 
   const { eligible: pristine } = await renterAdmin().gatherPoolEligibility();
-  // A recycled account carries the games it was already sold on (soldGames) and
-  // must never farm one of them again — the buyer still holds that login, so a
-  // second sale of the same game would hand two people the same drops. Every
-  // other claim path enforces this (autoFarmer.claimPoolAccounts,
-  // farm2/steps/decide, noclaim readyPoolQuery); gatherPoolEligibility cannot,
-  // because it does not know the game, so the exclusion belongs here. Substring
-  // semantics match the no-claim exclusion, so "rainbow six" also blocks an
-  // account spent on "rainbow six siege".
-  const eligible = pristine.filter((a) => !spentOnGame(a, gameName));
+  // Keep the existing substring exclusion. Only an exact-game verified
+  // disconnect can waive it; gatherPoolEligibility's other rules still apply.
+  const reuse = require("./disconnectedGameReuse");
+  const reuseContext = reuse.enabledGames().includes(reuse.norm(gameName))
+    ? await reuse.loadEvidence(pristine.filter((a) => spentOnGame(a, gameName))) : null;
+  const eligible = pristine.filter((a) => !spentOnGame(a, gameName) || reuse.evidenceFor(reuseContext, a, gameName));
   // Three independent ceilings, and the stack is the one that used to be
   // invisible: pool supply, the holder's own quota, and the physical slots left
   // in the bot config we are about to write to.
@@ -400,6 +397,9 @@ async function farmFreshAccounts({
     want: n,
     recheck: (doc) => AvailableAccount.findById(doc._id).lean(),
     place: async (fresh) => {
+      if (reuseContext && spentOnGame(fresh, gameName) && !reuse.matchesEvidence(
+        reuse.evidenceFor(reuseContext, fresh, gameName), fresh, gameName,
+      )) throw conflict("Verified disconnect evidence no longer matches the pool account.");
       const login = await move(renter, host, fresh, {
         games: [gameName],
         farmUntil,

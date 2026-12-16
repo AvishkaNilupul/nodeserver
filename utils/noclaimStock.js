@@ -355,12 +355,12 @@ function soldForGames(soldGames, gameNorms) {
 // re-checked on the pool row at claim time. The snapshot is cached, and a
 // manual-sold tick in that window means the operator has already handed this
 // account to somebody. Returns "" when the pool row allows a sale.
-function poolBlockReason(pool, gameNorms) {
+function poolBlockReason(pool, gameNorms, reuseContext = null) {
   if (!pool) return "no pool row";
   if (pool.status !== "claimed") return "pool not claimed";
   if (pool.manualSold === true) return "manual sold";
   if (pool.listed === true) return "ticked listed";
-  if (soldForGames(pool.soldGames, gameNorms)) return "sold for this game";
+  if (soldForGames(pool.soldGames, require("./disconnectedGameReuse").unsoldGames(pool, gameNorms, reuseContext))) return "sold for this game";
   if (/^(sold|spent)/i.test(str(pool.claimedNote).trim())) return "spent";
   if (!pool.password && !pool.credPasswordEnc) return "no password";
   if (!pool.clientSecret) return "no client secret";
@@ -535,7 +535,7 @@ function wavesOfDrops(drops) {
 // wave's copies; counting them is how an offer stayed on sale for four hours
 // with nothing behind it (2026-10-10). The candidates keep their full items —
 // a claim's own live read decides what is really there.
-async function scanSet(set, { leadMs = 0 } = {}) {
+async function scanSet(set, { leadMs = 0, forceReuse = false } = {}) {
   const out = {
     base: null,
     required: new Map(),
@@ -549,7 +549,7 @@ async function scanSet(set, { leadMs = 0 } = {}) {
   out.required = requiredFromSet(set);
   if (!out.required.size) return out;
   const nh = holdings();
-  const base = await nh.snapshotBase();
+  const base = await nh.snapshotBase(forceReuse && require("./disconnectedGameReuse").enabledGames().length ? { force: true } : undefined);
   out.base = base || null;
   const norms = setGameNorms(set);
   const at = Date.now() + Math.max(0, Number(leadMs) || 0);
@@ -590,10 +590,11 @@ function claimedAccount(ledgerId, cred, poolAccountId, farm) {
 // One live Twitch read of a candidate; the snapshot row is refreshed from it
 // either way. Passes only when the account still answers to the same login and
 // holds every promised copy UNCLAIMED right now.
-async function liveCheck(c, pool, required) {
+async function liveCheck(c, pool, required, reuseContext) {
   const nh = holdings();
   const cand = {
     source: "noclaim",
+    reuseContext,
     login: c.login,
     clientSecret: pool.clientSecret,
     twitchId: c.twitchId,
@@ -935,7 +936,7 @@ async function claimForSet(set, want, opts = {}) {
     if (found >= n) return out;
   }
 
-  const scan = await scanSet(set);
+  const scan = await scanSet(set, { forceReuse: true });
   // Fresh reads first; stale ones still qualify because the live read below is
   // what decides, and a paid order should not wait on a snapshot's age.
   const walk = scan.fresh.concat(scan.stale);
@@ -1016,7 +1017,7 @@ async function claimForSet(set, want, opts = {}) {
       pool = c.poolAccountId
         ? await AvailableAccount.findById(c.poolAccountId).lean()
         : null;
-      if (poolBlockReason(pool, norms)) continue;
+      if (poolBlockReason(pool, norms, scan.base && scan.base.reuseContext)) continue;
       if (isAutofarm) {
         // The auto-farm's own rules, straight from the database: the snapshot
         // can be 30 s behind a listing, a sale or a connected game.
@@ -1034,7 +1035,7 @@ async function claimForSet(set, want, opts = {}) {
       if (!cred || !cred.password) continue;
 
       reads++;
-      const live = await liveCheck(c, pool, required);
+      const live = await liveCheck(c, pool, required, scan.base && scan.base.reuseContext);
       if (!live.ok) {
         const why = str(live.why) || "not usable";
         missed[why] = (missed[why] || 0) + 1;

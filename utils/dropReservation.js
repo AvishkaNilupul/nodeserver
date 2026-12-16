@@ -167,10 +167,10 @@ function withStockLock(fn) {
   return (...args) => require("./epicSales")._internals.withLock(() => fn(...args));
 }
 
-async function canReserveAccount(accountId, set, alreadyCommitted, ignoreSoldAt) {
+async function canReserveAccount(accountId, set, alreadyCommitted, ignoreSoldAt, reuseContext) {
   if (!(await withoutSkinAccounts([accountId])).length) return false;
   if (alreadyCommitted) return true;
-  const taken = await soldGameGuard().sameGameTakenAccounts([accountId], set, { ignoreSoldAt });
+  const taken = await soldGameGuard().sameGameTakenAccounts([accountId], set, { ignoreSoldAt, reuseContext });
   return taken.size === 0;
 }
 
@@ -199,7 +199,9 @@ async function reserveSetOnAccount(accountId, set, opts = {}) {
   if (set && set.stockSource === "noclaim") return false;
   const keys = setKeys(set);
   if (!keys.length) return false;
-  if (!(await canReserveAccount(accountId, set, opts.alreadyCommitted))) return false;
+  const reuseContext = await soldGameGuard().prepareReuseContext([accountId], set,
+    opts.alreadyCommitted ? { ignoreSetId: opts.soldSetId || set._id } : {});
+  if (!(await canReserveAccount(accountId, set, opts.alreadyCommitted, null, reuseContext))) return false;
   const now = new Date();
   const stamp = {
     soldAt: now,
@@ -212,12 +214,20 @@ async function reserveSetOnAccount(accountId, set, opts = {}) {
   const undo = () => DropLog.updateMany({ ...target, ...stamp }, { $set: emptyReservation() });
   let verified;
   try {
-    await DropLog.updateMany({ ...target, ...AVAILABLE_DROP }, { $set: stamp });
-    const reserved = await DropLog.distinct("itemKey", { ...target, ...stamp });
+    await DropLog.updateMany({ ...target, ...AVAILABLE_DROP, ...soldGameGuard().reuseStockMatch(reuseContext) }, { $set: stamp });
+    let reserved;
+    if (reuseContext) {
+      const copies = await DropLog.find({ ...target, ...stamp }, { itemKey: 1, count: 1 }).lean();
+      const counts = new Map();
+      for (const row of copies) counts.set(row.itemKey, (counts.get(row.itemKey) || 0) + (Number(row.count) || 1));
+      reserved = keys.filter((key) => (counts.get(key) || 0) >= Math.max(1, Number((set.items || []).find((i) => i.itemKey === key)?.qty) || 1));
+    } else {
+      reserved = await DropLog.distinct("itemKey", { ...target, ...stamp });
+    }
     // Recheck both ownership rules after the write. Only our own stamp is
     // exempt from the same-game check during this second read.
     verified = keys.every((k) => reserved.includes(k)) &&
-      await canReserveAccount(accountId, set, opts.alreadyCommitted, now);
+      await canReserveAccount(accountId, set, opts.alreadyCommitted, now, reuseContext);
   } catch (err) {
     await undo();
     throw err;

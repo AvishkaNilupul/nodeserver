@@ -480,7 +480,9 @@ function freeReason(holding, base, gameNorm) {
   // The no-claim console's "Listed" tick: the owner hand-listed it somewhere,
   // or an engine/manual listing holds it.
   if (pool.listed === true) return "ticked listed";
-  if (soldForGame(pool.soldGames, gameNorm)) return "sold for this game";
+  const reuse = require("./disconnectedGameReuse");
+  const originalPool = b.reuseContext?.pools.find((p) => String(p._id) === String(h.poolAccountId));
+  if (soldForGame(pool.soldGames, reuse.unsoldGames(originalPool, gameNorm, b.reuseContext))) return "sold for this game";
   if (SPENT_NOTE_RE.test(String(pool.claimedNote || "").trim())) return "spent";
   if (pool.status !== "claimed") return "pool not claimed";
   // An auto-farm account answers to its own rules as well (never sold or
@@ -1040,6 +1042,10 @@ async function sweepInner({ budget, concurrency, game, reason, t0, recheckOnly }
       .concat(eligible.filter((e) => e.cand.farm === AUTOFARM).slice(0, afLimit));
   }
 
+  const reuse = require("./disconnectedGameReuse");
+  const reuseContext = await reuse.forCandidates(picked.map((e) => e.cand));
+  for (const { cand } of picked) cand.reuseContext = reuseContext;
+
   // 5. Live reads, a few at a time.
   let read = 0;
   let failed = 0;
@@ -1144,7 +1150,7 @@ function hasPoolPassword(engine, row) {
 async function buildBase() {
   const cfg = shopSettings();
   const at = new Date();
-  const holdings = await NoclaimHolding.find({ inConfig: true }).lean();
+  let holdings = await NoclaimHolding.find({ inConfig: true }).lean();
   const logins = new Set();
   const poolIds = new Set();
   for (const h of holdings) {
@@ -1164,6 +1170,9 @@ async function buildBase() {
       ? AvailableAccount.find(
           { _id: { $in: [...poolIds] } },
           {
+            ...(settings.getAutoFarm().reuseDisconnectedSoldGames?.length ? {
+              username: 1, usernameLower: 1, twitchId: 1, clientSecret: 1,
+            } : {}),
             status: 1,
             manualSold: 1,
             listed: 1,
@@ -1176,6 +1185,18 @@ async function buildBase() {
       : [],
   ]);
 
+  const reuse = require("./disconnectedGameReuse");
+  const knownUserIds = new Map(poolRows.map((p) => [String(p._id), holdings
+    .filter((h) => String(h.poolAccountId) === String(p._id)).map((h) => h.twitchId).filter(Boolean)]));
+  const reuseContext = reuse.enabledGames().length ? await reuse.loadEvidence(poolRows, { knownUserIds }) : null;
+  if (reuseContext) {
+    await reuse.loadCampaigns(reuseContext);
+    const pools = new Map(poolRows.map((p) => [String(p._id), p]));
+    holdings = holdings.map((h) => {
+      const items = reuse.filterHoldingItems(h.items || [], pools.get(String(h.poolAccountId)), reuseContext);
+      return { ...h, items, sellableCount: items.reduce((n, it) => n + (Number(it.qty) || 1), 0) };
+    });
+  }
   const ledgerByLogin = new Map();
   for (const l of ledgers || []) {
     const key = String(l.loginLower || "").toLowerCase();
@@ -1231,6 +1252,7 @@ async function buildBase() {
   }
   return {
     at,
+    ...(reuseContext ? { reuseContext } : {}),
     maxAgeMs: maxAgeMsOf(cfg),
     holdings,
     ledgerByLogin,
@@ -1291,8 +1313,9 @@ async function campaignEndsFor(holdings) {
 // build is never cached.
 async function snapshotBase({ force = false } = {}) {
   const now = Date.now();
-  if (!force && baseCache && now - baseCache.at < BASE_TTL_MS) return baseCache.promise;
-  const entry = { at: now, promise: null };
+  const reuseKey = require("./disconnectedGameReuse").enabledGames().join("\n");
+  if (!force && baseCache && baseCache.reuseKey === reuseKey && now - baseCache.at < BASE_TTL_MS) return baseCache.promise;
+  const entry = { at: now, reuseKey, promise: null };
   entry.promise = buildBase().catch((e) => {
     if (baseCache === entry) baseCache = null;
     throw e;

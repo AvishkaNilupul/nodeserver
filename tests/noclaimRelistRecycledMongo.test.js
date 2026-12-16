@@ -241,7 +241,7 @@ test("Mongo: preview has no writes and off has no reads", async (t) => {
       {
         chunkA: 1,
         chunkB: 0,
-        chunkC: null,
+        chunkC: {},
         historicalLedgersBlocked: 0,
       },
     );

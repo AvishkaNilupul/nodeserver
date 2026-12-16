@@ -695,10 +695,12 @@ async function verifiedHoldersForItems(task, items) {
     (task.assignedAccounts || []).map((u) => String(u).toLowerCase()),
   );
   if (!assignedLower.size) return [];
+  const guard = require("./soldGameGuard");
+  const reuseContext = await guard.stockReuseContext({ itemKey: { $in: keys }, ...AVAILABLE_DROP }, { items });
   // Accounts holding ALL keys, counting only available (unconnected + unsold)
   // drops. `have === keys.length` is the "holds the WHOLE bundle" gate.
   const rows = await DropLog.aggregate([
-    { $match: { itemKey: { $in: keys }, ...AVAILABLE_DROP } },
+    { $match: { itemKey: { $in: keys }, ...AVAILABLE_DROP, ...guard.reuseStockMatch(reuseContext) } },
     {
       $group: {
         _id: { account: "$account", k: "$itemKey" },
@@ -729,7 +731,9 @@ async function verifiedHoldersForItems(task, items) {
       },
     ]),
   );
-  return filterVerifiedHolders(rows, accById, { needByKey, assignedLower });
+  const verified = filterVerifiedHolders(rows, accById, { needByKey, assignedLower });
+  if (reuseContext) Object.defineProperty(verified, "reuseContext", { value: reuseContext });
+  return verified;
 }
 
 // Up to `max` VERIFIED delivery accounts for this task's bundle. Every returned
@@ -770,6 +774,7 @@ async function pickDeliveryAccounts(task, max, items) {
   const sameGame = await require("./soldGameGuard").sameGameTakenAccounts(
     verified.map((a) => a.accountId),
     { items },
+    { reuseContext: verified.reuseContext },
   );
   const out = [];
   for (const acc of twins.onePerLogin(verified)) {

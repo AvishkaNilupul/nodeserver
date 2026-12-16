@@ -36,11 +36,15 @@ function isSuper(req) {
 async function holdingsForKeys(keys, accountIds = null) {
   if (!keys.length) return [];
   const total = keys.length;
+  const guard = require("../utils/soldGameGuard");
+  const reuseContext = await guard.stockReuseContext({ itemKey: { $in: keys }, ...AVAILABLE_DROP,
+    ...(accountIds ? { account: { $in: accountIds } } : {}) }, { items: keys.map((itemKey) => ({ itemKey })) });
   // Drops already connected/redeemed OR reserved for a set (per-game sold)
   // cannot be delivered again, so they never count as sellable stock.
-  return DropLog.aggregate([
+  const rows = await DropLog.aggregate([
     {
       $match: {
+        ...guard.reuseStockMatch(reuseContext),
         itemKey: { $in: keys },
         ...AVAILABLE_DROP,
         ...(accountIds ? { account: { $in: accountIds } } : {}),
@@ -62,6 +66,8 @@ async function holdingsForKeys(keys, accountIds = null) {
     },
     { $match: { have: total } },
   ]);
+  if (reuseContext) Object.defineProperty(rows, "reuseContext", { value: reuseContext });
+  return rows;
 }
 
 function normalizeAccountScope(setOrLogins) {
@@ -248,6 +254,7 @@ async function availableAccountsForSet(set) {
   const taken = await require("../utils/soldGameGuard").sameGameTakenAccounts(
     out.map((o) => o.accountId),
     set,
+    { reuseContext: rows.reuseContext },
   );
   if (taken.size) {
     for (let i = out.length - 1; i >= 0; i--) {
@@ -357,9 +364,12 @@ async function stockForSets(sets) {
     for (const s of sets) result.set(String(s._id), { stock: 0, topItems: [] });
     return result;
   }
+  const guard = require("../utils/soldGameGuard");
+  const reuseContext = await guard.stockReuseContext({ itemKey: { $in: allKeys }, ...AVAILABLE_DROP },
+    { items: allKeys.map((itemKey) => ({ itemKey })) });
   // account -> [{k,count}] across the union of keys (accounts holding ANY key).
   const rows = await DropLog.aggregate([
-    { $match: { itemKey: { $in: allKeys }, ...AVAILABLE_DROP } },
+    { $match: { itemKey: { $in: allKeys }, ...AVAILABLE_DROP, ...guard.reuseStockMatch(reuseContext) } },
     {
       $group: {
         _id: { account: "$account", k: "$itemKey" },

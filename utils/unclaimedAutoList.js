@@ -1226,17 +1226,25 @@ async function collectNoClaimCandidates() {
 
 // Live inventory for one candidate, plus the sellable drops in it.
 async function inventoryForCandidate(cand) {
+  const reuse = require("./disconnectedGameReuse");
+  // Passes provide a shared snapshot; standalone claims prepare just once.
+  const reuseContext = cand.reuseContext !== undefined
+    ? cand.reuseContext : await reuse.forCandidates([cand]);
   const inv = await twitchInventory.fetchInventory(cand.clientSecret, {
     host: pi(),
   });
   const autofarm = cand && cand.farm === "autofarm";
+  const pool = reuse.candidatePool(reuseContext, { ...cand, login: inv.login || cand.login, twitchId: inv.twitchId || cand.twitchId });
+  const stockInv = reuseContext ? { ...inv,
+    inProgress: reuse.filterDrops(inv.inProgress || [], pool || { _id: "", soldGames: reuseContext.games }, reuseContext),
+  } : inv;
   const out = {
     inv,
     // An auto-farm account (utils/autofarmStock) sits on a CLAIMING bot: only
     // the finished drops that bot cannot claim are there for a buyer.
     sellable: autofarm
-      ? require("./autofarmStock").sellableFromInv(inv)
-      : sellableDropsFromNoClaimInv(inv),
+      ? require("./autofarmStock").sellableFromInv(stockInv)
+      : sellableDropsFromNoClaimInv(stockInv),
     login: inv.login || cand.login,
   };
   // …and what it has still to earn, so a finished bundle can be told from one
@@ -4603,6 +4611,7 @@ async function scanAndListPass() {
       { clientSecret: { $in: secrets } },
       {
         clientSecret: 1, password: 1, credPasswordEnc: 1, status: 1, manualSold: 1,
+        ...(settings.getAutoFarm().reuseDisconnectedSoldGames?.length ? { username: 1, usernameLower: 1, twitchId: 1 } : {}),
         claimedNote: 1, claimedAt: 1, soldGames: 1,
       },
     ).lean();
@@ -4616,6 +4625,10 @@ async function scanAndListPass() {
       c.password = poolPassword(p);
     }
   }
+
+  const reuse = require("./disconnectedGameReuse");
+  const reuseContext = await reuse.forCandidates(cands);
+  for (const cand of cands) cand.reuseContext = reuseContext;
 
   // Accounts already listed/sold/removed are skipped (their drops are
   // committed, or they were sold by hand and must never be auto-sold again).
@@ -4661,6 +4674,7 @@ async function scanAndListPass() {
     ])];
     const result = noclaimRelistEligibility({
       pool, game, ledgers, botSales: botSalesBySecret.get(cand.clientSecret) || [],
+      reuseEvidence: reuse.evidenceFor(reuseContext, reuse.candidatePool(reuseContext, cand), game),
     });
     // Open sold/removed rows still fence sales; closed cycles are absent.
     return result.allowed && !result.historicalLedger;

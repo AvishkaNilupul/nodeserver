@@ -191,7 +191,7 @@ function passwordPresent() {
 // rule is here; the ledger rule needs a database read, so the caller passes
 // what claimExclusions() found: the committed logins as `excludeLogins`, their
 // pool row ids (plus rows whose password does not decrypt) as `excludeIds`.
-function readyPoolQuery(game, { excludeLogins = null, excludeIds = null } = {}) {
+function readyPoolQuery(game, { excludeLogins = null, excludeIds = null, reuseExclusion = null } = {}) {
   const q = {
     status: "available",
     clientSecret: { $gt: "" },
@@ -202,7 +202,9 @@ function readyPoolQuery(game, { excludeLogins = null, excludeIds = null } = {}) 
     manualSold: { $ne: true },
     $or: passwordPresent(),
   };
-  Object.assign(q, soldGameExclusion(game));
+  const sold = reuseExclusion || soldGameExclusion(game);
+  if (sold.$or) q.$and = [sold]; // retain the independent password $or
+  else Object.assign(q, sold);
   if (Array.isArray(excludeLogins) && excludeLogins.length) {
     q.usernameLower = { $nin: excludeLogins };
   }
@@ -366,6 +368,9 @@ async function spendable(game) {
   const guard = pristineReserve();
   const held = await guard.farmGuard();
   const clause = await pristineClause(guard);
+  exclude.reuseExclusion = await require("./disconnectedGameReuse").farmExclusion(
+    game, readyPoolQuery("", exclude), soldGameExclusion(game),
+  );
   const rows = await AvailableAccount.countDocuments({
     $and: [readyPoolQuery(game, exclude), clause],
   });
@@ -420,6 +425,9 @@ async function claimForGame(game, count, { actor = "noclaim" } = {}) {
     if (fence.exclude.length) q.clientSecret = { ...q.clientSecret, $nin: fence.exclude };
     return q;
   };
+  exclude.reuseExclusion = await require("./disconnectedGameReuse").farmExclusion(
+    game, readyPoolQuery("", exclude), soldGameExclusion(game),
+  );
   const guard = pristineReserve();
   const unreadable = [];
   try {
