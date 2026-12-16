@@ -7,7 +7,8 @@ async function update() {
     "\n" +
     (d.nord?.connected
       ? "Nord bridge: " + d.nord.countryCode
-      : "Nord bridge unavailable or disconnected.");
+      : "Nord bridge unavailable or disconnected.") +
+    (d.rotation ? "\n" + d.rotation : "");
 }
 document.getElementById("pair").onclick = async () => {
   const input = document.getElementById("key");

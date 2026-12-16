@@ -7,6 +7,7 @@ function installTwitchNordBridge({
   companionId,
   getStatus,
   connect,
+  wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
 }) {
   const protocol = "twitch-nord-bridge/1";
   const countries = {
@@ -79,7 +80,19 @@ function installTwitchNordBridge({
           twitchCaptureRotation: { requestId, countryCode, state: "started" },
         });
         await connect(countries[countryCode]);
-        const after = cleanStatus(await getStatus());
+        let after = cleanStatus(await getStatus());
+        // Nord's action can resolve before proxy verification clears loading.
+        for (
+          let i = 0;
+          i < 20 &&
+          (!after.connected ||
+            after.connecting ||
+            after.countryCode !== countryCode);
+          i++
+        ) {
+          await wait(1000);
+          after = cleanStatus(await getStatus());
+        }
         if (
           !after.connected ||
           after.connecting ||

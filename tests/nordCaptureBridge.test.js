@@ -14,6 +14,7 @@ function fixture() {
   let action = async (id) => {
     state = { connected: true, countryCode: id === 108 ? "JP" : "US" };
   };
+  let onWait = async () => {};
   installTwitchNordBridge({
     runtime: {
       onMessageExternal: {
@@ -30,6 +31,7 @@ function fixture() {
     },
     companionId: ID,
     getStatus: async () => state,
+    wait: () => onWait(),
     connect: async (id) => {
       calls.push(id);
       await action(id);
@@ -54,6 +56,9 @@ function fixture() {
     },
     action: (fn) => {
       action = fn;
+    },
+    onWait: (fn) => {
+      onWait = fn;
     },
   };
 }
@@ -121,4 +126,18 @@ test("vendor failure returns a symbolic error and preserves the attempt marker",
   });
   assert.equal((await f.send(message)).error, "rotation_needs_review");
   assert.equal(f.calls.length, 1);
+});
+test("Nord action completion waits for proxy verification to finish", async () => {
+  const f = fixture();
+  let waits = 0;
+  f.action(async () =>
+    f.state({ connected: false, connecting: true, countryCode: "JP" }),
+  );
+  f.onWait(async () => {
+    if (++waits === 3) f.state({ connected: true, countryCode: "JP" });
+  });
+  const r = await f.send({ action: "connect", countryCode: "JP", requestId });
+  assert.equal(r.ok, true);
+  assert.equal(waits, 3);
+  assert.deepEqual(f.calls, [108]);
 });

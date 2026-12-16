@@ -71,3 +71,100 @@ test("device mutations use JSON POST and are unavailable before pairing", async 
   assert.equal(f.calls[0].options.method, "POST");
   assert.equal(JSON.parse(f.calls[0].options.body).exitIp, "203.0.113.2");
 });
+async function rotationFixture(alwaysFail = false, lostReply = false) {
+  let key = "",
+    clock = 0,
+    probes = 0,
+    connects = 0;
+  const saved = {},
+    results = [],
+    event = { addListener() {} };
+  const context = vm.createContext({
+    Date: { now: () => clock },
+    chrome: {
+      storage: {
+        local: { get: async () => ({ pairingKey: key }) },
+        session: {
+          get: async () => saved,
+          set: async (v) => Object.assign(saved, v),
+        },
+      },
+      runtime: { onMessage: event, onStartup: event },
+      alarms: { create() {}, onAlarm: event },
+    },
+    NordBridge: {
+      status: async () => ({ connected: true, countryCode: "JP" }),
+      connect: async () => {
+        connects++;
+        if (lostReply) throw new Error("nord_bridge_reply_lost");
+      },
+    },
+    setInterval() {},
+    setTimeout(fn, ms) {
+      clock += ms;
+      fn();
+    },
+    clearTimeout() {},
+    AbortSignal,
+    fetch: async (url, options) => {
+      if (url.endsWith("/ip")) {
+        if (++probes === 1 || alwaysFail)
+          throw new TypeError("Failed to fetch");
+        return {
+          ok: true,
+          json: async () => ({ success: true, ip: "198.51.100.2" }),
+        };
+      }
+      results.push(JSON.parse(options.body));
+      return {
+        ok: true,
+        json: async () => ({ success: true, verified: true }),
+      };
+    },
+  });
+  vm.runInContext(
+    fs.readFileSync(
+      path.join(__dirname, "../extensions/twitch-capture/background.js"),
+      "utf8",
+    ),
+    context,
+  );
+  await Promise.resolve();
+  key = "fixture_pairing_key";
+  return { context, results, connects: () => connects, probes: () => probes };
+}
+test("rotation tolerates sockets dropped by proxy switching and verifies two stable exit reads", async () => {
+  const f = await rotationFixture();
+  await vm.runInContext(
+    'rotateVpn({id:"a".repeat(32),countryCode:"JP"}, "198.51.100.1")',
+    f.context,
+  );
+  assert.equal(f.connects(), 1);
+  assert.equal(f.probes(), 3);
+  assert.equal(f.results.length, 1);
+  assert.equal(f.results[0].ok, true);
+  assert.match(
+    vm.runInContext("lastRotationStatus", f.context),
+    /changed exit verified/,
+  );
+});
+test("an unavailable exit checkpoint stops within its deadline without repeating Nord connect", async () => {
+  const f = await rotationFixture(true);
+  await vm.runInContext(
+    'rotateVpn({id:"a".repeat(32),countryCode:"JP"}, "198.51.100.1")',
+    f.context,
+  );
+  assert.equal(f.connects(), 1);
+  assert.equal(f.results[0].ok, false);
+  assert.equal(f.results[0].reason, "rotation_exit_unverified");
+});
+test("a lost connection reply is reconciled with fresh country and exit reads without another command", async () => {
+  const f = await rotationFixture(false, true);
+  await vm.runInContext(
+    'rotateVpn({id:"a".repeat(32),countryCode:"JP"}, "198.51.100.1")',
+    f.context,
+  );
+  assert.equal(f.connects(), 1);
+  assert.equal(f.results[0].ok, true);
+  assert.equal(f.probes(), 3);
+});

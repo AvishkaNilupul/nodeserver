@@ -4,11 +4,12 @@ const SERVER = "https://redeemhub.lets.game";
 let heartbeatBusy = false;
 let rotationActive = false;
 let lastNordStatus = null;
+let lastRotationStatus = "";
 let running = false,
   active = null,
   lastStatus = "Pair the companion from the Twitch dashboard.";
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
-async function api(path, body, method = "POST") {
+async function api(path, body, method = "POST", timeoutMs = 180000) {
   const { pairingKey } = await chrome.storage.local.get("pairingKey");
   if (!pairingKey) throw new Error("pairing_required");
   const r = await fetch(SERVER + "/api/twitch-capture-agent" + path, {
@@ -19,14 +20,14 @@ async function api(path, body, method = "POST") {
     },
     ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
     redirect: "error",
-    signal: AbortSignal.timeout(180000),
+    signal: AbortSignal.timeout(timeoutMs),
   });
   const d = await r.json();
   if (!r.ok || !d.success) throw new Error(d.error || "server_unavailable");
   return d;
 }
 async function exitIp() {
-  const data = await api("/ip", undefined, "GET");
+  const data = await api("/ip", undefined, "GET", 8000);
   if (typeof data.ip !== "string" || !/[.:]/.test(data.ip))
     throw new Error("ip_check_unavailable");
   return data.ip;
@@ -41,6 +42,7 @@ async function nordStatus() {
 }
 async function rotateVpn(rotation, initialIp) {
   rotationActive = true;
+  let stage = "bridge";
   lastStatus = "Switching NordVPN to " + rotation.countryCode + "…";
   try {
     const previous = (await chrome.storage.session.get("rotation")).rotation;
@@ -48,26 +50,46 @@ async function rotateVpn(rotation, initialIp) {
     await chrome.storage.session.set({
       rotation: { id: rotation.id, countryCode: rotation.countryCode },
     });
-    await NordBridge.connect(rotation.countryCode, rotation.id);
-    let verified = false;
-    for (let i = 0; i < 20; i++) {
-      const nord = await NordBridge.status();
-      const ip = await exitIp();
+    try {
+      await NordBridge.connect(rotation.countryCode, rotation.id);
+    } catch (e) {
+      // Nord can close the command's reply channel while switching its proxy.
+      // Reconcile through reads; never repeat this connection command.
       if (
-        nord.connected &&
-        !nord.connecting &&
-        nord.countryCode === rotation.countryCode &&
-        ip !== initialIp
-      ) {
-        await wait(1500);
-        if ((await exitIp()) === ip) {
-          verified = true;
-          break;
+        ![
+          "nord_bridge_unavailable",
+          "nord_bridge_timeout",
+          "nord_bridge_reply_lost",
+        ].includes(e?.message)
+      )
+        throw e;
+    }
+    stage = "exit_probe";
+    let verified = false;
+    const deadline = Date.now() + 35000;
+    while (Date.now() < deadline) {
+      try {
+        const nord = await NordBridge.status();
+        const ip = await exitIp();
+        if (
+          nord.connected &&
+          !nord.connecting &&
+          nord.countryCode === rotation.countryCode &&
+          ip !== initialIp
+        ) {
+          await wait(1500);
+          if ((await exitIp()) === ip) {
+            verified = true;
+            break;
+          }
         }
+      } catch {
+        /* The proxy can drop existing sockets while changing exits. */
       }
       await wait(1500);
     }
     if (!verified) throw new Error("rotation_exit_unverified");
+    stage = "server_proof";
     const result = await api("/vpn/result", {
       id: rotation.id,
       ok: true,
@@ -76,10 +98,24 @@ async function rotateVpn(rotation, initialIp) {
     if (!result.verified) throw new Error("rotation_exit_unverified");
     lastStatus =
       "NordVPN " + rotation.countryCode + " · changed exit verified.";
-  } catch {
-    lastStatus = "VPN rotation needs review. No new login started.";
+    lastRotationStatus = lastStatus;
+  } catch (e) {
+    const reason = [
+      "rotation_unconfirmed",
+      "rotation_exit_unverified",
+      "rotation_not_ready",
+      "rotation_needs_review",
+      "nord_bridge_unavailable",
+      "nord_bridge_timeout",
+      "nord_connection_failed",
+    ].includes(e?.message)
+      ? e.message
+      : "vpn_" + stage + "_failed";
+    lastStatus =
+      "VPN rotation needs review: " + reason + ". No new login started.";
+    lastRotationStatus = lastStatus;
     try {
-      await api("/vpn/result", { id: rotation.id, ok: false });
+      await api("/vpn/result", { id: rotation.id, ok: false, reason });
     } catch {}
   } finally {
     rotationActive = false;
@@ -286,6 +322,7 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
       running,
       active: !!active,
       nord: lastNordStatus,
+      rotation: lastRotationStatus,
     });
     return;
   }

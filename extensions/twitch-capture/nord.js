@@ -13,11 +13,12 @@ const NordBridge = (() => {
         new Promise((_, reject) => {
           timeout = setTimeout(
             () => reject(new Error("nord_bridge_timeout")),
-            action === "connect" ? 90000 : 8000,
+            action === "connect" ? 60000 : 8000,
           );
         }),
       ]);
-      if (!result?.ok)
+      if (!result) throw new Error("nord_bridge_reply_lost");
+      if (!result.ok)
         throw new Error(result?.error || "nord_bridge_unavailable");
       return {
         connected: result.connected === true,
@@ -28,6 +29,8 @@ const NordBridge = (() => {
         busy: result.busy === true,
       };
     } catch (e) {
+      if (/message (?:port|channel).*closed/i.test(e?.message || ""))
+        throw new Error("nord_bridge_reply_lost");
       throw new Error(
         /^nord_|^rotation_/.test(e?.message || "")
           ? e.message

@@ -77,8 +77,10 @@ the extension. The vendor package is never committed or served by this project.
 
 Automatic mode requires a confirmed rotation before the first login and each
 subsequent login. A device-level atomic slot serializes rotation and account
-handoff. Rotation commands have unique attempt IDs and are issued once; uncertain
-or timed-out attempts pause the queue rather than replaying a connection command.
+handoff. Rotation commands have unique attempt IDs and are issued once. A lost
+connection reply is reconciled through fresh country/exit reads without repeating
+the command. Unverified or timed-out attempts pause the queue. Exit probes tolerate
+brief proxy-transition failures within a bounded deadline.
 The dashboard can request a rotation with the login queue paused. Country choices
 are bounded to CA, FR, DE, JP, NL, SG, GB and US; configuration changes require a
 paused queue with no active capture or rotation.

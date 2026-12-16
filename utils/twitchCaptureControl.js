@@ -240,7 +240,20 @@ function createCaptureControl({
     else
       Object.assign(set, {
         paused: true,
-        rotationReason: "vpn_rotation_unverified",
+        rotationReason: [
+          "rotation_unconfirmed",
+          "rotation_exit_unverified",
+          "rotation_not_ready",
+          "rotation_needs_review",
+          "nord_bridge_unavailable",
+          "nord_bridge_timeout",
+          "nord_connection_failed",
+          "vpn_bridge_failed",
+          "vpn_exit_probe_failed",
+          "vpn_server_proof_failed",
+        ].includes(body.reason)
+          ? body.reason
+          : "vpn_rotation_unverified",
         vpnReady: false,
       });
     const saved = await Devices.updateOne(

@@ -20,8 +20,9 @@ credentials remain inside Nord's extension.
 Choose automatic mode and a country order in the dashboard while the queue is
 paused. “Rotate VPN now” tests a switch without starting a login. The server sends
 one rotation command, verifies a changed server-observed exit, and permits account
-credentials only on the verified country/exit. An uncertain rotation pauses the
-queue without retrying. Automatic mode also verifies a rotation before the first
+credentials only on the verified country/exit. A lost connection reply is checked
+through fresh country/exit reads without sending another connection command. An
+unverified rotation pauses the queue. Automatic mode verifies a rotation before the first
 login. Raw exit IPs are transient; the server retains only hashes.
 
 A crashed/ambiguous capture remains visible in the dashboard. After three minutes
