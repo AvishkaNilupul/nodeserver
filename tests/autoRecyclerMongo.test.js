@@ -38,6 +38,8 @@ test.beforeEach(async () => {
   // Raw cleanup deliberately bypasses closed-ledger immutability, test DB only.
   await Promise.all(models.map((m) => m.collection.deleteMany({})));
   await mongoose.connection.db.collection("twitchcapturejobs").deleteMany({});
+  await mongoose.connection.db.collection("twitchdisconnectbatches").deleteMany({});
+  await mongoose.connection.db.collection("twitchdisconnectitems").deleteMany({});
   spent.invalidateListSnapshot(); life.invalidate();
 });
 test.after(async () => {
@@ -89,6 +91,11 @@ test("Mongo: OFF tick and both new routes' data helpers add zero operations", as
 
 test("Mongo: sweep uses the manual bodies path, honours settle/holds/cap, closes cycles and stamps both recycle paths", async (t) => {
   const f = setup(t, { autoRecycleMaxPerTick: 2, noclaimRelistRecycled: true });
+  // Queued in the running disconnect batch. Rows run in login order, so the
+  // name sorts before the two recycled ones and the cap of 2 still reaches it.
+  const batch = (await mongoose.connection.db.collection("twitchdisconnectbatches").insertOne({ active: true, paused: false })).insertedId;
+  const queued = await account("BatchQueued");
+  await mongoose.connection.db.collection("twitchdisconnectitems").insertOne({ batchId: batch, login: queued.usernameLower, state: "planned" });
   const farm = await account("Farm", { manualSold: true });
   const managed = await account("Managed", { claimedNote: "sold by hand" });
   await Bot.create({ login: managed.username, clientSecret: managed.clientSecret, soldAt: ago(40), lastScanStatus: "ok" });
@@ -101,12 +108,17 @@ test("Mongo: sweep uses the manual bodies path, honours settle/holds/cap, closes
   await Test.create({ login: held.usernameLower, active: true, state: "pending" });
   const capture = await account("Capture");
   await mongoose.connection.db.collection("twitchcapturejobs").insertOne({ login: capture.usernameLower, status: "queued" });
+  // The capture lab's real in-flight shape: active:true with a lab state.
+  const lab = await account("LabJob");
+  await mongoose.connection.db.collection("twitchcapturejobs").insertOne({ login: lab.usernameLower, state: "logging_in", active: true });
   const noAnchor = await account("NoAnchor", {}, false);
   // Every fixture the automatic pass picks is also eligible on the manual tab.
   const manual = await spent.gatherSpentAccounts();
   assert.ok(manual.filter((r) => [String(farm._id), String(managed._id)].includes(String(r.id))).every((r) => r.recyclable));
   const result = await f.engine.tick();
   assert.equal(result.counts.recycled, 2);
+  assert.equal(result.counts.active_capture, 2); // queued job + lab job in logging_in
+  assert.equal(result.counts.disconnect_queued, 1);
   const changed = await Pool.find({ status: "available" }).lean();
   assert.deepEqual(changed.map((p) => p.username).sort(), ["Farm", "Managed"]);
   assert.ok(changed.every((p) => p.recycleCount === 1 && p.lastRecycledAt instanceof Date && !p.manualSold));
@@ -118,7 +130,7 @@ test("Mongo: sweep uses the manual bodies path, honours settle/holds/cap, closes
   assert.equal(await AutoFarmEvent.countDocuments({ type: "recycled", actor: "auto-recycler" }), 2);
   assert.equal(await SystemEvent.countDocuments({ action: "auto_recycle_tick", actor: "auto-recycler" }), 1);
   assert.equal((await State.findById("sweep").lean()).owner, "");
-  for (const p of [young, held, capture, noAnchor]) assert.equal((await Pool.findById(p._id).lean()).recycleCount, 0);
+  for (const p of [young, held, capture, lab, queued, noAnchor]) assert.equal((await Pool.findById(p._id).lean()).recycleCount, 0);
 });
 
 for (const managed of [false, true]) {

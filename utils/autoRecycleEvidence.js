@@ -11,15 +11,33 @@ function newest(values) {
   const dates = values.map(time).filter(Number.isFinite);
   return dates.length ? Math.max(...dates) : null;
 }
+// Mirrors TERMINAL in utils/twitchSoldDisconnect.js (codex/twitch-session-recycler).
+// Any other item state in an ACTIVE disconnect batch (paused or not, failed
+// items included: they retry) is still waiting for, or in, its Twitch
+// disconnect, so the recycler leaves that account to the batch: the owner's
+// order is clean first, then recycle.
+const DISCONNECT_DONE = ["verified", "previously_verified", "already_disconnected", "skipped", "review"];
 async function captureHolds(logins) {
   const mongoose = require("mongoose");
   // Missing collection is an empty cursor in Mongo. Never create it, never
   // require the production-only capture module. Disconnection/errors hold all.
-  if (!mongoose.connection.db) throw Error("capture collection unavailable");
-  return mongoose.connection.db.collection("twitchcapturejobs").find({
-    login: { $in: logins },
-    $or: [{ status: { $in: ["queued", "running"] } }, { state: { $in: ["queued", "running"] } }],
-  }, { projection: { login: 1 } }).toArray();
+  const db = mongoose.connection.db;
+  if (!db) throw Error("capture collection unavailable");
+  const [jobs, batches] = await Promise.all([
+    db.collection("twitchcapturejobs").find({
+      login: { $in: logins },
+      // The capture lab marks every live job active:true (its own unique
+      // partial index); its in-flight states are preparing/logging_in/
+      // capturing/unlinking/closing, not only queued/running.
+      $or: [{ status: { $in: ["queued", "running"] } }, { state: { $in: ["queued", "running"] } }, { active: true }],
+    }, { projection: { login: 1 } }).toArray(),
+    db.collection("twitchdisconnectbatches").find({ active: true }, { projection: { _id: 1 } }).toArray(),
+  ]);
+  const queued = batches.length ? await db.collection("twitchdisconnectitems").find({
+    batchId: { $in: batches.map((b) => b._id) }, login: { $in: logins }, state: { $nin: DISCONNECT_DONE },
+  }, { projection: { login: 1 } }).toArray() : [];
+  return [...jobs.map((j) => ({ login: j.login, kind: "active_capture" })),
+    ...queued.map((i) => ({ login: i.login, kind: "disconnect_queued" }))];
 }
 async function loadEvidence(rows) {
   rows = rows.filter((r) => r && r.recyclable && r._pool);
@@ -85,7 +103,7 @@ async function loadEvidence(rows) {
       ...usage.filter((u) => String(u._id) === String(pool._id)).map((u) => u.at),
     ]);
     const hold = tests.some((t) => accountNames.has(key(t.login))) ? "active_reuse_test" :
-      captures === null ? "capture_read_failed" : captures.some((c) => accountNames.has(key(c.login))) ? "active_capture" : "";
+      captures === null ? "capture_read_failed" : (captures.find((c) => accountNames.has(key(c.login)))?.kind || "");
     result.set(key(row.username), { anchor, hold });
   }
   return result;
@@ -97,4 +115,4 @@ function guard(row, evidence, settleDays, now) {
     now - fact.anchor < settleDays * DAY ? "settling" : "");
   return status ? { login: row.username, recycled: false, status, reason: status.replace(/_/g, " ") } : null;
 }
-module.exports = { loadEvidence, guard, captureHolds, newest, key, time, DAY };
+module.exports = { loadEvidence, guard, captureHolds, newest, key, time, DAY, DISCONNECT_DONE };

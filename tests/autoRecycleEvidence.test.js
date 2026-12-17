@@ -39,9 +39,21 @@ function setup(t) {
   t.mock.method(Test, "find", (q, projection) => { assert.equal(q.active, true); assert.deepEqual(projection, { login: 1 }); return lean(state.tests); });
   const original = mongoose.connection.db;
   t.after(() => { mongoose.connection.db = original; });
+  state.batches = []; state.items = []; state.itemQueries = 0;
   mongoose.connection.db = { collection(name) {
-    assert.equal(name, "twitchcapturejobs");
-    return { find(q, opts) { assert.equal(opts.projection.login, 1); assert.ok(q.login.$in.includes("mixed"));
+    assert.ok(["twitchcapturejobs", "twitchdisconnectbatches", "twitchdisconnectitems"].includes(name), name);
+    return { find(q, opts) {
+      if (name === "twitchdisconnectbatches") {
+        assert.deepEqual(q, { active: true });
+        return { toArray: async () => { if (state.captureError) throw Error("unavailable"); return state.batches; } };
+      }
+      assert.equal(opts.projection.login, 1); assert.ok(q.login.$in.includes("mixed"));
+      if (name === "twitchdisconnectitems") {
+        state.itemQueries++;
+        assert.deepEqual(q.state.$nin, evidence.DISCONNECT_DONE);
+        return { toArray: async () => state.items.filter((i) => q.batchId.$in.includes(i.batchId) && !q.state.$nin.includes(i.state)) };
+      }
+      assert.ok(q.$or.some((c) => c.active === true));
       return { toArray: async () => { if (state.captureError) throw Error("unavailable"); return state.captures; } };
     } };
   } };
@@ -73,6 +85,27 @@ test("active tests, queued/running capture jobs and a failed raw read all hold",
   assert.equal(evidence.guard(row, await evidence.loadEvidence([row]), 7, now).status, "active_capture");
   s.captures = []; s.captureError = true;
   assert.equal(evidence.guard(row, await evidence.loadEvidence([row]), 7, now).status, "capture_read_failed");
+});
+test("an account still queued in an ACTIVE disconnect batch waits; finished, inactive or other-batch items do not", async (t) => {
+  const { state: s, row } = setup(t);
+  s.usage = [{ _id: "p1", at: old }];
+  // No active batch: one cheap batch read, no item read, recyclable.
+  assert.equal(evidence.guard(row, await evidence.loadEvidence([row]), 7, now), null);
+  assert.equal(s.itemQueries, 0);
+  s.batches = [{ _id: "b-live" }];
+  for (const state of ["planned", "checking", "capturing", "unlinking", "failed", "setup_failed"]) {
+    s.items = [{ batchId: "b-live", login: "MiXeD", state }];
+    assert.equal(evidence.guard(row, await evidence.loadEvidence([row]), 7, now).status, "disconnect_queued", state);
+  }
+  for (const state of evidence.DISCONNECT_DONE) {
+    s.items = [{ batchId: "b-live", login: "mixed", state }];
+    assert.equal(evidence.guard(row, await evidence.loadEvidence([row]), 7, now), null, state);
+  }
+  s.items = [{ batchId: "b-old", login: "mixed", state: "planned" }];
+  assert.equal(evidence.guard(row, await evidence.loadEvidence([row]), 7, now), null);
+  // A live capture job outranks the queued item; both hold.
+  s.items = [{ batchId: "b-live", login: "mixed", state: "capturing" }]; s.captures = [{ login: "mixed" }];
+  assert.equal(evidence.guard(row, await evidence.loadEvidence([row]), 7, now).status, "active_capture");
 });
 test("no anchor fails closed; non-recyclable input does no extra evidence reads", async (t) => {
   const { row } = setup(t);
