@@ -62,6 +62,11 @@ const AUTO_FARM_DEFAULTS = {
   autoRecycleSettleDays: 7,
   autoRecyclePaceMs: 2000,
   recycleDigest: false,
+  // Bot hosts the recycler checks from the server's own bot records instead of
+  // reading their config files over SSH (owner 2026-12-17: the Pi cannot work,
+  // do not depend on it). Every account with ANY bot record on such a host,
+  // matched by token or login, stays blocked. Empty = read every host live.
+  recycleLedgerHosts: [],
   // Unclaimed-farms v3 pricing / bundles / bulk knobs (docs/UNCLAIMED-BUNDLES-
   // CONTRACT.md). Read through getUnclaimedPricing(); all live-editable.
   unclaimedPriceFloorUsd: 0.75,
@@ -1462,6 +1467,10 @@ function getAutoFarm() {
   out.reuseDisconnectedSoldGames = [...new Set(
     (Array.isArray(out.reuseDisconnectedSoldGames) ? out.reuseDisconnectedSoldGames : [])
       .filter((g) => typeof g === "string").map(normGameName).filter(Boolean),
+  )];
+  out.recycleLedgerHosts = [...new Set(
+    (Array.isArray(out.recycleLedgerHosts) ? out.recycleLedgerHosts : [])
+      .filter((h) => typeof h === "string" && /^[A-Za-z0-9_-]{1,40}$/.test(h)),
   )];
   out.autoRecycle = out.autoRecycle === true;
   out.recycleDigest = out.recycleDigest === true;

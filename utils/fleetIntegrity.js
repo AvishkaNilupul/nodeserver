@@ -61,12 +61,15 @@ function findCollisions(homes) {
 // be read (an account in such a config may collide too, so a clean result with
 // unreadable configs is not proof); `blindHosts` / `blindFiles` say the same
 // thing in a shape the claim fence can look up.
-async function readManagedHomes() {
+async function readManagedHomes({ skipHosts = [] } = {}) {
   const homes = [];
   const unreadable = [];
   const blindHosts = [];
   const blindFiles = [];
+  const skip = new Set(skipHosts);
   for (const h of hosts.listHosts()) {
+    // A skipped host is not read at all; the caller answers for it.
+    if (skip.has(h.id)) continue;
     const host = hosts.resolveHost(h.id);
     if (!host) {
       unreadable.push(h.id + ": host not configured");
@@ -229,17 +232,43 @@ async function readNoclaimHomes({ strict = false, configs = null } = {}) {
 
 // Recycling needs proof of absence, including disabled entries. Never use
 // the claim caches, their stale fallback, or the enabled-only mirror here.
-async function recycleHomes() {
-  const [noclaim, managed] = await Promise.all([
+//
+// `ledgerHosts` are answered from the server's bot records instead of their
+// files (owner 2026-12-17: the Pi cannot work). That answer is broader than a
+// file read on purpose: every account with ANY bot record on such a host, by
+// token or by login, counts as homed there, assigned or not. The returned Set
+// holds tokens; its `logins` Set holds the lower-cased logins of those records.
+async function recycleHomes({ ledgerHosts = [] } = {}) {
+  const ledger = [...new Set(ledgerHosts)].filter((h) => typeof h === "string" && h);
+  const [noclaim, managed, recorded] = await Promise.all([
     readNoclaimHomes({ strict: true }),
-    readManagedHomes(),
+    readManagedHomes({ skipHosts: ledger }),
+    ledger.length ? ledgerHomes(ledger) : null,
   ]);
   if (managed.unreadable.length) throw new Error("managed bot configs unreadable");
   const secrets = new Set(noclaim.keys());
   for (const h of managed.homes) {
     for (const u of checkedUsers(h.cfg)) secrets.add(u.ClientSecret.trim());
   }
+  secrets.logins = new Set();
+  if (recorded) {
+    for (const s of recorded.secrets) secrets.add(s);
+    for (const l of recorded.logins) secrets.logins.add(l);
+  }
   return secrets;
+}
+
+async function ledgerHomes(hostIds) {
+  const BotAccount = require("../models/BotAccount");
+  const rows = await BotAccount.find({ host: { $in: hostIds } }, { login: 1, clientSecret: 1, _id: 0 }).lean();
+  const secrets = new Set(), logins = new Set();
+  for (const r of rows) {
+    const s = String(r.clientSecret || "").trim();
+    const l = String(r.login || "").trim().toLowerCase();
+    if (s) secrets.add(s);
+    if (l) logins.add(l);
+  }
+  return { secrets, logins };
 }
 
 // The no-claim homes, at most `maxAgeMs` old. When the tree cannot be read the

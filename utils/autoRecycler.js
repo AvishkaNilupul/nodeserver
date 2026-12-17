@@ -54,7 +54,7 @@ function createAutoRecycler(deps = {}) {
       const failures = new Map(records.map((f) => [f.login, f.count]));
       const attemptedAt = new Map(records.map((f) => [f.login, f.at]));
       const persist = () => renew(owner, { unverified: [...failures].map(([login, count]) => ({ login, count, at: attemptedAt.get(login) })) });
-      let consecutive = 0, previous = null;
+      let consecutive = 0, previous = null, homesDown = false;
       const cap = af.autoRecycleMaxPerTick;
       const count = (status) => { summary.counts[status] = (summary.counts[status] || 0) + 1; };
       const candidates = rows.filter((r) => {
@@ -81,7 +81,7 @@ function createAutoRecycler(deps = {}) {
             const current = await evidence(fresh.filter((r) => r.recyclable));
             return (row) => guard(row, current, af.autoRecycleSettleDays, now());
           },
-          shouldStop: () => consecutive >= RETRIES || summary.attempted >= cap || getSettings().autoRecycle !== true,
+          shouldStop: () => homesDown || consecutive >= RETRIES || summary.attempted >= cap || getSettings().autoRecycle !== true,
           beforeEach: async () => {
             if (previous !== null) await sleep(Math.max(0, af.autoRecyclePaceMs - (now() - previous)));
             if (getSettings().autoRecycle !== true) throw Error("disabled");
@@ -99,6 +99,7 @@ function createAutoRecycler(deps = {}) {
             summary.attempted++;
             count(result.status);
             const login = key(result.login);
+            if (result.code === "bot_homes_unreadable") homesDown = true;
             if (result.status === "rescan_unverified") {
               consecutive++;
               failures.set(login, Math.min(RETRIES, (failures.get(login) || 0) + 1));
@@ -110,6 +111,7 @@ function createAutoRecycler(deps = {}) {
             await persist(); // survive restarts, do not rely on process memory
           },
         });
+        if (homesDown) { summary.stoppedEarly = "bot_homes_unreadable"; break; }
         if (consecutive >= RETRIES) { summary.stoppedEarly = "rescan_unverified"; break; }
       }
       if (getSettings().autoRecycle !== true && !summary.stoppedEarly) summary.stoppedEarly = "disabled";

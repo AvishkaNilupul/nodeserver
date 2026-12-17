@@ -30,12 +30,15 @@ const DEAD_TOKEN_STATUSES = new Set(["token_invalid", "suspended"]);
 
 // The standalone no-claim bots farm pool accounts directly (no BotAccount row),
 // so a no-claim-spent account has nothing to rescan with except its own token.
-// The spent scan already routes those GQL calls through the Pi; recycle does the
-// same so the fresh check comes from the same egress the account farmed on.
-function resolvePiHost() {
-  const host = hosts.resolveHost("pi");
+// The fresh check goes out from the no-claim farm's own host (.env
+// NOCLAIM_HOST_ID), the egress these accounts farmed on. It was hard-wired to
+// the Pi until 2026-12-17; the farm left the Pi long before, and the Pi is gone
+// (owner: "the Pi cannot work").
+function resolveNoclaimScanHost() {
+  const id = require("../utils/noclaimHost").HOST_ID;
+  const host = hosts.resolveHost(id);
   if (!host) {
-    const e = new Error('Pi host "pi" is not configured.');
+    const e = new Error('No-claim host "' + id + '" is not configured.');
     e.status = 503;
     throw e;
   }
@@ -454,7 +457,11 @@ async function recycleRow(row, homes, options = {}) {
     if (!secret) reason = "no stored token to check bot configs";
     else if (!homes) reason = "could not verify all bot configs — host or config unreadable, retry later";
     else if (homes.has(secret)) reason = "still in a bot config (including disabled or personal entries)";
-    if (reason) return { login, recycled: false, status: "not_eligible", reason };
+    else if (homes.logins && homes.logins.has(String(login || "").toLowerCase())) {
+      reason = "has a bot record on a host checked from server records";
+    }
+    // `code` lets a sweep stop at once: no account can pass while homes are unreadable.
+    if (reason) return { login, recycled: false, status: "not_eligible", reason, ...(homes ? {} : { code: "bot_homes_unreadable" }) };
   }
   if (row.outOfScope || !row.botId) {
     // A no-claim-spent account has no BotAccount to rescan with, but its pool
@@ -546,7 +553,7 @@ async function recycleRow(row, homes, options = {}) {
 
 // Recycle a spent account handed over by one of the standalone farm engines
 // (no-claim removal, unclaimed auto-list sale): verify the pool row's own token
-// (fresh GQL via the Pi), then return it to the pool with the sold games
+// (fresh GQL from the no-claim host), then return it to the pool with the sold games
 // excluded — the same end state the managed-bot path produces. A dead/reclaimed
 // token is branded so it never resurfaces as recyclable; a transient Twitch
 // error is NOT branded (fail closed, let the operator retry).
@@ -559,7 +566,7 @@ async function recycleFarmSpentRow(row, options = {}) {
   let error = "";
   try {
     const inv = await twitchInventory.fetchInventory(clientSecret, {
-      host: resolvePiHost(),
+      host: resolveNoclaimScanHost(),
     });
     healthy = !!(inv && inv.twitchId);
   } catch (e) {
@@ -646,7 +653,7 @@ async function recycleHomes(rows) {
   const secrets = rows.filter((r) => r.recyclable).map((r) => r._pool.clientSecret).filter(Boolean);
   if (!secrets.length) return null;
   const [homes, deployed] = await Promise.all([
-    fleetIntegrity.recycleHomes(),
+    fleetIntegrity.recycleHomes({ ledgerHosts: settings.getAutoFarm().recycleLedgerHosts }),
     BotAccount.distinct("clientSecret", { clientSecret: { $in: secrets }, configFile: { $gt: "" } }),
   ]);
   for (const secret of deployed) homes.add(secret.trim());

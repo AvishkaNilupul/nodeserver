@@ -265,3 +265,63 @@ test("Mongo: digest stamp permits at most one sender across concurrent processes
   await createDigest(deps).sendDaily(); assert.equal(sends, 2);
   assert.equal((await State.findById("digest").lean()).digestDay, new Date(clock).toISOString().slice(0, 10));
 });
+
+function noclaimTree(t) {
+  const nc = require("../utils/noclaimFleet");
+  t.mock.method(nc, "sh", async () => "__CFG__" + nc.configPath("1") + "\n" +
+    JSON.stringify({ TwitchSettings: { TwitchUsers: [{ ClientSecret: "noclaim-fixture-secret", Login: "nc" }] } }) + "\n__END__1");
+}
+
+test("Mongo: unreadable bot homes stop the run at the first refusal, with no token checks", async (t) => {
+  const f = setup(t); await account("HomesA"); await account("HomesB"); await account("HomesC");
+  fleet.recycleHomes.mock.mockImplementation(async () => { throw Error("fixture host unreadable"); });
+  const r = await f.engine.tick();
+  assert.equal(r.attempted, 1);
+  assert.equal(r.counts.not_eligible, 1);
+  assert.equal(r.stoppedEarly, "bot_homes_unreadable");
+  assert.equal(f.token.mock.callCount(), 0); assert.equal(f.waits.length, 0);
+  assert.equal(await Pool.countDocuments({ status: "available" }), 0);
+});
+
+test("Mongo: a ledger host is never read live; any bot record there (token or login) blocks", async (t) => {
+  setup(t, { recycleLedgerHosts: ["pi"] });
+  fleet.recycleHomes.mock.restore(); // the real check, host IO stubbed below
+  t.mock.method(hosts, "listHosts", () => [{ id: "pi" }, { id: "fixture-live" }]);
+  t.mock.method(hosts, "resolveHost", (id) => ({ id }));
+  const dirs = t.mock.method(hosts, "readdir", async (host) => {
+    if (host.id === "pi") throw Error("the Pi must not be read");
+    return ["config.json"];
+  });
+  const live = await account("LiveHomed");
+  t.mock.method(hosts, "readFiles", async () => ({ "config.json": { ok: true,
+    text: JSON.stringify({ TwitchSettings: { TwitchUsers: [{ ClientSecret: live.clientSecret, Login: "x", Enabled: false }] } }) } }));
+  noclaimTree(t);
+  const byLogin = await account("PiByLogin");
+  await Bot.create({ host: "pi", login: "pibylogin", clientSecret: "old-pi-token-not-in-pool" });
+  const byToken = await account("PiByToken");
+  await Bot.create({ host: "pi", login: "renamed-on-pi", clientSecret: byToken.clientSecret });
+  const clean = await account("Clean");
+  const results = await spent.recycleBodies(["Clean", "LiveHomed", "PiByLogin", "PiByToken"].map((login) => ({ login })));
+  const by = Object.fromEntries(results.map((r) => [r.login, r]));
+  assert.equal(by.Clean.recycled, true, JSON.stringify(by.Clean));
+  assert.match(by.LiveHomed.reason, /still in a bot config/);
+  assert.match(by.PiByLogin.reason, /bot record on a host checked from server records/);
+  assert.match(by.PiByToken.reason, /still in a bot config/);
+  assert.ok(results.every((r) => !r.code));
+  assert.deepEqual(dirs.mock.calls.map((c) => c.arguments[0].id), ["fixture-live"]);
+  for (const p of [live, byLogin, byToken]) assert.equal((await Pool.findById(p._id).lean()).recycleCount, 0);
+  assert.equal((await Pool.findById(clean._id).lean()).status, "available");
+});
+
+test("Mongo: without a ledger host an unreadable Pi still blocks every account", async (t) => {
+  setup(t);
+  fleet.recycleHomes.mock.restore();
+  t.mock.method(hosts, "listHosts", () => [{ id: "pi" }, { id: "fixture-live" }]);
+  t.mock.method(hosts, "resolveHost", (id) => ({ id }));
+  t.mock.method(hosts, "readdir", async (host) => { if (host.id === "pi") throw Error("timeout"); return []; });
+  t.mock.method(hosts, "readFiles", async () => ({}));
+  noclaimTree(t);
+  await account("Clean");
+  const [r] = await spent.recycleBodies([{ login: "Clean" }]);
+  assert.equal(r.recycled, false); assert.equal(r.code, "bot_homes_unreadable");
+});
