@@ -1,8 +1,10 @@
 const axios = require("axios");
 
 const { getTelegramChatId } = require("./admins");
+const { createFilter } = require("./telegramFilter");
 
 require("dotenv").config();
+const filter = createFilter();
 
 // Why a send is tried more than once, and over IPv4.
 //
@@ -32,10 +34,8 @@ const TIMING = {
 
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-// The chat IDs in TG_CHAT_IDS are the "always notify" super-admin recipients:
-// they receive every notification, regardless of which admin created the
-// order. Individual admins link their own chat separately (see admins.js) and
-// only receive notifications for the orders they created.
+// Super-admins receive operator alerts and every seller's order activity.
+// Individual admins only receive activity on orders they created.
 function getSuperChatIds() {
   return (process.env.TG_CHAT_IDS || "")
     .split(",")
@@ -119,20 +119,21 @@ async function sendToChat(chatId, text) {
 // Send the same text to a list of chat IDs, de-duplicated so a chat that is
 // both a super-admin and the order's seller only gets one copy. Resolves to
 //   { configured, chats, sent, failed, reasons }
-// where `sent` is how many chats took the message. `sent: 0` with
-// `configured: true` is an alert nobody received.
-async function sendToChatIds(chatIds, text) {
+// Only actual deliveries count as sent. Broadcasts may also have a suppressed
+// count, separate from transport failures. Direct messages bypass the filter.
+async function sendToChatIds(chatIds, text, deliver = sendToChat) {
   const out = { configured: false, chats: 0, sent: 0, failed: 0, reasons: [] };
   const seen = new Set();
   for (const id of chatIds) {
     const key = String(id).trim();
     if (!key || seen.has(key)) continue;
     seen.add(key);
-    const r = await sendToChat(key, text);
+    const r = await deliver(key, text);
     if (!r.configured) continue;
     out.configured = true;
     out.chats += 1;
-    if (r.ok) out.sent += 1;
+    if (r.suppressed) out.suppressed = (out.suppressed || 0) + 1;
+    else if (r.ok) out.sent += 1;
     else {
       out.failed += 1;
       if (r.reason && !out.reasons.includes(r.reason)) out.reasons.push(r.reason);
@@ -141,10 +142,16 @@ async function sendToChatIds(chatIds, text) {
   return out;
 }
 
-// Broadcast to every super-admin chat. Kept for any notification that isn't
-// tied to a specific seller.
-async function sendTelegram(text) {
-  return sendToChatIds(getSuperChatIds(), text);
+// An incident has a stable ID even when a monitoring process restarts and
+// reports a different "down since" time. Clear it on a successful probe.
+async function sendTelegram(text, options) {
+  return sendToChatIds(getSuperChatIds(), text, (chat, message) =>
+    filter.deliver(chat, message, sendToChat, options?.incident),
+  );
+}
+
+function resolveTelegramIncident(incident) {
+  return filter.resolveIncident(getSuperChatIds(), incident);
 }
 
 // Notify the admins who should see an order's activity: the super-admins
@@ -177,6 +184,7 @@ module.exports = {
   sendToChat,
   sendToChatIds,
   sendTelegram,
+  resolveTelegramIncident,
   sendTelegramToSeller,
   getMe,
   TIMING,

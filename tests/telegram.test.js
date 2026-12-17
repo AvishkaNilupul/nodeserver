@@ -13,7 +13,15 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const axios = require("axios");
 
+// A successful mock delivery must never affect another run's cooldowns.
+const fs = require("node:fs");
+const cache = fs.mkdtempSync(require("node:path").join(require("node:os").tmpdir(), "telegram-test-"));
+const oldCache = process.env.XDG_CACHE_HOME;
+process.env.XDG_CACHE_HOME = cache;
 const telegram = require("../utils/telegram");
+if (oldCache === undefined) delete process.env.XDG_CACHE_HOME;
+else process.env.XDG_CACHE_HOME = oldCache;
+test.after(() => fs.rmSync(cache, { recursive: true, force: true }));
 
 const TOKEN = "123456789:SECRET-token_value";
 

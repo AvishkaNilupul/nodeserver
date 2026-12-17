@@ -27,11 +27,11 @@
 //      143), so this set is exactly "died and was never restarted" — this
 //      morning's 13, and never a bot somebody parked. They are started.
 //      Off with autoFarm.hostAutoStart=false.
-// Everything it does or cannot do goes to Telegram, once per state change.
+// Record checks locally and page the operator for outages and failed repairs.
 // Whole thing off with autoFarm.hostWatchdog=false.
 const hosts = require("./botHosts");
 const settings = require("./settings");
-const { sendTelegram } = require("./telegram");
+const { sendTelegram, resolveTelegramIncident } = require("./telegram");
 const { logEvent } = require("./systemLog");
 
 const TICK_MS = Number(process.env.HOST_WATCHDOG_MS) || 5 * 60 * 1000;
@@ -259,12 +259,12 @@ function record(dry, fields) {
   logEvent(fields);
 }
 
-async function say(text, dry) {
+async function say(text, dry, options) {
   if (dry) {
     console.log("[hostWatchdog dry] " + text);
     return;
   }
-  await sendTelegram(text).catch(() => {});
+  return sendTelegram(text, options).catch(() => null);
 }
 
 async function checkRuntime(host, s, { dry, reason }) {
@@ -425,6 +425,7 @@ async function restartDeadBots(host, s, { dry }) {
 
 async function checkHost(host, { dry = false } = {}) {
   const s = st(host.id);
+  const incident = "host-down:" + host.id;
   const now = Date.now();
   let probe;
   try {
@@ -435,21 +436,31 @@ async function checkHost(host, { dry = false } = {}) {
     s.misses++;
     if (!s.downSince) s.downSince = now;
     if (s.misses >= UNREACHABLE_TICKS && !s.downAlerted) {
-      s.downAlerted = true;
-      record(dry, { category: "bots", action: "host_unreachable", actor: "hostWatchdog", severity: "error", host: host.id, detail: String((e && e.message) || e).slice(0, 200) });
-      await say(
+      if (s.misses === UNREACHABLE_TICKS) {
+        record(dry, { category: "bots", action: "host_unreachable", actor: "hostWatchdog", severity: "error", host: host.id, detail: String((e && e.message) || e).slice(0, 200) });
+      }
+      const result = await say(
         "🔴 " + host.label + " has not answered since " + jst(s.downSince) +
-          " — every bot on it (rent-farm stacks included) has stopped farming. " +
-          "Likely power or network at the host.",
+          " — cannot verify farming on this host, including rental stacks. " +
+          "Check its power and network connection.",
         dry,
+        { incident },
       );
+      // Retry only failed recipients on the next check. A delivered page
+      // from before a restart still counts for the same outage.
+      s.downAlerted = !!result && !result.failed;
     }
     return { reachable: false };
   }
 
-  if (s.downAlerted) {
-    await say("✅ " + host.label + " is answering again (down " + humanMs(now - s.downSince) + ").", dry);
-    record(dry, { category: "bots", action: "host_reachable", actor: "hostWatchdog", host: host.id, detail: "back after " + humanMs(now - s.downSince) });
+  // Even the first probe after a restart may close an earlier outage.
+  const previouslyPaged = !dry && resolveTelegramIncident(incident);
+  if (s.misses >= UNREACHABLE_TICKS || previouslyPaged) {
+    const duration = s.downSince ? humanMs(now - s.downSince) : null;
+    if (s.downAlerted || previouslyPaged) {
+      await say("✅ " + host.label + " is answering again" + (duration ? " (down " + duration + ")" : "") + ".", dry);
+    }
+    record(dry, { category: "bots", action: "host_reachable", actor: "hostWatchdog", host: host.id, detail: duration ? "back after " + duration : "back after restart" });
   }
   s.misses = 0;
   s.downSince = null;
