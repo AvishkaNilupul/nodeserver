@@ -367,9 +367,21 @@ function createRouter(deps = {}) {
       // should enumerate from the same source or Run buttons appear to no-op.
       try { quests = await catalog(sessionForAccount(acc)); }
       catch { skipped.push({ accountId: String(acc._id), reason: "quest lookup failed" }); continue; }
+      const now = Date.now();
       for (const q of quests) {
         if (q.userStatus?.completed_at) continue;
         if (wantQuests && !wantQuests.has(q.id)) continue;
+        // A quest can linger in /quests/@me after its event window closes —
+        // the catalog keeps it visible so already-completed runs can still be
+        // claimed (claimExpiresAt is the later deadline). Enrollment, however,
+        // is closed once expiresAt passes: /quests/:id/enroll returns
+        // 404 "Quest has expired" (code 260017). Pre-filter so Run buttons
+        // on event-ended quests give an honest reason instead of a fail.
+        const expMs = Date.parse(q.expiresAt);
+        if (Number.isFinite(expMs) && expMs < now && !q.userStatus?.enrolled_at) {
+          skipped.push({ accountId: String(acc._id), questId: q.id, reason: "quest event ended" });
+          continue;
+        }
         const task = detectTask(q);
         if (!task || UNSUPPORTED_KEYS.has(task.keyName)) {
           skipped.push({ accountId: String(acc._id), questId: q.id, reason: task?.keyName ? ("unsupported " + task.keyName) : "no supported task" });
