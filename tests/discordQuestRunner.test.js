@@ -127,6 +127,30 @@ test("abort signal interrupts the sleep and resolves with aborted reason", async
   assert.equal(r.reason, "aborted");
 });
 
+test("multi-platform quest (Zenless-shape) finds application id from task.applications[0]", async () => {
+  // Zenless Zone Zero and other three-platform quests put the application id
+  // only inside each task entry, not on the top-level quest. Must be picked up
+  // from taskConfig.tasks.PLAY_ON_DESKTOP.applications[0].id.
+  const quest = {
+    id: "800", name: "zenless",
+    taskConfig: { tasks: {
+      PLAY_ON_DESKTOP: { type: "PLAY_ON_DESKTOP", target: 60, applications: [{ id: "1257819671114289184" }] },
+      PLAY_ON_XBOX: { type: "PLAY_ON_XBOX", target: 60, applications: [{ id: "1257819671114289184" }] },
+      PLAY_ON_PLAYSTATION: { type: "PLAY_ON_PLAYSTATION", target: 60, applications: [{ id: "1257819671114289184" }] },
+    } },
+  };
+  const calls = [];
+  const request = async (_host, opts) => {
+    calls.push(opts);
+    return { status: 200, data: { progress: { PLAY_ON_DESKTOP: { value: 60 } }, completed_at: "2026-12-18T00:00:00Z" } };
+  };
+  const r = await new QuestRunner(session, { request, enroll: stubEnroll(), sleepFn: fastSleep() }).run(quest);
+  assert.equal(r.ok, true);
+  assert.equal(r.keyName, "PLAY_ON_DESKTOP");
+  assert.ok(calls.length >= 1);
+  assert.equal(calls[0].body.application_id, "1257819671114289184");
+});
+
 test("enrollment failure surfaces as a clear fail reason without any heartbeat", async () => {
   const quest = { id: "700", name: "no enroll", taskConfig: { tasks: { WATCH_VIDEO: { target: 10 } } } };
   let posts = 0;

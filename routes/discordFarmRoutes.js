@@ -360,7 +360,12 @@ function createRouter(deps = {}) {
     for (const acc of accounts) {
       if (!decrypt(acc.credentials?.token)) { skipped.push({ accountId: String(acc._id), reason: "token missing" }); continue; }
       let quests;
-      try { quests = await list(sessionForAccount(acc)); }
+      // Use the full catalog, not farmer.listLiveQuests — the latter requires
+      // an `expires_at` on the quest config and silently drops the ones that
+      // don't have one (Dune: Part Three, Zenless Zone Zero, EVE Online, …).
+      // The progress panel the operator sees uses `catalog`, so the fleet
+      // should enumerate from the same source or Run buttons appear to no-op.
+      try { quests = await catalog(sessionForAccount(acc)); }
       catch { skipped.push({ accountId: String(acc._id), reason: "quest lookup failed" }); continue; }
       for (const q of quests) {
         if (q.userStatus?.completed_at) continue;

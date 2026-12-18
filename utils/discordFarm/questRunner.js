@@ -211,7 +211,18 @@ class QuestRunner extends EventEmitter {
   }
 
   async _runHeartbeat(quest, task, startedAt) {
-    const appId = quest.application?.id || quest.config?.application?.id;
+    // Discord puts the application id in several places depending on quest shape:
+    //   - Older quests: top-level `application: {id}` on the quest.
+    //   - Most 2026 quests: `config.application.id`.
+    //   - Multi-platform quests (Zenless Zone Zero etc. with PLAY_ON_DESKTOP +
+    //     PLAY_ON_XBOX + PLAY_ON_PLAYSTATION alternatives): the id only lives
+    //     inside each task entry as `applications[0].id`. Without this third
+    //     fallback every multi-platform quest would fail "no application id".
+    const taskEntry = quest.taskConfig?.tasks?.[task.keyName];
+    const appId = quest.application?.id
+      || quest.config?.application?.id
+      || taskEntry?.applications?.[0]?.id
+      || taskEntry?.application_id;
     if (!appId) return this._fail(quest, task, "quest has no application id");
     const stream = task.keyName === "STREAM_ON_DESKTOP";
     let cur = 0;
