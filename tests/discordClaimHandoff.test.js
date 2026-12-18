@@ -26,7 +26,7 @@ function harness({ claimed = false, fail = false, codeErrors = [], deferred = nu
       const data = path.endsWith('/accounts') ? { accounts: [{ _id: 'a', username: 'Test', state: 'alive', totals: {}, questLog: claimed ? [{ questId: 'q', claimedAt: '2026-12-18T00:00:00Z' }] : [] }] }
         : path.endsWith('/queue') ? { queue: [], errors: [] } : { codes: [] };
       return { ok: true, json: async () => data };
-    }, setTimeout });
+    }, setTimeout: () => 0 });
   vm.runInContext(script, context);
   const run = (source) => vm.runInContext(source, context);
   const open = () => run('openClaim({accountId:"a", questId:"q", accountLabel:"Test", questName:"Example", reward:"Decoration", rewardType:2})');

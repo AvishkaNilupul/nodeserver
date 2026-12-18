@@ -42,6 +42,11 @@
     .log .ok { color: #34d399; }
     .log .err { color: #f87171; }
     @media (max-width: 700px) { body { padding: 12px; } .row { grid-template-columns: 1fr; } form.ingest { grid-template-columns: 1fr; } form.ingest textarea { grid-column: 1; } }
+    .progress-panel { padding: 12px; background: #10141c; border-radius: 8px; margin: 8px 0 18px; }
+    .progress-panel summary { cursor: pointer; margin-bottom: 10px; }
+    .quest-progress { padding: 9px 0; border-top: 1px solid #2a3140; font-size: 13px; }
+    .quest-progress progress { display: block; width: 100%; height: 12px; accent-color: #34d399; margin: 6px 0; }
+    .progress-caption { color: #9aa3b4; font-size: 12px; line-height: 1.6; }
     .empty { padding: 20px; text-align: center; color: #6b7280; }
   </style>
 </head>
@@ -105,6 +110,9 @@
 <script>
 let current = null;
 const base = "/admin/discord-farm";
+const progressPanels = new Map();
+const progressSamples = new Map();
+let progressRefreshing = false;
 const byId = (id) => document.getElementById(id);
 const escapeHtml = (value) => String(value ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 function log(id, msg, cls) {
@@ -138,6 +146,7 @@ async function refreshAccounts() {
   try {
     const { accounts } = await api("/accounts");
     el.replaceChildren();
+    progressPanels.clear();
     if (!accounts.length) { el.textContent = "No accounts yet. Ingest one above."; return; }
     for (const a of accounts) {
       const row = document.createElement("div"); row.className = "row";
@@ -161,6 +170,12 @@ async function refreshAccounts() {
         await refreshQueue();
       }));
       row.append(controls); el.append(row);
+      const panel = document.createElement("details"); panel.className = "progress-panel"; panel.open = true;
+      const heading = document.createElement("summary"); heading.textContent = "Quest progress";
+      const stamp = document.createElement("div"); stamp.className = "progress-caption"; stamp.textContent = "Loading Discord progress…";
+      const body = document.createElement("div");
+      panel.append(heading, stamp, body); el.append(panel);
+      progressPanels.set(String(a._id), { stamp, body });
       if (a.questLog?.length) {
         const details = document.createElement("details"), title = document.createElement("summary");
         title.textContent = "Quest history"; details.append(title);
@@ -173,6 +188,64 @@ async function refreshAccounts() {
       }
     }
   } catch (e) { el.textContent = "Accounts: " + e.message; }
+  await refreshProgress();
+}
+function renderProgress(panel, data, accountId) {
+  panel.body.replaceChildren();
+  const updated = Date.parse(data.updatedAt);
+  panel.stamp.textContent = "Updated " + new Date(updated).toLocaleTimeString() + " · refreshes every 15 seconds while this tab is visible";
+  const counts = document.createElement("div"); counts.className = "progress-caption";
+  counts.textContent = data.quests.filter((q) => q.state === "ready to claim").length + " ready to claim · " +
+    data.quests.filter((q) => q.state === "in progress").length + " in progress · " +
+    data.quests.filter((q) => q.state === "claimed").length + " claimed";
+  panel.body.append(counts);
+  if (!data.quests.length) { panel.body.textContent = "No quests reported by Discord."; return; }
+  for (const q of data.quests) {
+    const row = document.createElement("div"); row.className = "quest-progress";
+    const title = document.createElement("div"); title.textContent = q.name + " · " + q.state;
+    row.append(title);
+    if (!q.tasks.length) {
+      const note = document.createElement("div"); note.className = "progress-caption";
+      note.textContent = "Discord has not supplied task progress for this quest."; row.append(note);
+    }
+    for (const task of q.tasks) {
+      const bar = document.createElement("progress"); bar.max = 100;
+      bar.setAttribute("aria-label", q.name + " " + task.event);
+      if (task.percent != null) bar.value = task.percent;
+      const label = document.createElement("div"); label.className = "progress-caption";
+      const key = accountId + ":" + q.id + ":" + task.event;
+      const previous = progressSamples.get(key);
+      let rate = "";
+      if (task.value != null && previous && updated > previous.at && task.value >= previous.value && q.state === "in progress") {
+        rate = " · " + ((task.value - previous.value) / ((updated - previous.at) / 60000)).toFixed(1) + " progress seconds/min since last update";
+      }
+      if (task.value != null && (!previous || updated > previous.at)) progressSamples.set(key, { value: task.value, at: updated });
+      label.textContent = task.event.replaceAll("_", " ").toLowerCase() + " · " +
+        (task.percent == null ? "Progress unavailable" : task.percent + "% · " + task.value + " / " + task.target + " seconds") + rate;
+      if (task.percent != null) row.append(bar);
+      row.append(label);
+    }
+    panel.body.append(row);
+  }
+}
+async function refreshProgress() {
+  if (progressRefreshing || document.hidden) return;
+  progressRefreshing = true;
+  try {
+    for (const [id, panel] of progressPanels) {
+      if (!panel.body.isConnected) continue;
+      try {
+        const data = await api("/progress/" + id);
+        if (progressPanels.get(id) === panel) renderProgress(panel, data, id);
+      } catch (e) {
+        if (progressPanels.get(id) === panel) panel.stamp.textContent = "Update failed: " + e.message + ". Previous bars may be stale; retrying automatically.";
+      }
+    }
+  } finally { progressRefreshing = false; }
+}
+async function pollProgress() {
+  await refreshProgress();
+  setTimeout(pollProgress, 15000);
 }
 async function refreshQueue() {
   const el = byId("queue"); el.textContent = "Loading…";
@@ -288,6 +361,7 @@ refreshAccounts();
 refreshQueue();
 refreshCodes();
 byId("refresh-codes").onclick = refreshCodes;
+setTimeout(pollProgress, 15000);
 </script>
 </body>
 </html>

@@ -1,5 +1,6 @@
 // Discord admin intake and operator-assisted reward claims.
 const express = require("express");
+const { questProgress } = require("../utils/discordFarm/questProgress");
 const path = require("path");
 const mongoose = require("mongoose");
 const { createHash } = require("crypto");
@@ -149,6 +150,29 @@ function createRouter(deps = {}) {
   router.get("/admin/discord-farm/accounts", wrap(async (req, res) => {
     const accounts = await Model.find({}).lean();
     res.json({ accounts: accounts.map(summary) });
+  }));
+  // Keep read-only status available while a long account operation holds its lock.
+  // Collapse concurrent polls and cache for ten seconds to bound upstream reads.
+  const progressCache = new Map();
+  router.get("/admin/discord-farm/progress/:accountId", wrap(async (req, res) => {
+    const id = req.params.accountId;
+    const acc = await Model.findById(id);
+    if (!acc) return res.status(404).json({ error: "account not found" });
+    if (!decrypt(acc.credentials?.token)) return res.status(409).json({ error: "re-import the account token" });
+    let cached = progressCache.get(id);
+    if (!cached || Date.now() - cached.startedAt >= 10000 && !cached.pending) {
+      cached = { startedAt: Date.now(), pending: true };
+      progressCache.set(id, cached);
+      cached.promise = Promise.resolve().then(async () => ({
+        updatedAt: new Date().toISOString(),
+        quests: (await catalog(sessionForAccount(acc, true))).map(questProgress),
+      })).then((data) => {
+        data.updatedAt = new Date().toISOString();
+        cached.pending = false;
+        return data;
+      }).catch((error) => { progressCache.delete(id); throw error; });
+    }
+    res.json(await cached.promise);
   }));
   router.get("/admin/discord-farm/codes", wrap(async (req, res) => {
     const codes = await Code.find({}).sort({ claimedAt: -1 }).lean();
