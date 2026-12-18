@@ -75,6 +75,7 @@ const DEFAULTS = deepFreeze({
     "930012": { sell: true, marketGame: "Marathon", displayName: "Marathon" },
     "930013": { sell: true, marketGame: "Minecraft", displayName: "Minecraft Bedrock (Non-transferable)" },
     "930014": { sell: true, marketGame: "Free Fire", displayName: "Free Fire (Americas event)" },
+    "930015": { sell: true, marketGame: "Blood Strike", displayName: "Blood Strike" },
     // gameNo -> { sell, marketGame, displayName }; unknown games do not sell
     "12": { sell: true, marketGame: "Overwatch", displayName: "Overwatch 2" },
     "200": { sell: true, marketGame: "Delta Force", displayName: "Delta Force" },

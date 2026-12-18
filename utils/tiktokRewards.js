@@ -14,6 +14,8 @@ const PROFILES = Object.freeze({
   "7277595593256521476": { gameNo: "930011", name: "Rocket League", type: 2, steps: /Settings.*Extras.*Redeem Code/i },
   "7277018690088521988": { gameNo: "930012", name: "Marathon", type: 1, host: "www.bungie.net", path: "/7/en/Codes/Redeem" },
   "7287906317673466625": { gameNo: "930013", name: "Minecraft", type: 1, host: "www.minecraft.net", path: "/en-us/redeem" },
+  "7277543166504522500": { gameNo: "930015", name: "Blood Strike", type: 2,
+    steps: /^Open Blood Strike and follow these steps:\s+1\. Tap Events on the left\.\s+2\. Tap the Speaker tab\.\s+3\. Select Redemption Code\.\s+4\. Enter your code and claim rewards\.$/ },
   "7291117239749954306": { gameNo: "930014", name: "Free Fire", type: 1, host: "reward.ff.garena.com", path: "/es" },
 });
 
@@ -55,6 +57,20 @@ const GIFTS = {
   "930013": {
     "7281615053352528644": { campaign: "7711960803749923592", name: "Toying Around Add-On" },
   },
+  // The same voucher appears in three campaigns. Keep the reviewed task
+  // paired with its own campaign so a new promotion still requires review.
+  "930015": {
+    "7281486379560535812": { name: "Rep Gacha Voucher 1-copy", item: "Rep Gacha Voucher",
+      tasks: { "7713453172607257396": "7713453172607273780", "7717941298166467348": "7718515875547974421",
+        "7719445125792992020": "7719445125793008404" } },
+    "7281605186088544516": { campaign: "7711974252425251604", task: "7712753052788427541",
+      name: "Gold Stash Voucher*2", item: "Gold Stash Voucher", count: 2 },
+    "7281451622952537604": { campaign: "7717941298166467348", task: "7718515875547990805",
+      name: "Gold Stash Voucher*1", item: "Gold Stash Voucher" },
+    "7281486379560562948": { campaign: "7717941298166467348", task: "7718515875548007189", name: "Avatar - Infinix" },
+    "7282152432168530436": { campaign: "7717941298166467348", task: "7718515875548023573",
+      name: "Avatar Frame- Infinix", item: "Avatar Frame - Infinix" },
+  },
   "930014": {
     "7281554737704524804": { campaign: "7708281200264350471", name: "Groza - Generación al aire (7 días)",
       label: "Groza - Generacion al aire (7 days)" },
@@ -64,6 +80,7 @@ const GIFTS = {
 function matchingGift(r, profile) {
   const spec = GIFTS[profile?.gameNo]?.[r?.giftId];
   if (!spec || (spec.campaign && spec.campaign !== r.campaign) || (spec.task && spec.task !== r.task) ||
+      (spec.tasks && spec.tasks[r.campaign] !== r.task) ||
       r.name !== spec.name || r.items?.length !== 1 || r.items[0].name !== (spec.item || spec.name) ||
       r.items[0].count !== (spec.count ?? 1)) return null;
   return spec;
@@ -108,7 +125,7 @@ function eligibility(reward) {
   if (profile.host && (url?.host !== profile.host || (profile.path && url.pathname !== profile.path))) return "Redemption region or website needs review";
   if (profile.rewardName && !profile.rewardName.test(reward.name)) return "Reward region needs review";
   if (profile.steps && !profile.steps.test(reward.instructions)) return "Redemption instructions need review";
-  if (profile.gameNo === "930011" && url) return "Redemption method needs review";
+  if (["930011", "930015"].includes(profile.gameNo) && url) return "Redemption method needs review";
   if (GIFTS[profile.gameNo] && !matchingGift(reward, profile)) return "Reward identity or contents need review";
   return "";
 }

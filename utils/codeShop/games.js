@@ -132,6 +132,14 @@ const GUIDES = {
     goodToKnow: ["- Item names follow the Spanish edition of the event. Check each listed duration."],
     deliveryHelp: "Americas event. Use an eligible linked Free Fire account at https://reward.ff.garena.com/es. Verify your character and region, redeem each code and check your in-game mail.",
   },
+  "930015": {
+    displayName: "Blood Strike", marketGame: "Blood Strike", accountWord: "Blood Strike",
+    howTo: ["1. Open Blood Strike on the account you want to use and tap Events on the left.",
+      "2. Tap the Speaker tab and select Redemption Code.",
+      "3. Enter each code separately and claim the rewards."],
+    goodToKnow: ["- Vouchers are in-game items. A voucher does not guarantee a specific prize."],
+    deliveryHelp: "In Blood Strike, open Events on the left, tap the Speaker tab and select Redemption Code. Enter each code separately and claim the rewards.",
+  },
   "12": {
     owCodes: true,
     displayName: "Overwatch 2",

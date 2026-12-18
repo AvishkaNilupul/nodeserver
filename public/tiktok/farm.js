@@ -45,6 +45,17 @@
     } finally { clearTimeout(timeout); }
   }
 
+  function scanCoverage(catalog) {
+    if (!catalog || catalog.stale || catalog.error) return null;
+    const rows = catalog.campaigns || [];
+    const missing = rows.filter(row => row.status === 'incomplete');
+    const games = [...new Set(missing.map(row => row.game || row.name || row.campaign))];
+    const partial = Boolean(catalog.partial || missing.length);
+    const summary = missing.length ? (rows.length - missing.length) + '/' + rows.length + ' checked' : 'Partial check';
+    const detail = missing.length ? 'Still unchecked — ' + games.join(', ') : 'Some results are missing from the feed.';
+    return { partial, summary, detail };
+  }
+
   function workerState(worker) {
     const run = activeRun(worker.account), schedule = worker.schedule || worker.automation || {};
     if (!worker.online) return [worker.lastSeen ? 'Offline' : 'Not connected', 'bad'];
@@ -52,7 +63,9 @@
     if (worker.scanning) return ['Checking events', 'live'];
     if (worker.catalog?.error === 'session-required' || schedule.lastResult === 'Sign-in check needed') return ['Sign-in needed', 'bad'];
     if (worker.catalog?.error || schedule.lastResult === 'Scan failed') return ['Check failed', 'warning'];
-    if (worker.catalog?.partial) return ['Partial check', 'warning'];
+    if (worker.catalog?.stale) return ['Saved check', 'neutral'];
+    const coverage = scanCoverage(worker.catalog);
+    if (coverage?.partial) return [coverage.summary, 'warning'];
     return worker.automation ? ['Ready', 'good'] : ['Paused', 'neutral'];
   }
   function nextCheck(worker) {
@@ -164,7 +177,10 @@
       card.append(make('small', '', worker.apiRoute === 'mac' ? 'Mac API worker' : worker.runtime?.kind === 'android-api' ? 'Android API worker' : worker.apiRoute === 'phone' ? 'Phone API route' : 'Awaiting enrollment'));
       const stats = make('div', 'stats-line'); for (const [value, label] of [[worker.statistics?.codes || 0, 'Codes stored'], [worker.statistics?.review || 0, 'Need review']]) { const item = make('div'); item.append(make('strong', '', value), make('small', '', label)); stats.append(item); } card.append(stats);
       card.append(make('small', '', 'Last event check · ' + date(worker.catalog?.updatedAt || worker.schedule?.lastScanAt)), make('small', '', 'Last contact · ' + date(worker.lastSeen)), make('small', '', nextCheck(worker)));
-      const last = worker.schedule?.lastResult || worker.automation?.lastResult; if (last) card.append(make('p', '', last));
+      const last = worker.schedule?.lastResult || worker.automation?.lastResult;
+      const coverage = scanCoverage(worker.catalog);
+      if (last && !(coverage?.partial && last === 'Scan incomplete')) card.append(make('p', '', last));
+      if (coverage?.partial) card.append(make('p', '', coverage.detail));
       card.append(make('small', '', worker.credentialsSavedAt ? 'Login saved securely' : worker.online ? 'API session enrolled; login not saved in this vault' : 'Login not saved in this vault'));
       const login = make('button', '', worker.credentialsSavedAt ? 'View saved login' : 'Save login');
       login.onclick = async () => {
@@ -217,18 +233,21 @@
 
   function renderEvents() {
     const events = new Map(), campaigns = new Map(), upcoming = new Map();
-    let fresh = 0;
+    let fresh = 0, partial = 0;
     for (const worker of data.accounts) {
       const catalog = worker.catalog;
-      if (catalog && !catalog.stale && !catalog.error) fresh++;
+      const coverage = scanCoverage(catalog);
+      if (coverage) fresh++;
+      if (coverage?.partial) partial++;
       if (worker.online && !catalog?.stale && !catalog?.error) for (const event of catalog?.events || []) { const key = event.campaign + ':' + event.task; if (!events.has(key)) events.set(key, { ...event, accounts: [] }); events.get(key).accounts.push(worker.account); }
       for (const campaign of catalog?.campaigns || []) { if (!campaigns.has(campaign.campaign)) campaigns.set(campaign.campaign, { ...campaign, workers: [] }); campaigns.get(campaign.campaign).workers.push({ ...worker, campaignStatus: campaign.status }); }
       for (const event of worker.upcoming || []) if ((!event.endsAt || event.endsAt > now()) && !upcoming.has(event.campaign)) upcoming.set(event.campaign, event);
     }
     set('#eventCount', events.size); const box = $('#events'); box.replaceChildren();
-    if (!events.size) empty(box, fresh ? 'No unfinished watch rewards available' : 'Waiting for a fresh event check', fresh ? 'Enabled accounts will keep checking for the next eligible event.' : 'Saved campaigns remain below until a worker refreshes them.');
+    if (!events.size && partial) empty(box, 'No rewards found in checked results', 'Some campaigns are still unchecked. See the account results below.');
+    else if (!events.size) empty(box, fresh ? 'No unfinished watch rewards available' : 'Waiting for a fresh event check', fresh ? 'Enabled accounts will keep checking for the next eligible event.' : 'Saved campaigns remain below until a worker refreshes them.');
     for (const event of events.values()) { const card = make('article', 'event'); card.append(make('h3', '', event.name), make('p', '', duration(event.duration) + ' watch reward'), make('small', '', event.accounts.length + ' eligible account(s)')); if (event.endsAt) card.append(make('small', '', 'Ends ' + date(event.endsAt))); const button = make('button', 'primary', 'Farm reward'); const accounts = available().filter((a) => event.accounts.includes(a.account)).map((a) => a.account); button.disabled = !accounts.length || pending.size > 0; button.onclick = () => action('farm-' + event.task, '/start', { mode: 'event', accounts, campaign: event.campaign, task: event.task }); card.append(button); box.append(card); }
-    set('#catalogCoverage', fresh + ' of ' + data.accounts.length + ' accounts have a recent feed. Saved feeds are marked below.');
+    set('#catalogCoverage', fresh + ' of ' + data.accounts.length + ' accounts have a recent feed. ' + partial + ' partial. Saved feeds are marked below.');
     const campaignBox = $('#activeCampaigns'); campaignBox.replaceChildren();
     if (!campaigns.size) empty(campaignBox, 'No campaign feed yet', 'Check events when a worker is connected.');
     const labels = { eligible: 'Reward available', 'no-live-room': 'Waiting for LIVE', 'no-eligible-task': 'No eligible watch task', incomplete: 'Check incomplete' };
