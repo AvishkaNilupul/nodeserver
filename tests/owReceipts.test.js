@@ -277,3 +277,27 @@ test("PlayerAuctions can recover a missing receipt, detect a seller turn, and ke
   assert.equal(updated.dispute.stage, "Seller response required");
   assert.doesNotMatch(report(updated), /private-buyer|private-value/);
 });
+
+test("Strict public offer IDs survive redaction while codes and untrusted text stay hidden", () => {
+  const ref = "12345678-abcd-4f01-a234-0123456789ab";
+  assert.equal(snapshot(market, { offerId: ref }, {}, true).offerId, ref);
+  assert.equal(snapshot(market, {}, { externalId: ref }, false).offerId, ref);
+  assert.equal(snapshot(market, { offerId: "12345-ABCDE-67890-XYZAB" }, {}, false).offerId, "");
+  assert.equal(snapshot("playerauctions", { offerId: ref }, {}, true).offerId, "");
+  assert.equal(snapshot("playerauctions", { offerId: 9876 }, {}, false).offerId, "9876");
+});
+test("Later marketplace confirmation leaves the original paid-order terms unchanged", async () => {
+  const id = "00aaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+  const prior = await store.findOne({ _id: key(market, orderId) });
+  const terms = snapshot(market, { ...order, id, stateLogs: [] }, {}, false);
+  await store.insertOne({ ...prior, _id: key(market, id), orderId: id, terms });
+  const mp = {
+    eldRequest: async (_, path) =>
+      path.includes("?") ? { results: [{ id }] } : { ...order, id, latestDispute: {} },
+  };
+  await syncCases(db, mp, market, now);
+  const row = await store.findOne({ _id: key(market, id) });
+  assert.equal(row.terms.fingerprint, terms.fingerprint);
+  assert.equal(+row.marketplaceDelivery, +now);
+  assert.match(report(row, true), /Marketplace marked delivered/);
+});
