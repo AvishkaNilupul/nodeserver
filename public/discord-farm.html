@@ -44,10 +44,21 @@
     @media (max-width: 700px) { body { padding: 12px; } .row { grid-template-columns: 1fr; } form.ingest { grid-template-columns: 1fr; } form.ingest textarea { grid-column: 1; } }
     .progress-panel { padding: 12px; background: #10141c; border-radius: 8px; margin: 8px 0 18px; }
     .progress-panel summary { cursor: pointer; margin-bottom: 10px; }
-    .quest-progress { padding: 9px 0; border-top: 1px solid #2a3140; font-size: 13px; }
+    .quest-progress { padding: 9px 0; border-top: 1px solid #2a3140; font-size: 13px; display: flex; align-items: flex-start; gap: 10px; }
+    .quest-progress .quest-body { flex: 1; min-width: 0; }
     .quest-progress progress { display: block; width: 100%; height: 12px; accent-color: #34d399; margin: 6px 0; }
     .progress-caption { color: #9aa3b4; font-size: 12px; line-height: 1.6; }
     .empty { padding: 20px; text-align: center; color: #6b7280; }
+    .fleet-status { font-family: monospace; font-size: 11px; color: #9aa3b4; max-height: 220px; overflow-y: auto; padding: 8px; background: #0e1014; border-radius: 4px; margin-top: 10px; }
+    .fleet-status .line { padding: 2px 0; }
+    .fleet-status .fleet-done { color: #34d399; }
+    .fleet-status .fleet-fail { color: #f87171; }
+    .fleet-status .fleet-warn { color: #faa61a; }
+    .fleet-row { display: grid; grid-template-columns: 1fr 1fr auto; gap: 8px; align-items: center; padding: 6px 0; border-bottom: 1px solid #2a3140; font-size: 12px; }
+    .fleet-row:last-child { border-bottom: none; }
+    .fleet-row progress { width: 160px; height: 10px; accent-color: #34d399; }
+    .task-run-btn { align-self: center; }
+    .bulk-note { color: #faa61a; font-size: 12px; margin-top: 8px; }
   </style>
 </head>
 <body>
@@ -75,6 +86,20 @@
     <button class="btn btn-small" id="refresh-codes">Refresh codes</button>
     <div id="codes"></div>
     <div id="vault-log" class="log" style="display:none"></div>
+  </div>
+
+  <!-- FLEET -->
+  <div class="card">
+    <h2 style="margin-top:0">Quest fleet <span id="fleet-count" class="muted"></span></h2>
+    <p class="muted" style="margin-bottom:12px">Server-side runner: drives every unclaimed, supported quest across the selected accounts to completion with no Discord app needed. PLAY_ACTIVITY (voice-gated) is skipped. Codes still arrive through the usual Sync flow after each quest completes.</p>
+    <div class="toolbar">
+      <button class="btn" id="fleet-start-all">Run fleet (all accounts)</button>
+      <button class="btn btn-small" id="fleet-stop">Stop fleet</button>
+      <button class="btn btn-small" id="fleet-refresh">Refresh status</button>
+      <button class="btn btn-small" id="bulk-preview">Preview bulk file</button>
+    </div>
+    <div id="fleet-runs"></div>
+    <div id="fleet-log" class="fleet-status" style="display:none"></div>
   </div>
 
   <!-- ACCOUNTS -->
@@ -202,11 +227,12 @@ function renderProgress(panel, data, accountId) {
   if (!data.quests.length) { panel.body.textContent = "No quests reported by Discord."; return; }
   for (const q of data.quests) {
     const row = document.createElement("div"); row.className = "quest-progress";
+    const body = document.createElement("div"); body.className = "quest-body";
     const title = document.createElement("div"); title.textContent = q.name + " · " + q.state;
-    row.append(title);
+    body.append(title);
     if (!q.tasks.length) {
       const note = document.createElement("div"); note.className = "progress-caption";
-      note.textContent = "Discord has not supplied task progress for this quest."; row.append(note);
+      note.textContent = "Discord has not supplied task progress for this quest."; body.append(note);
     }
     for (const task of q.tasks) {
       const bar = document.createElement("progress"); bar.max = 100;
@@ -222,11 +248,36 @@ function renderProgress(panel, data, accountId) {
       if (task.value != null && (!previous || updated > previous.at)) progressSamples.set(key, { value: task.value, at: updated });
       label.textContent = task.event.replaceAll("_", " ").toLowerCase() + " · " +
         (task.percent == null ? "Progress unavailable" : task.percent + "% · " + task.value + " / " + task.target + " seconds") + rate;
-      if (task.percent != null) row.append(bar);
-      row.append(label);
+      if (task.percent != null) body.append(bar);
+      body.append(label);
+    }
+    row.append(body);
+    // Per-quest Run button: launches a single fleet run for this (account, quest).
+    // Disabled when the quest is already claimed or ready-to-claim — the sync /
+    // claim UI below handles those states, and re-running would waste requests.
+    if (q.state === "not started" || q.state === "in progress") {
+      row.append(makeTaskRunButton(accountId, q.id, q.name));
     }
     panel.body.append(row);
   }
+}
+function makeTaskRunButton(accountId, questId, questName) {
+  const btn = document.createElement("button");
+  btn.className = "btn btn-small task-run-btn";
+  btn.textContent = "Run";
+  btn.onclick = async () => {
+    btn.disabled = true; btn.textContent = "Queued…";
+    try {
+      const r = await api("/fleet/start", { accountIds: [accountId], questIds: [questId] });
+      btn.textContent = r.launched ? "Running" : ((r.skipped && r.skipped[0] && r.skipped[0].reason) || "Skipped");
+      fleetLog("start: " + (questName || questId) + " on account " + accountId.slice(-6));
+    } catch (e) {
+      btn.textContent = e.message;
+    } finally {
+      setTimeout(() => { btn.disabled = false; btn.textContent = "Run"; }, 4000);
+    }
+  };
+  return btn;
 }
 async function refreshProgress() {
   if (progressRefreshing || document.hidden) return;
@@ -357,9 +408,106 @@ byId("ingest-form").addEventListener("submit", async (e) => {
   } catch (err) { log("ingest-log", err.message, "err"); }
   finally { button.disabled = false; }
 });
+
+// ---- Fleet control + live status ----
+function fleetLog(msg, cls) {
+  const el = byId("fleet-log");
+  el.style.display = "block";
+  const line = document.createElement("div");
+  line.className = "line " + (cls || "");
+  line.textContent = new Date().toLocaleTimeString() + " · " + msg;
+  el.appendChild(line);
+  // Cap the log at 120 lines to keep the pane legible on long runs.
+  while (el.childNodes.length > 120) el.removeChild(el.firstChild);
+  el.scrollTop = el.scrollHeight;
+}
+function renderFleetStatus(snap) {
+  const host = byId("fleet-runs");
+  byId("fleet-count").textContent = "(" + snap.activeCount + " active · " + snap.waitingCount + " waiting)";
+  host.replaceChildren();
+  if (!snap.runs.length) {
+    host.textContent = snap.pausedAccounts && snap.pausedAccounts.length
+      ? ("No active runs. Paused accounts: " + snap.pausedAccounts.join(", "))
+      : "No active runs.";
+    return;
+  }
+  for (const r of snap.runs) {
+    const row = document.createElement("div"); row.className = "fleet-row";
+    const left = document.createElement("div");
+    left.innerHTML = "<div>" + escapeHtml(r.questName || r.questId) + "</div>" +
+      "<div class=\"muted\">" + escapeHtml(r.userId) + " · " + escapeHtml(r.keyName || "unknown task") + "</div>";
+    const mid = document.createElement("div");
+    const pct = r.target ? Math.min(100, Math.floor((r.lastProgress || 0) / r.target * 100)) : 0;
+    const bar = document.createElement("progress"); bar.max = 100; bar.value = pct;
+    const label = document.createElement("div"); label.className = "muted";
+    label.textContent = (r.target ? ((r.lastProgress || 0).toFixed(0) + " / " + r.target + "s · " + pct + "%") : "no target") +
+      " · " + (r.requestCount || 0) + " req";
+    mid.append(bar, label);
+    row.append(left, mid);
+    host.append(row);
+  }
+}
+async function refreshFleet() {
+  try { renderFleetStatus(await api("/fleet/status")); }
+  catch (e) { byId("fleet-runs").textContent = "Fleet status: " + e.message; }
+}
+function connectFleetStream() {
+  // SSE auto-reconnects on network drops. If the browser doesn't support
+  // EventSource we fall back to polling /fleet/status every 10 s.
+  if (typeof EventSource !== "function") {
+    setInterval(refreshFleet, 10000);
+    return;
+  }
+  const es = new EventSource(base + "/fleet/stream");
+  es.addEventListener("snapshot", (ev) => { try { renderFleetStatus(JSON.parse(ev.data)); } catch (_) { /* ignore */ } });
+  for (const t of ["start", "progress", "warn", "done", "fail", "pause"]) {
+    es.addEventListener(t, (ev) => {
+      let msg;
+      try { msg = JSON.parse(ev.data); } catch (_) { return; }
+      const label = (msg.questName ? msg.questName : msg.questId || "?") + " · " + (msg.keyName || "");
+      if (t === "progress") {
+        // Progress noise would drown the log; refresh the status panel instead.
+        refreshFleet();
+        return;
+      }
+      if (t === "done") fleetLog("done · " + label, "fleet-done");
+      else if (t === "fail") fleetLog("fail · " + label + " · " + (msg.reason || ""), "fleet-fail");
+      else if (t === "warn") fleetLog("warn · " + label + " · " + (msg.reason || ""), "fleet-warn");
+      else if (t === "pause") fleetLog("pause · " + (msg.accountId || "?") + " · " + (msg.reason || ""), "fleet-fail");
+      else fleetLog(t + " · " + label);
+      refreshFleet();
+    });
+  }
+  es.onerror = () => { /* EventSource retries on its own */ };
+}
+byId("fleet-start-all").onclick = async () => {
+  const btn = byId("fleet-start-all"); btn.disabled = true;
+  try {
+    const r = await api("/fleet/start", {});
+    fleetLog("start · launched " + r.launched + ", skipped " + (r.skipped?.length || 0));
+    if (r.skipped) for (const s of r.skipped) fleetLog("skip · " + (s.questId ? (s.questId + " · ") : "") + s.reason, "fleet-warn");
+    await refreshFleet();
+  } catch (e) { fleetLog("start failed: " + e.message, "fleet-fail"); }
+  finally { btn.disabled = false; }
+};
+byId("fleet-stop").onclick = async () => {
+  try { const r = await api("/fleet/stop", {}); fleetLog("stop · aborted " + r.aborted + " runs"); await refreshFleet(); }
+  catch (e) { fleetLog("stop failed: " + e.message, "fleet-fail"); }
+};
+byId("fleet-refresh").onclick = refreshFleet;
+byId("bulk-preview").onclick = async () => {
+  try {
+    const r = await api("/bulk-import-preview", { file: "discord-bulk-CJSQ83NF.txt" });
+    fleetLog("bulk · " + r.total + " pairs (" + r.candidates + " new, " + r.known + " already imported); " + r.note);
+    if (r.preview && r.preview.length) fleetLog("samples: " + r.preview.map((p) => p.username).join(", "));
+  } catch (e) { fleetLog("bulk failed: " + e.message, "fleet-fail"); }
+};
+
 refreshAccounts();
 refreshQueue();
 refreshCodes();
+refreshFleet();
+connectFleetStream();
 byId("refresh-codes").onclick = refreshCodes;
 setTimeout(pollProgress, 15000);
 </script>

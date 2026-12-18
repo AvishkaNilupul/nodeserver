@@ -1,17 +1,21 @@
+/* global setInterval, clearInterval */
 // Discord admin intake and operator-assisted reward claims.
 const express = require("express");
 const { questProgress } = require("../utils/discordFarm/questProgress");
 const path = require("path");
+const fsp = require("fs/promises");
 const mongoose = require("mongoose");
 const { createHash } = require("crypto");
 const { requireSuperadmin } = require("../middleware/auth");
 const { decrypt } = require("../utils/secretBox");
 const DiscordTestAccount = require("../models/DiscordTestAccount");
 const DiscordRewardCode = require("../models/DiscordRewardCode");
+const DiscordQuestRunLog = require("../models/DiscordQuestRunLog");
 const { createRewardReader, canClaim, codeReward } = require("../utils/discordFarm/questRewards");
 const http = require("../utils/discordFarm/discordHttp");
 const farmer = require("../utils/discordFarm/discordQuestFarmer");
 const { probeAccount } = require("../utils/discordFarm/discordAccountProbe");
+const { getFleet, detectTask, UNSUPPORTED_KEYS } = require("../utils/discordFarm/questFleet");
 
 function sessionForAccount(acc, claim = false) {
   const { RES_HOST, RES_PORT, RES_USER, RES_PASS } = process.env;
@@ -46,6 +50,7 @@ function summary(a) {
 function createRouter(deps = {}) {
   const Model = deps.Model || DiscordTestAccount;
   const Code = deps.Code || DiscordRewardCode;
+  const RunLog = deps.RunLog || DiscordQuestRunLog;
   const request = deps.request || http.discordRequest;
   const reader = createRewardReader(request);
   const catalog = deps.catalog || (deps.list ? deps.list : reader.catalog);
@@ -54,6 +59,11 @@ function createRouter(deps = {}) {
   const probe = deps.probe || probeAccount;
   const enroll = deps.enroll || farmer.enrollQuest;
   const complete = deps.complete || farmer.completeTask;
+  // Fleet is a singleton per process; tests pass their own instance via deps.fleet.
+  const fleet = deps.fleet || getFleet({ RunLog });
+  // Where bulk userpass files live on disk. Operator can override via env for
+  // deploys that stage them somewhere else; the default matches the Sol convention.
+  const bulkDir = deps.bulkDir || process.env.DISCORD_BULK_DIR || path.join(__dirname, "..", "scripts");
   const router = express.Router();
   const active = new Set();
   // Challenge state stays with the authenticated browser session. Never accept
@@ -319,6 +329,158 @@ function createRouter(deps = {}) {
     const result = await finishClaim(acc, c.quest, r.data, session);
     res.json({ ok: true, ...result });
   }));
+
+  // ---- Fleet (automated quest progress across accounts) ------------------
+  //
+  // The fleet drives unclaimed quests to completion with no browser/Canary
+  // involvement. Each operator POST appends (account, quest) pairs to the
+  // fleet's queue; fleet concurrency and per-account single-flight are
+  // enforced there, independent of the `active` lock used by other routes
+  // (so starting a fleet run does not block a concurrent Sync or Probe on
+  // the same account — Discord accepts them in parallel from one IP).
+
+  // Build the (account, quest) plan: default = every live, unclaimed quest
+  // on every token-bearing account; narrowed by the request body.
+  //   body: { accountIds?: string[], questIds?: string[] }
+  // Unsupported task types (PLAY_ACTIVITY in v1) are dropped here so the
+  // fleet never sees a run it can only immediately fail.
+  const buildPlans = async (body) => {
+    const query = { "credentials.token": { $exists: true, $ne: "" }, role: { $ne: "retired" } };
+    if (Array.isArray(body?.accountIds) && body.accountIds.length) {
+      const ids = body.accountIds.filter((v) => mongoose.isObjectIdOrHexString(v));
+      if (!ids.length) throw new Error("no valid account ids");
+      query._id = { $in: ids.map((v) => new mongoose.Types.ObjectId(v)) };
+    }
+    const accounts = await Model.find(query);
+    const wantQuests = Array.isArray(body?.questIds) && body.questIds.length
+      ? new Set(body.questIds.filter((v) => /^\d{1,25}$/.test(v)))
+      : null;
+    const plans = [];
+    const skipped = [];
+    for (const acc of accounts) {
+      if (!decrypt(acc.credentials?.token)) { skipped.push({ accountId: String(acc._id), reason: "token missing" }); continue; }
+      let quests;
+      try { quests = await list(sessionForAccount(acc)); }
+      catch { skipped.push({ accountId: String(acc._id), reason: "quest lookup failed" }); continue; }
+      for (const q of quests) {
+        if (q.userStatus?.completed_at) continue;
+        if (wantQuests && !wantQuests.has(q.id)) continue;
+        const task = detectTask(q);
+        if (!task || UNSUPPORTED_KEYS.has(task.keyName)) {
+          skipped.push({ accountId: String(acc._id), questId: q.id, reason: task?.keyName ? ("unsupported " + task.keyName) : "no supported task" });
+          continue;
+        }
+        // Attach the session on the live account document so the fleet can
+        // reuse it without a second DB roundtrip. Not persisted.
+        if (!acc._session) acc._session = sessionForAccount(acc);
+        plans.push({ account: acc, quest: q });
+      }
+    }
+    return { plans, skipped };
+  };
+
+  router.post("/admin/discord-farm/fleet/start", wrap(async (req, res) => {
+    const body = req.body || {};
+    let plan;
+    try { plan = await buildPlans(body); }
+    catch (e) { return res.status(400).json({ error: String(e.message || e) }); }
+    if (!plan.plans.length) return res.json({ ok: true, launched: 0, skipped: plan.skipped });
+    // Fire-and-forget: the HTTP response returns immediately after admission;
+    // the fleet runs in the background and the operator watches via SSE or
+    // /fleet/status. Awaiting every run here would tie the request to a
+    // 25-minute MAX_TIME ceiling.
+    const launching = plan.plans.map((p) => ({ accountId: String(p.account._id), questId: p.quest.id }));
+    fleet.start({ plans: plan.plans }).catch(() => {});
+    res.json({ ok: true, launched: launching.length, launching, skipped: plan.skipped });
+  }));
+
+  router.post("/admin/discord-farm/fleet/stop", wrap(async (req, res) => {
+    const aborted = fleet.stop(req.body?.reason || "operator stopped");
+    res.json({ ok: true, aborted });
+  }));
+
+  router.get("/admin/discord-farm/fleet/status", wrap(async (req, res) => {
+    res.json({ ok: true, ...fleet.snapshot() });
+  }));
+
+  // SSE stream of fleet events. Open indefinitely; the client disconnects when
+  // it closes the EventSource. Never sends session/token/raw-response data.
+  router.get("/admin/discord-farm/fleet/stream", (req, res) => {
+    res.set({
+      "Content-Type": "text/event-stream",
+      "Cache-Control": "no-cache, no-store",
+      Connection: "keep-alive",
+      "X-Accel-Buffering": "no",
+    });
+    res.flushHeaders?.();
+    // Prime the stream with the current snapshot so late subscribers see state.
+    res.write("event: snapshot\ndata: " + JSON.stringify(fleet.snapshot()) + "\n\n");
+    const onEvent = (ev) => {
+      try { res.write("event: " + (ev.type || "event") + "\ndata: " + JSON.stringify(ev) + "\n\n"); }
+      catch { /* client went away; the close handler below will detach */ }
+    };
+    fleet.on("event", onEvent);
+    // Keep-alive pings every 20 s so intermediaries (nginx default 60 s idle)
+    // don't drop the connection on quiet stretches.
+    const ping = setInterval(() => { try { res.write(": ping\n\n"); } catch { /* noop */ } }, 20000);
+    req.on("close", () => { clearInterval(ping); fleet.off("event", onEvent); });
+  });
+
+  // Recent run log. Capped and sorted newest-first for the admin UI history panel.
+  router.get("/admin/discord-farm/fleet/runs", wrap(async (req, res) => {
+    const limit = Math.min(200, Math.max(1, Number(req.query.limit) || 50));
+    const query = {};
+    if (req.query.accountId && mongoose.isObjectIdOrHexString(req.query.accountId)) query.accountId = new mongoose.Types.ObjectId(req.query.accountId);
+    if (req.query.questId && /^\d{1,25}$/.test(req.query.questId)) query.questId = req.query.questId;
+    const rows = await RunLog.find(query).sort({ startedAt: -1 }).limit(limit).lean();
+    res.json({ ok: true, runs: rows.map((r) => ({
+      _id: String(r._id), accountId: String(r.accountId), userId: r.userId,
+      questId: r.questId, questName: r.questName, keyName: r.keyName,
+      target: r.target, startedAt: r.startedAt, finishedAt: r.finishedAt,
+      result: r.result, lastProgress: r.lastProgress, reason: r.reason,
+      ipVia: r.ipVia, requestCount: r.requestCount,
+    })) });
+  }));
+
+  // Bulk userpass preview. Accepts a filename (basename only, must sit under
+  // bulkDir and match scripts/discord-bulk-*.txt); parses user:pass pairs and
+  // reports how many are already in the DB vs new. DOES NOT log in to Discord
+  // — that path needs captcha-solving infrastructure we haven't wired up for
+  // bulk yet. Operator imports each account via the existing Discord Claim
+  // Bridge extension; this endpoint just surfaces the roster for staging.
+  router.post("/admin/discord-farm/bulk-import-preview", wrap(async (req, res) => {
+    const name = String(req.body?.file || "discord-bulk-CJSQ83NF.txt");
+    if (!/^discord-bulk-[A-Za-z0-9_-]+\.txt$/.test(name)) {
+      return res.status(400).json({ error: "file must match discord-bulk-<id>.txt and sit in the bulk directory" });
+    }
+    const full = path.join(bulkDir, name);
+    let text;
+    try { text = await fsp.readFile(full, "utf8"); }
+    catch { return res.status(404).json({ error: "bulk file not found" }); }
+    const pairs = [];
+    const invalid = [];
+    for (const raw of text.split(/\r?\n/)) {
+      const line = raw.trim();
+      if (!line) continue;
+      const idx = line.indexOf(":");
+      if (idx < 1 || idx === line.length - 1) { invalid.push(line.slice(0, 40)); continue; }
+      const username = line.slice(0, idx), password = line.slice(idx + 1);
+      if (username.length > 128 || password.length > 256) { invalid.push(username.slice(0, 40)); continue; }
+      pairs.push({ username, password });
+    }
+    // Dedupe against existing accounts by stored email (operators often set
+    // email === username at import time). Does not read passwords from DB.
+    const emails = new Set((await Model.find({}, { "credentials.email": 1 }).lean()).map((a) => a.credentials?.email).filter(Boolean));
+    const known = pairs.filter((p) => emails.has(p.username)).length;
+    const preview = pairs.slice(0, 5).map((p) => ({ username: p.username, passwordMasked: p.password.slice(0, 2) + "****" + p.password.slice(-2) }));
+    res.json({
+      ok: true,
+      file: name, total: pairs.length, invalid: invalid.length,
+      known, candidates: pairs.length - known, preview,
+      note: "Automated Discord login requires captcha solving; v1 only previews the file. Use the Discord Claim Bridge extension to onboard accounts.",
+    });
+  }));
+
   return router;
 }
 module.exports = createRouter();
