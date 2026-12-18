@@ -4,10 +4,6 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Discord Farm</title>
-  <!-- hCaptcha widget (loaded on demand when a Claim modal opens). The widget
-       accepts Enterprise rqdata via the data-rqdata attribute, which binds
-       the solve to Discord's challenge session. -->
-  <script src="https://js.hcaptcha.com/1/api.js?render=explicit&recaptchacompat=off" async defer></script>
   <style>
     * { margin: 0; padding: 0; box-sizing: border-box; }
     body { font-family: "Inter", "Segoe UI", Tahoma, sans-serif; background: #0e1014; color: #e8ebf2; padding: 24px; }
@@ -39,7 +35,8 @@
     .modal { background: #161a22; border: 1px solid #2a3140; border-radius: 10px; padding: 24px; width: 400px; max-width: 90vw; }
     .modal h3 { margin-bottom: 16px; font-size: 16px; }
     .modal .meta { font-size: 12px; color: #9aa3b4; margin-bottom: 16px; }
-    #captcha-mount { margin: 16px 0; display: flex; justify-content: center; min-height: 80px; }
+    .modal .instructions { font-size: 13px; line-height: 1.6; color: #b1bac9; }
+    .modal .footer { flex-wrap: wrap; }
     .modal .footer { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
     .log { font-family: monospace; font-size: 11px; color: #9aa3b4; max-height: 150px; overflow-y: auto; margin-top: 10px; padding: 8px; background: #0e1014; border-radius: 4px; }
     .log .ok { color: #34d399; }
@@ -90,22 +87,23 @@
     <div id="queue"></div>
   </div>
 
-  <!-- CAPTCHA MODAL -->
+  <!-- BROWSER CLAIM HANDOFF -->
   <div class="modal-bg" id="modal-bg">
-    <div class="modal">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
       <h3 id="modal-title">Claim quest</h3>
       <div class="meta" id="modal-meta"></div>
-      <div id="captcha-mount"></div>
-      <div class="log" id="modal-log"></div>
+      <p class="instructions" id="claim-instructions"></p>
+      <div class="log" id="modal-log" role="status" aria-live="polite"></div>
       <div class="footer">
-        <button class="btn btn-small" onclick="closeModal()">Cancel</button>
+        <a class="btn" id="claim-browser" href="https://discord.com/quest-home" target="_blank" rel="noopener noreferrer">Claim in Discord</a>
+        <button class="btn btn-small" id="claim-sync">Sync and check claim</button>
+        <button class="btn btn-small" onclick="closeModal()">Close</button>
       </div>
     </div>
   </div>
 
 <script>
 let current = null;
-let generation = 0;
 const base = "/admin/discord-farm";
 const byId = (id) => document.getElementById(id);
 const escapeHtml = (value) => String(value ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -189,7 +187,7 @@ async function refreshQueue() {
       const controls = document.createElement("div"), browser = document.createElement("a");
       browser.className = "btn btn-small"; browser.href = "https://discord.com/quest-home";
       browser.target = "_blank"; browser.rel = "noopener noreferrer"; browser.textContent = "Open Discord";
-      controls.append(browser, action("Claim here", () => openClaim(q)));
+      controls.append(browser, action("Claim instructions", () => openClaim(q)));
       row.append(controls); el.append(row);
     }
     for (const e of errors) {
@@ -221,53 +219,60 @@ async function refreshCodes() {
   } catch (e) { el.textContent = "Code vault: " + e.message; }
 }
 function closeModal() {
-  generation++;
-  const previous = current; current = null;
-  if (previous?.widget != null && window.hcaptcha) window.hcaptcha.remove(previous.widget);
+  current = null;
   byId("modal-bg").classList.remove("open");
-  byId("captcha-mount").replaceChildren();
 }
-async function openClaim(q) {
+function openClaim(q) {
   closeModal();
-  const flow = { ...q, generation, widget: null, submitting: false };
-  current = flow;
+  current = { ...q, submitting: false };
   byId("modal-title").textContent = "Claim: " + q.questName;
-  byId("modal-meta").textContent = "Reward: " + (q.reward || "");
+  byId("modal-meta").textContent = "Account: " + q.accountLabel + " · Reward: " + (q.reward || "");
+  byId("claim-instructions").textContent = "Open Discord Quests, confirm you are signed in as " + q.accountLabel +
+    ", and claim this reward there. Complete any verification in Discord. Return here and select Sync and check claim to confirm the result and collect issued codes.";
   byId("modal-log").replaceChildren();
+  byId("modal-log").style.display = "none";
+  byId("claim-sync").disabled = false;
+  byId("claim-sync").textContent = "Sync and check claim";
   byId("modal-bg").classList.add("open");
-  try {
-    const data = await api(`/trigger-captcha/${q.accountId}/${q.questId}`, {});
-    if (current !== flow) return;
-    if (data.alreadyClaimed) {
-      log("modal-log", "Claim recorded.", "ok");
-      if (data.codeError) log("modal-log", data.codeError, "err");
-      await Promise.all([refreshQueue(), refreshAccounts(), refreshCodes()]); return;
-    }
-    for (let n = 0; !window.hcaptcha && n < 40; n++) {
-      await new Promise((resolve) => setTimeout(resolve, 250));
-      if (current !== flow) return;
-    }
-    if (!window.hcaptcha) throw new Error("hCaptcha could not load. Close and retry.");
-    flow.widget = window.hcaptcha.render(byId("captcha-mount"), {
-      sitekey: data.sitekey,
-      callback: (token) => submitClaim(flow, token),
-      "expired-callback": () => current === flow && log("modal-log", "Challenge expired. Close and reopen Claim.", "err"),
-      "error-callback": () => current === flow && log("modal-log", "Challenge failed. Close and reopen Claim.", "err"),
-    });
-    if (data.rqdata) window.hcaptcha.setData(flow.widget, { rqdata: data.rqdata });
-    log("modal-log", "Solve the challenge above.");
-  } catch (e) { if (current === flow) log("modal-log", e.message, "err"); }
 }
-async function submitClaim(flow, token) {
-  if (current !== flow || flow.submitting) return;
+async function checkBrowserClaim() {
+  const flow = current;
+  if (!flow || flow.submitting) return;
   flow.submitting = true;
+  const button = byId("claim-sync");
+  button.disabled = true;
+  button.textContent = "Checking Discord…";
+  byId("modal-log").replaceChildren();
   try {
-    const data = await api(`/claim/${flow.accountId}/${flow.questId}`, { captchaKey: token });
-    if (current === flow) log("modal-log", "Claim recorded.", "ok");
-    if (current === flow && data.codeError) log("modal-log", data.codeError, "err");
+    const result = await api("/sync/" + flow.accountId, {});
+    if (current !== flow) return;
+    const { accounts } = await api("/accounts");
+    if (current !== flow) return;
+    const account = accounts.find((a) => String(a._id) === String(flow.accountId));
+    const claim = account?.questLog?.find((q) => q.questId === flow.questId && q.claimedAt);
+    if (claim) {
+      log("modal-log", "Discord confirmed this reward was claimed.", "ok");
+      if (flow.rewardType === 1 && !result.errors?.some((e) => e.questId === flow.questId)) {
+        log("modal-log", "Reward sync finished. Check the code vault below.", "ok");
+      } else if (flow.rewardType !== 1) {
+        log("modal-log", "This reward belongs to the Discord account; it does not add a redemption code.");
+      }
+    } else {
+      log("modal-log", "Discord has not confirmed this claim yet. Claim it in Discord using the account shown above, then sync again.");
+    }
+    for (const error of result.errors || []) log("modal-log", error.questId + ": " + error.error, "err");
     await Promise.all([refreshQueue(), refreshAccounts(), refreshCodes()]);
-  } catch (e) { if (current === flow) log("modal-log", e.message, "err"); }
+  } catch (e) {
+    if (current === flow) log("modal-log", "Could not verify the claim: " + e.message + ". You can retry sync.", "err");
+  } finally {
+    flow.submitting = false;
+    if (current === flow) {
+      button.disabled = false;
+      button.textContent = "Sync and check claim";
+    }
+  }
 }
+byId("claim-sync").onclick = checkBrowserClaim;
 byId("ingest-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   const button = e.target.querySelector("button"); button.disabled = true;
