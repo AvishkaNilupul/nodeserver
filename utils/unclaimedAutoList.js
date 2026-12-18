@@ -2331,6 +2331,24 @@ async function publishProduct(set, market, units, game, drops, price, img, ggsel
   return publishGgselOffer(set, units, game, drops, price, img, ggselCategoryId, cls);
 }
 
+// Automatic quantity offers only. Manual uploads and Gameflip's single-unit
+// chain have their own cover paths. These sets can omit stockSource.
+async function withProductCover(set, market, publish) {
+  let img = "";
+  try {
+    img = market === "ggsel"
+      ? await require("./listingCover").buildSetCover(set, { marketplace: market, kind: "unclaimed", showTotal: false })
+      : await buildSetGridImage(set);
+  } catch {
+    // A picture is optional on these markets.
+  }
+  try {
+    return await publish(img);
+  } finally {
+    if (img) await fsp.unlink(img).catch(() => {});
+  }
+}
+
 // Attach one more stock unit to an existing quantity product.
 async function addUnitToRow(row, cand) {
   return withSetMarketLock(row && row.set, row && row.marketplace, () =>
@@ -2901,24 +2919,10 @@ async function rebuildGgselOffer(oldRow, remainingUnits, opts = {}) {
   // remaining units' ledgers then sit on no live row, and the reconcile pass
   // parks them held for the markets that are on.
   if (settings.getAutoFarm().ggselEnabled === false) return;
-  let img = "";
-  try {
-    img = await buildSetGridImage(set);
-  } catch {
-    img = "";
-  }
-  const { ggselCategoryId } = await enabledMarketsForGame(game);
-  const row = await publishGgselOffer(
-    set,
-    units,
-    game,
-    drops,
-    Number(set.price) || 0,
-    img,
-    ggselCategoryId,
-    cls,
-  );
-  if (img) await fsp.unlink(img).catch(() => {});
+  const row = await withProductCover(set, "ggsel", async (img) => {
+    const { ggselCategoryId } = await enabledMarketsForGame(game);
+    return publishGgselOffer(set, units, game, drops, Number(set.price) || 0, img, ggselCategoryId, cls);
+  });
   await UnclaimedAccount.updateMany(
     { set: set._id, market: "ggsel", status: "listed" },
     { $addToSet: { listingIds: String(row._id) } },
@@ -4955,24 +4959,9 @@ async function scanAndListPass() {
             }
           } else {
             if (!row) {
-              let img = "";
-              try {
-                img = await buildSetGridImage(set);
-              } catch {
-                img = "";
-              }
-              row = await publishProduct(
-                set,
-                market,
-                [withLogin],
-                game,
-                drops,
-                price,
-                img,
-                ggselCategoryId,
-                cls,
+              row = await withProductCover(set, market, (img) =>
+                publishProduct(set, market, [withLogin], game, drops, price, img, ggselCategoryId, cls),
               );
-              if (img) await fsp.unlink(img).catch(() => {});
             } else {
               // A quantity row retitled to a fuller bundle (requiredDrops) sells
               // any of its units, so an account holding only the set's smaller
@@ -5754,6 +5743,7 @@ module.exports = {
   ensureUnclaimedSet,
   publishGameflipUnit,
   publishProduct,
+  withProductCover,
   addUnitToRow,
   removeUnitFromRow,
   reconcileRowsPass,

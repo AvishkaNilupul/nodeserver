@@ -485,7 +485,9 @@ function defaultDeps() {
     MarketplaceListing: require("../models/MarketplaceListing"),
     pricing: () => require("./pricing"),
     pricingEvidence: () => require("./pricingEvidence"),
-    buildCover: (set) => require("./setImage").buildSetGridImage(set, { showTotal: true }),
+    buildCover: (set, market = MARKET) => market === MARKET
+      ? require("./listingCover").buildSetCover(set, { marketplace: market, kind: "unclaimed", showTotal: true })
+      : require("./setImage").buildSetGridImage(set, { showTotal: true }),
     listingGame: (src) => require("./listingGame").listingGame(src),
     unlink: (p) => require("fs/promises").unlink(p),
     logEvent: (fields) => require("./systemLog").logEvent(fields),
@@ -1539,7 +1541,7 @@ async function copyOne(e, c, d, dryRun, now = Date.now(), home = null) {
   let cover = "";
   if (COPY_NEEDS_COVER[e.market]) {
     try {
-      cover = await d.buildCover(set);
+      cover = await d.buildCover(set, e.market);
     } catch {
       cover = "";
     }

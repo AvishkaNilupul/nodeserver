@@ -54,7 +54,6 @@ const paCopy = require("./playerauctionsCopy");
 const { isNoClaimGame } = require("./settings");
 const { decrypt } = require("./secretBox");
 const { sendTelegram } = require("./telegram");
-const { buildSetGridImage } = require("./setImage");
 // The stock side (twitchInventory.buildDrops) keys every earned drop through
 // itemKeyFor. Reuse the SAME function here so the campaign side's itemKeys are
 // normalised identically and the holdings gate can match them (no circular
@@ -66,6 +65,21 @@ const { isWatchableDrop } = require("./campaignFarmability");
 const accountState = require("./twitchAccountState");
 
 const fsp = require("fs/promises");
+
+// The regular lister shares one cover across its image-capable markets.
+// Its archive contains claimed drops. If the renderer and its grid fallback
+// both fail, each publisher retains its own missing-image policy.
+async function buildClaimedCover(set) {
+  try {
+    return await require("./listingCover").buildSetCover(set, {
+      marketplace: "eldorado",
+      kind: "claimed",
+      showTotal: false,
+    });
+  } catch {
+    return "";
+  }
+}
 
 // Plati (Digiseller) takes new stock — a new product, or more delivery codes
 // on one — only while the owner's switch is on (autoFarm.platiEnabled) and
@@ -226,8 +240,7 @@ function resolveCampaignItems(camp, { game, campaignName }) {
         itemKey: key,
         name: String(b.name),
         game: g,
-        // Real Twitch item artwork — setImage downloads it for the cover
-        // grid, exactly like the manually created listings.
+        // Keep the real Twitch artwork for the listing cover.
         image: String(b.imageAssetURL || ""),
         qty: 1,
         requiredMinutes: Number(d.requiredMinutesWatched) || 0,
@@ -1260,7 +1273,6 @@ async function publishG2gShare({
   title,
   description,
   price,
-  img,
   accounts,
   game,
 }) {
@@ -1562,12 +1574,10 @@ async function retryMissingSecondaries(task) {
     (shares[t] = shares[t] || []).push(acc);
   });
 
-  let img = "";
-  try {
-    img = await buildSetGridImage(set);
-  } catch {
-    img = "";
-  }
+  // The G2G client accepts no image. Skip rendering on a G2G-only retry.
+  const img = Object.keys(shares).some((market) => market !== "g2g")
+    ? await buildClaimedCover(set)
+    : "";
   const base = {
     set,
     title: gfRow.title,
@@ -2188,26 +2198,8 @@ async function listActivatedTask(taskId, { dryRun = false } = {}) {
     coverGame: task.game,
   });
 
-  let img = "";
-  try {
-    img = await buildSetGridImage(set);
-  } catch {
-    img = "";
-  }
-
+  const img = await buildClaimedCover(set);
   const gfAccounts = shares.gameflip;
-  const gfDeliver = await reserveOneForDelivery(gfAccounts, set, GF_CLAIM_TAG);
-  if (!gfDeliver) {
-    await DropSet.deleteOne({ _id: set._id }).catch(() => {});
-    throw new Error(
-      "Auto-list " +
-        task.game +
-        (gfAccounts.length
-          ? ": no account still held the full bundle unclaimed at publish time"
-          : ": every account holding the full bundle was already sold on " +
-            "Gameflip, which refuses the same login twice — nothing to anchor the listing"),
-    );
-  }
   let published;
   const plati = { externalId: "", url: "", qty: 0, error: "" };
   const ggsel = { externalId: "", url: "", qty: 0, error: "" };
@@ -2216,6 +2208,18 @@ async function listActivatedTask(taskId, { dryRun = false } = {}) {
   const playerauctions = { externalId: "", url: "", qty: 0, error: "" };
   const g2g = { externalId: "", url: "", qty: 0, error: "" };
   try {
+    const gfDeliver = await reserveOneForDelivery(gfAccounts, set, GF_CLAIM_TAG);
+    if (!gfDeliver) {
+      await DropSet.deleteOne({ _id: set._id }).catch(() => {});
+      throw new Error(
+        "Auto-list " +
+          task.game +
+          (gfAccounts.length
+            ? ": no account still held the full bundle unclaimed at publish time"
+            : ": every account holding the full bundle was already sold on " +
+              "Gameflip, which refuses the same login twice — nothing to anchor the listing"),
+      );
+    }
     // reserve → publish → (on throw) release the gameflip unit AND delete the
     // now-empty set (mirrors the no-deliver path above) so a failed publish
     // strands neither the account's drops nor an orphan DropSet.
@@ -2387,7 +2391,6 @@ async function listActivatedTask(taskId, { dryRun = false } = {}) {
           title,
           description: descriptions.g2g,
           price,
-          img,
           accounts: shares.g2g,
           game: task.game,
         });
@@ -2506,29 +2509,22 @@ async function publishStackedListing({
   const shares = { gameflip: [], plati: [], ggsel: [] };
   dealShares(accounts, marketOrder, shares, await gameflipCodeHeldLogins());
 
-  let img = "";
-  try {
-    img = await buildSetGridImage(set);
-  } catch {
-    img = "";
-  }
-
+  const img = await buildClaimedCover(set);
   const gfAccounts = shares.gameflip;
-  const gfDeliver = await reserveOneForDelivery(gfAccounts, set, GF_CLAIM_TAG);
-  if (!gfDeliver) {
-    await DropSet.deleteOne({ _id: set._id }).catch(() => {});
-    if (img) await fsp.unlink(img).catch(() => {});
-    return {
-      skipped: gfAccounts.length
-        ? "stack holder lost the race at publish time"
-        : "every stack holder was already sold on Gameflip, which refuses the same login twice",
-      waiting: true,
-    };
-  }
   let published;
   const plati = { externalId: "", url: "", qty: 0, error: "" };
   const ggsel = { externalId: "", url: "", qty: 0, error: "" };
   try {
+    const gfDeliver = await reserveOneForDelivery(gfAccounts, set, GF_CLAIM_TAG);
+    if (!gfDeliver) {
+      await DropSet.deleteOne({ _id: set._id }).catch(() => {});
+      return {
+        skipped: gfAccounts.length
+          ? "stack holder lost the race at publish time"
+          : "every stack holder was already sold on Gameflip, which refuses the same login twice",
+        waiting: true,
+      };
+    }
     published = await withReservationRollback(
       gfDeliver,
       set,
@@ -3543,14 +3539,8 @@ async function onCampaignEnded(taskId) {
   // item in the grown bundle, not the pre-stack picture with items missing.
   // Best-effort: a failed image build falls back to the text/price-only reprice
   // rather than blocking the markup. Temp file is cleaned up after the reprice.
-  let stackedImg = "";
-  try {
-    stackedImg = await buildSetGridImage(mySet);
-  } catch {
-    stackedImg = "";
-  }
-
   if (row) {
+    const stackedImg = await buildClaimedCover(mySet);
     try {
       await mp.gameflipReprice(row.externalId, {
         priceUsd: price,
@@ -3568,8 +3558,6 @@ async function onCampaignEnded(taskId) {
     } finally {
       if (stackedImg) await fsp.unlink(stackedImg).catch(() => {});
     }
-  } else if (stackedImg) {
-    await fsp.unlink(stackedImg).catch(() => {});
   }
 
   // Stacking regenerated title/description, but the reprice above only touched

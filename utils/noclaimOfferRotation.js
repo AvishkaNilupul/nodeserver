@@ -282,9 +282,10 @@ function realDeps() {
           : description,
       };
     },
-    // showTotal: a bundle with several copies of an item says its real size
-    // on the cover ("11 ITEMS"), not just one numbered tile per distinct item.
-    buildCover: (set) => require("./setImage").buildSetGridImage(set, { showTotal: true }),
+    // Shared by growth and rotation. Bulk rows still use noclaimOfferPack.packCopy.
+    buildCover: (set) => require("./listingCover").buildSetCover(set, {
+      marketplace: "eldorado", kind: "unclaimed", showTotal: true,
+    }),
     unlink: (p) => {
       try {
         require("fs").unlinkSync(p);
