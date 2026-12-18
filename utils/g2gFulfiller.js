@@ -26,6 +26,7 @@ const MarketplaceListing = require("../models/MarketplaceListing");
 const { getAutoFarm, getAccountListingSettings } = require("./settings");
 const mp = require("./marketplaces");
 const chat = require("./g2gChat");
+const offerGuard = require("./g2gOfferGuard");
 const eld = require("./eldoradoFulfiller");
 const farmService = require("./g2gFarmService");
 const {
@@ -821,7 +822,7 @@ async function pickStock(listing, order, { dryRun }) {
   return null; // no stock source at all -> caller decides (manual listing)
 }
 
-// utils/g2gEvergreen rewrites a sold-out archive offer to another bundle and
+// Evergreen and the G2G copier can move an offer to another bundle. Each
 // stamps the row with the time (`rebundledAt`). It never does so while a paid
 // order shows on the offer — but G2G can show a payment late, after that
 // look. An order PLACED before the rewrite paid for the old text and would be
@@ -830,15 +831,18 @@ async function pickStock(listing, order, { dryRun }) {
 // that refusal, or "" for every order that may be delivered — which is every
 // order on a row that was never rewritten, and every order placed since.
 function orderPredatesRewrite(listing, order) {
-  if (
-    !listing ||
-    !(listing.autoClaimSet && listing.set) ||
-    !listing.rebundledAt
-  )
-    return "";
+  if (!listing?.rebundledAt) return "";
+  // Older non-archive rows also use this date for cooldowns. Once a home
+  // has moved, the safety check must survive disabling the writer.
+  if (!(listing.autoClaimSet && listing.set) && !listing.g2gCopyHistory?.length &&
+      getAutoFarm()?.g2gOneOfferPerGame !== true) return "";
   const rewritten = new Date(listing.rebundledAt).getTime();
-  if (!Number.isFinite(rewritten)) return "";
-  const placed = orderPlacedAt(order);
+  if (!Number.isFinite(rewritten)) {
+    return listing.g2gCopyHistory?.length ? "home rewrite time unreadable — check the original order by hand" : "";
+  }
+  // Payment can settle after a bundle change. On a copied offer require an
+  // actual placement time (or the timestamp embedded in G2G's order id).
+  const placed = orderPlacedAt(order, !listing.g2gCopyHistory?.length && !listing.noclaimStock);
   if (placed && placed >= rewritten) return "";
   const paidFor = String((order && order.title) || "").slice(0, 110);
   // No readable time on an order for an offer that WAS rewritten: it cannot be
@@ -863,7 +867,7 @@ function orderPredatesRewrite(listing, order) {
 // `created_at` as epoch ms (read off a live order 2026-10-13); a numeric
 // string, a time in seconds and an ISO date are read too, and failing all of
 // them the 13 digits G2G's order ids begin with, which are the same instant.
-function orderPlacedAt(order) {
+function orderPlacedAt(order, allowPayment = true) {
   const raw = (order && order.raw) || {};
   const ms = (v) => {
     if (v == null || v === "") return 0;
@@ -877,7 +881,7 @@ function orderPlacedAt(order) {
     if (n < 1e11) n *= 1000; // seconds
     return n > 1e12 && n < 4e12 ? n : 0;
   };
-  for (const v of [raw.created_at, raw.createdAt, raw.payment_success_at]) {
+  for (const v of [raw.created_at, raw.createdAt, allowPayment && raw.payment_success_at]) {
     const t = ms(v);
     if (t) return t;
   }
@@ -893,7 +897,17 @@ function orderPlacedAt(order) {
 }
 
 // Deliver one paid order. Returns a short result the tick can log directly.
-async function deliverOrder(order, { dryRun }) {
+async function deliverOrder(order, options) {
+  const release = offerGuard.enterReader(order.offerId);
+  if (!release) return { orderId: order.orderItemId, error: "G2G offer change in progress; delivery held" };
+  try {
+    return await deliverUnderGuard(order, options);
+  } finally {
+    release();
+  }
+}
+
+async function deliverUnderGuard(order, { dryRun }) {
   const orderId = String(order.orderItemId || "");
   let quantity;
   try {
@@ -920,6 +934,16 @@ async function deliverOrder(order, { dryRun }) {
   });
   if (!listing) {
     return { orderId, skipped: "no listing row for offer " + offerId };
+  }
+
+  // A crash can leave a home between the off-sale PUT and the row CAS.
+  // Hold before recording allocation progress, including on a retry.
+  if (offerGuard.homeMark(listing.lastError)) {
+    return { orderId, error: "G2G home rewrite unfinished; delivery held" };
+  }
+  if (listing.g2gCopyHistory?.length) {
+    const held = orderPredatesRewrite(listing, order);
+    if (held) return { orderId, error: held };
   }
 
   // A bulk pack row must know its pack size (docs/bulk-packs/PACKS-2.md §1):
@@ -2031,6 +2055,20 @@ async function syncStock() {
   const listedElsewhere = await loginsOnActiveListings();
   const changes = [];
   for (const row of rows) {
+    const release = offerGuard.enterReader(row.externalId);
+    if (!release) {
+      changes.push({ offer: row.externalId, skipped: "offer busy" });
+      continue;
+    }
+    try {
+      await syncRow(row);
+    } finally {
+      release();
+    }
+  }
+  return { checked: rows.length, changes, dryRun };
+
+  async function syncRow(row) {
     // An offer utils/g2gEvergreen is rewriting, or has stopped on, is not this
     // pass's: relisting it over a text its row cannot deliver is the one
     // thing that file's whole order of steps exists to prevent.
@@ -2039,11 +2077,23 @@ async function syncStock() {
         offer: row.externalId,
         skipped: "held by the evergreen pass",
       });
-      continue;
+      return;
     }
     let real = null;
+    const home = row.noclaimStock && row.g2gCopyHistory?.length;
+    if (home && offerGuard.protectedReason(row)) {
+      changes.push({ offer: row.externalId, skipped: offerGuard.protectedReason(row) });
+      return;
+    }
     try {
-      real = await realStockFor(row, listedElsewhere);
+      // A recovered home may still be active and paused after the source
+      // moved. Do not put its old shelf back on sale before the next sweep.
+      if (home && (!af.g2gAutoDeliver || !require("./noclaimStock").deliveryEnabled() ||
+          !await require("./g2gHomeOffers").sourcePresent({ MarketplaceListing }, row.set))) {
+        real = 0;
+      } else {
+        real = await realStockFor(row, listedElsewhere);
+      }
     } catch {
       real = null;
     }
@@ -2051,7 +2101,7 @@ async function syncStock() {
     // advertising 0 by accident takes a working listing off sale.
     if (real == null) {
       changes.push({ offer: row.externalId, uncounted: true });
-      continue;
+      return;
     }
     // A bulk pack row (docs/bulk-packs/FIXES-1.md R3-3): below its offer's
     // minimum order nothing can be bought, so it counts as empty and is
@@ -2070,7 +2120,7 @@ async function syncStock() {
           .findById(row.bulkOfferId, { minQty: 1, state: 1 })
           .lean();
       } catch {
-        continue;
+        return;
       }
       // A pack title the row cannot honour — or a bulk row with no pack size —
       // is never on sale (packMath.packMismatch; delivery refuses it too).
@@ -2081,7 +2131,7 @@ async function syncStock() {
     }
     if (dryRun) {
       changes.push({ offer: row.externalId, wouldSet: real });
-      continue;
+      return;
     }
     // The rows were read at the top of the pass, and a delist can have landed
     // since — the owner's, or the auto-lister taking a copy down
@@ -2099,7 +2149,7 @@ async function syncStock() {
     }
     if (!stillActive) {
       changes.push({ offer: row.externalId, skipped: "no longer active" });
-      continue;
+      return;
     }
     // ...or the offer was moved to another bundle, or paused or resumed, by
     // someone else (utils/g2gEvergreen rewrites an offer in place; the Listings
@@ -2115,7 +2165,7 @@ async function syncStock() {
         offer: row.externalId,
         skipped: "changed during the pass",
       });
-      continue;
+      return;
     }
     // A row that sells its own units is counted again from this fresh copy.
     // The pass can be minutes old by the time it reaches a row (every archive
@@ -2133,10 +2183,10 @@ async function syncStock() {
           offer: row.externalId,
           error: "unit recount: " + e.message,
         });
-        continue;
+        return;
       }
     }
-    const offerKey = String(row.externalId);
+    const offerKey = home ? row.externalId + "|" + row.set : String(row.externalId);
     try {
       if (real <= 0) {
         const again = !!row.autoPaused;
@@ -2159,6 +2209,11 @@ async function syncStock() {
         const bringBack = !!(row.autoPaused && bulkLive);
         if (!bringBack && !reassert && lastQtyWritten.get(offerKey) === real) {
           changes.push({ offer: row.externalId, unchanged: real });
+        } else if (home && bringBack) {
+          const eg = require("./g2gEvergreen");
+          await require("./g2gHomeOffers").resume({ ...eg.realDeps(), ncs: require("./noclaimStock") }, row, real);
+          lastQtyWritten.set(offerKey, real);
+          changes.push({ offer: row.externalId, set: real, relisted: true });
         } else {
           await mp.g2gSetQuantity(row.externalId, real);
           lastQtyWritten.set(offerKey, real);
@@ -2180,7 +2235,6 @@ async function syncStock() {
       changes.push({ offer: row.externalId, error: e.message });
     }
   }
-  return { checked: rows.length, changes, dryRun };
 }
 
 // What a pass did, said only when it did something or could not. The loop used
@@ -2244,7 +2298,7 @@ async function runEvergreen() {
     if ((getAutoFarm() || {}).g2gEvergreen !== true) {
       const held = await MarketplaceListing.exists({
         marketplace: "g2g",
-        status: "active",
+        status: { $in: ["active", "delisted"] },
         lastError: EVERGREEN_MARK,
       });
       if (!held) return null;
