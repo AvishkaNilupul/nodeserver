@@ -19,6 +19,7 @@ const AvailableAccount = require("../models/AvailableAccount");
 const UnclaimedAccount = require("../models/UnclaimedAccount");
 const listedLogins = require("./listedLogins");
 const settings = require("./settings");
+const { sameGameKey } = require("./gameKeyword");
 
 // The auto-list engine reaches back into this file (through the no-claim
 // stock/listing layers), so it is required lazily, inside functions only.
@@ -290,9 +291,7 @@ function advertiseLeadMs(market, exp = expirySettings()) {
 }
 
 function sameGameNorm(a, b) {
-  const x = normGame(a);
-  const y = normGame(b);
-  return !!x && !!y && (x === y || x.includes(y) || y.includes(x));
+  return sameGameKey(normGame(a), normGame(b));
 }
 
 function msOf(v) {

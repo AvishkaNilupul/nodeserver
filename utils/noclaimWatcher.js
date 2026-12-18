@@ -37,6 +37,7 @@
 const TwitchCampaign = require("../models/TwitchCampaign");
 const BotAccount = require("../models/BotAccount");
 const settings = require("./settings");
+const { sameGameKey } = require("./gameKeyword");
 const hosts = require("./botHosts");
 const campaignWatcher = require("./campaignWatcher");
 const { getStreamsLive, getGameDropsLive } = require("./twitchWatch");
@@ -219,10 +220,7 @@ async function gameVerdicts() {
 
   // Group active campaigns under each managed keyword (inclusive match).
   for (const k of keywords) {
-    const forGame = campaigns.filter((c) => {
-      const g = norm(c.game);
-      return g === k || g.includes(k) || k.includes(g);
-    });
+    const forGame = campaigns.filter((c) => sameGameKey(norm(c.game), k));
     const v = verdict[k];
     v.checked = true;
     v.hadCampaign = forGame.length > 0;
@@ -536,7 +534,7 @@ function pi() {
 function verdictFor(verdict, label) {
   const g = norm(label);
   for (const k of Object.keys(verdict)) {
-    if (g === k || g.includes(k) || k.includes(g)) return verdict[k];
+    if (sameGameKey(g, k)) return verdict[k];
   }
   return null;
 }

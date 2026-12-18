@@ -25,8 +25,8 @@
 //   - Only when no FREE account holds the old bundle any more, and the free
 //     farm holds a different one. Free accounts all sold or reserved is
 //     contention, and a new bundle cannot fix that.
-//   - Only offers that delivered an order in the last 7 days: an offer that has
-//     been dead for a week is not brought back at an old price.
+//   - Only offers that delivered an order in the last 7 days, except for the
+//     owner's single designated Tarkov offer between drop events.
 //   - Never while a paid order waits on the offer.
 //   - The offer id, price and quantity rules never change. A new set is made
 //     (or an identical one reused) — the old set keeps its sold ledgers.
@@ -37,6 +37,8 @@
 
 const settings = require("./settings");
 const pk = require("./noclaimOfferPack");
+const { sameGameKey } = require("./gameKeyword");
+const eft = require("./tarkovBundle");
 
 const PAUSED_ERROR = "paused: no claimable stock";
 const MIN_PAUSED_MS = 30 * 60 * 1000;
@@ -70,12 +72,9 @@ function norm(g) {
   return settings.normGameName(g);
 }
 
-// Same game, matched as substrings both ways — the rule noclaimStock and
-// noclaimHoldings use, so "Overwatch 2" items count for an "Overwatch" set.
+// Franchise aliases still match. Base Tarkov and Arena have separate rewards.
 function sameGame(a, b) {
-  const x = norm(a);
-  const y = norm(b);
-  return !!x && !!y && (x === y || x.includes(y) || y.includes(x));
+  return sameGameKey(norm(a), norm(b));
 }
 
 function copiesOf(it) {
@@ -163,7 +162,13 @@ function campaignRecency(campaigns, now = Date.now()) {
 //   isFree(h) / isFresh(h) — the snapshot's own rules, bound by the caller
 //   campaigns — campaignRecency() output
 // Returns { items, covering, minCover, pool, newestOnly } or { items:null, reason }.
-function pickRotationBundle({ holdings, isFree, isFresh, game, campaigns, now = Date.now() } = {}) {
+function pickRotationBundle({
+  holdings, isFree, isFresh, game, campaigns, now = Date.now(), tarkov = eft.isTarkov(game), waveIsDurable,
+} = {}) {
+  if (tarkov && eft.isTarkov(game)) {
+    const pick = eft.selectCases({ holdings, isFree, isFresh, minimum: MIN_ACCOUNTS, share: MIN_SHARE, waveIsDurable });
+    if (pick) return pick;
+  }
   const pool = [];
   const meta = new Map();
   for (const h of holdings || []) {
@@ -172,6 +177,7 @@ function pickRotationBundle({ holdings, isFree, isFresh, game, campaigns, now = 
     const counts = new Map();
     for (const it of h.items || []) {
       if (!it || !sameGame(it.game, game)) continue;
+      if (tarkov && !eft.isOtherReward(it)) continue;
       const k = keyOfItem(it);
       if (!k) continue;
       counts.set(k, (counts.get(k) || 0) + copiesOf(it));
@@ -259,14 +265,21 @@ function realDeps() {
     nh: require("./noclaimHoldings"),
     mp: require("./marketplaces"),
     // House listing copy for Eldorado, exactly what the engine writes for a set.
-    text: async (set) => {
+    text: async (set, { tarkov = false } = {}) => {
       const ual = require("./unclaimedAutoList");
       const game = setGame(set);
-      const cls = await ual.classificationForSet(set);
+      // Item names recur every day. Never reverse-engineer a campaign from
+      // an unbound Tarkov set, even when it matches a previous event exactly.
+      const scoped = tarkov && eft.isTarkov(game);
+      const cls = scoped ? null : await ual.classificationForSet(set);
       const drops = ual.dropsFromSet(set);
+      const cases = scoped && eft.caseTitle(set.items);
+      const description = ual.listingDescription(game, drops, "eldorado", cls);
       return {
-        title: ual.listingTitle(game, drops, cls),
-        description: ual.listingDescription(game, drops, "eldorado", cls),
+        title: cases || ual.listingTitle(game, drops, cls),
+        description: cases
+          ? description + "\n\nThe bundle guarantees the case quantities above. Campaign days may vary."
+          : description,
       };
     },
     // showTotal: a bundle with several copies of an item says its real size
@@ -298,6 +311,58 @@ function setGameNorms(set) {
   add(set && set.coverGame);
   for (const it of (set && set.items) || []) add(it && it.game);
   return [...out];
+}
+
+// The opt-in names one existing single offer. An old price ladder or an
+// unrelated set with a mistyped ID must never inherit its rotation exception.
+function scopedGroup(af, set, rows) {
+  const id = str(af.tarkovBundleOfferId).trim();
+  const tarkov = !!id && eft.isTarkov(setGame(set));
+  if (!tarkov) return { tarkov, group: rows };
+  const baseOnly = (set.items || []).every((it) => it && eft.isTarkov(it.game));
+  const group = baseOnly ? rows.filter((r) => str(r.externalId) === id && !pk.isPackRow(r)) : [];
+  return { tarkov, group: group.length === 1 ? group : [] };
+}
+
+function durableWaveCheck(d, base, atMs) {
+  if (typeof d.nh.waveGoneAt !== "function") return undefined;
+  return (h, it, wave) => d.nh.waveGoneAt(base, it.game, wave.campaign, timeOf(h.readAt)) > atMs;
+}
+
+// The general grow pass checks set signatures. A second, differently keyed
+// set (even on a manual offer) could also produce exactly the same public title.
+async function checkTarkovTitle(d, title, externalId) {
+  const key = (s) => str(s).toLowerCase().replace(/[^a-z0-9]+/g, "");
+  const expected = key(title);
+  const rows = await d.MarketplaceListing.find(
+    { marketplace: "eldorado", status: "active", autoPaused: { $ne: true } },
+    { externalId: 1, title: 1, autoPaused: 1 },
+  ).lean();
+  if (rows.some((r) => !r.autoPaused && str(r.externalId) !== str(externalId) && key(r.title) === expected)) {
+    throw new Error("another Eldorado offer already sells this Tarkov bundle");
+  }
+}
+
+// A details edit carries quantity and tiers together. Eldorado rejects a
+// quantity below a discount threshold, even on a Paused or Closed offer.
+function tarkovStockPatch(live, quantity) {
+  if (!Number.isSafeInteger(quantity) || quantity < 1 || quantity < Number(live.minQuantity || 1)) {
+    throw new Error("the new Tarkov bundle has no advertisable stock");
+  }
+  const volumeDiscounts = (live.volumeDiscounts || []).filter(
+    (tier) => tier && Number(tier.quantity) > 1 && Number(tier.quantity) <= quantity,
+  );
+  return { quantity, volumeDiscounts };
+}
+
+function verifyTarkovStock(before, after, quantity) {
+  if (!after || after.offerState !== before.offerState || Number(after.quantity) !== quantity) {
+    throw new Error("Tarkov quantity or offer state did not verify");
+  }
+  const price = Number(before.pricePerUnit && before.pricePerUnit.amount);
+  if (!(price > 0) || Number(after.pricePerUnit && after.pricePerUnit.amount) !== price) {
+    throw new Error("Tarkov price did not verify");
+  }
 }
 
 // The expiry leads (utils/noclaimHoldings, "EXPIRY"), shared with the grow
@@ -391,16 +456,19 @@ async function rotateRow(d, row, ctx) {
   const closed = live.offerState === "Closed";
   const priceBefore = Number(live.pricePerUnit && live.pricePerUnit.amount);
 
-  // 1. Text + cover while paused. Price and quantity are left as they are.
+  // 1. Text + cover while paused. A Closed offer cannot be edited at zero.
+  // The trial sets its prospective share here and verifies it before resume.
+  const stockPatch = ctx.tarkov
+    ? tarkovStockPatch(live, await d.ncs.stockForListing({ ...row, set: ctx.set._id }))
+    : closed ? { quantity: 1 } : {};
   const updated = await d.mp.eldoradoUpdateOffer(ext, {
     title: ctx.title,
     description: ctx.description,
     mainOfferImage: ctx.image,
     offerImages: [],
-    // Eldorado refuses any edit of a Closed offer at quantity 0 ("Quantity of
-    // 0 is too low"). 1 keeps it Closed — nobody can buy until the resume below.
-    ...(closed ? { quantity: 1 } : {}),
+    ...stockPatch,
   });
+  if (ctx.tarkov) verifyTarkovStock(live, updated, stockPatch.quantity);
   if (!updated || str(updated.offerTitle) !== ctx.title.slice(0, 160)) {
     return { error: "the new title did not take on Eldorado — row left on its old set" };
   }
@@ -447,13 +515,19 @@ async function rotateRow(d, row, ctx) {
   if (stock > 0) {
     // A Closed offer takes its stock through the edit call, which is also the
     // way round the per-offer quota on the quantity endpoint.
-    if (closed) await d.mp.eldoradoUpdateOffer(ext, { quantity: stock });
+    if (ctx.tarkov) {
+      // Stock could have changed between the initial read and the set move.
+      if (stock !== stockPatch.quantity) {
+        const adjusted = await d.mp.eldoradoUpdateOffer(ext, tarkovStockPatch(updated, stock));
+        verifyTarkovStock(updated, adjusted, stock);
+      }
+    } else if (closed) await d.mp.eldoradoUpdateOffer(ext, { quantity: stock });
     await d.mp.eldoradoRelist(ext);
     await d.MarketplaceListing.updateOne(
       { _id: row._id, set: ctx.set._id },
       { $set: { autoPaused: false, lastError: "", qtyTarget: stock } },
     );
-    if (!closed) await d.mp.eldoradoSetQuantity(ext, stock);
+    if (!closed && !ctx.tarkov) await d.mp.eldoradoSetQuantity(ext, stock);
   }
   return { rotated: true, stock };
 }
@@ -498,7 +572,7 @@ async function rotationPass(opts = {}) {
     let setsDone = 0;
     let rowsLeft = MAX_ROWS_PER_PASS;
     const leads = expiryLeads(d);
-    for (const [setId, group] of bySet) {
+    for (const [setId, rowsOfSet] of bySet) {
       if (setsDone >= MAX_SETS_PER_PASS || rowsLeft <= 0) break;
       const set = await d.DropSet.findById(setId).lean();
       const label = set ? setGame(set) + " " + bundleLabel(set.items) : setId;
@@ -507,6 +581,8 @@ async function rotationPass(opts = {}) {
         skip("not a no-claim set");
         continue;
       }
+      const { tarkov, group } = scopedGroup(af, set, rowsOfSet);
+      if (!group.length) continue;
       // Counted the way the stock sync counts what the offer may advertise:
       // on the copies still there a sell lead from now (expiryLeads). The sync
       // pauses an offer a day BEFORE a wave leaves its accounts; asked about
@@ -526,7 +602,7 @@ async function rotationPass(opts = {}) {
       // accounts, or the same bundle again, is real contention and is skipped.
       out.stale++;
       const lastSale = Math.max(0, ...group.map(lastDeliveredAt));
-      if (now - lastSale > RECENT_SALE_MS) {
+      if (!tarkov && now - lastSale > RECENT_SALE_MS) {
         skip("no sale in 7 days — left paused");
         continue;
       }
@@ -558,6 +634,8 @@ async function rotationPass(opts = {}) {
         isFresh: (h) => d.nh.isFresh(h, base, now),
         game,
         campaigns,
+        tarkov,
+        waveIsDurable: durableWaveCheck(d, base, now + leads.bundleLeadMs),
         now,
       });
       if (!pick.items) {
@@ -567,6 +645,16 @@ async function rotationPass(opts = {}) {
       if (itemsSignature(pick.items) === itemsSignature(set.items)) {
         skip("the farm still holds the same bundle");
         continue;
+      }
+      if (tarkov) {
+        const verified = await d.ncs.stockForSet(
+          { stockSource: "noclaim", coverGame: game, items: pick.items },
+          { leadMs: leads.sellLeadMs },
+        );
+        if (!verified || !(verified.free >= MIN_ACCOUNTS)) {
+          skip("too few free accounts for the replacement Tarkov bundle");
+          continue;
+        }
       }
 
       // A buyer who paid for the old text must get the old bundle (or a human),
@@ -613,12 +701,13 @@ async function rotationPass(opts = {}) {
       let cover = "";
       try {
         const target = await targetSet(d, pick.items, { game, price: set.price, fromSet: set, now });
-        const text = await d.text(target.set);
+        const text = await d.text(target.set, { tarkov });
         if (!str(text && text.title).trim()) throw new Error("no title for the new bundle");
+        if (tarkov) await checkTarkovTitle(d, text.title, group[0].externalId);
         cover = await d.buildCover(target.set);
         if (!cover) throw new Error("cover image not built");
         const image = await d.mp.eldoradoUploadImage(cover);
-        ctx = { set: target.set, created: target.created, title: text.title, description: text.description || "", image, now };
+        ctx = { set: target.set, created: target.created, title: text.title, description: text.description || "", image, now, tarkov };
       } catch (e) {
         out.errors.push({ set: setId, label, error: e.message });
         continue;
@@ -759,4 +848,9 @@ module.exports = {
   realDeps,
   expiryLeads,
   holdingsAt,
+  scopedGroup,
+  durableWaveCheck,
+  checkTarkovTitle,
+  tarkovStockPatch,
+  verifyTarkovStock,
 };

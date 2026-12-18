@@ -1235,6 +1235,7 @@ async function capReservedStock(row, dryRun) {
 async function syncBundleStock({ dryRun = false } = {}) {
   const MarketplaceListing = require("../models/MarketplaceListing");
   const DropSet = require("../models/DropSet");
+  const primary = String((getAutoFarm() || {}).tarkovBundleOfferId || "").trim();
   const { availableAccountsForSet } = require("../routes/shopRoutes");
   const listedElsewhere = await loginsOnActiveListings();
   // Every clause pins status "active": a delisted, sold or removed row is not
@@ -1348,6 +1349,44 @@ async function syncBundleStock({ dryRun = false } = {}) {
       continue;
     }
     if (!offer) continue;
+
+    // A returning event can restock an old exact set before rotation runs.
+    // Leave inactive sibling offers alone, including Closed offers that
+    // Eldorado would reopen on a quantity edit. Never skip a live stock check.
+    if (primary && real > 0 && row.noclaimStock && !row.bulkOfferId &&
+        (offer.offerState === "Closed" || offer.offerState === "Paused")) {
+      try {
+        const { isTarkov } = require("./tarkovBundle");
+        const set = await DropSet.findById(row.set, { "items.game": 1 }).lean();
+        if (!set?.items?.length) continue;
+        if (set.items.every((it) => isTarkov(it.game))) {
+          if (String(row.externalId) !== primary || (offer.offerState === "Paused" && !row.autoPaused)) continue;
+          if (!row.title || row.title !== offer.offerTitle || !(offer.pricePerUnit?.amount > 0)) continue;
+          const rot = require("./noclaimOfferRotation");
+          const patch = rot.tarkovStockPatch(offer, real);
+          changes.push({ title: row.title, action: "resume (" + real + " back in stock)" });
+          if (!dryRun) {
+            // Restore the exact share before putting a paused bundle back on sale.
+            const updated = Number(offer.quantity) === real && offer.offerState === "Paused"
+              ? offer
+              : await mp.eldoradoUpdateOffer(primary, patch);
+            rot.verifyTarkovStock(offer, updated, real);
+            if (updated.offerTitle !== row.title) continue;
+            await mp.eldoradoRelist(primary);
+            const live = await mp.eldoradoOffer(primary);
+            rot.verifyTarkovStock({ ...offer, offerState: "Active" }, live, real);
+            row.autoPaused = false;
+            row.lastError = "";
+            row.qtyTarget = real;
+            await row.save();
+          }
+          continue;
+        }
+      } catch (e) {
+        console.error("eldorado paused set check:", e.message);
+        continue;
+      }
+    }
 
     // A no-claim claim-at-sale offer that buyers emptied: Eldorado CLOSES an
     // offer at quantity 0, and neither branch below looks at a Closed one, so

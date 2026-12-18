@@ -20,6 +20,7 @@
 // parse to the same eventName/waveLabel here (radarEvents itself is untouched).
 
 const settings = require("./settings");
+const { TARKOV, matchesGameKeyword, sameGameKey } = require("./gameKeyword");
 // The one rule for "a viewer earns this drop by watching". Loading it defines
 // a model and no more: still no connection and no query above loadCatalog.
 const { isWatchableDrop } = require("./campaignFarmability");
@@ -341,13 +342,20 @@ function emptyClassification(game, drops) {
 }
 
 function classifyHoldings(game, drops, catalog, now = Date.now()) {
-  const list = (drops || []).filter(Boolean);
+  const requested = settings.normGameName(game);
+  // A mixed inventory may contain identically named drops from Arena. Do
+  // not let an explicit label from the other game expand the event search.
+  const list = (drops || []).filter((d) => {
+    if (!d) return false;
+    const key = settings.normGameName(d.game);
+    return !requested || !key || (requested !== TARKOV && key !== TARKOV) || requested === key;
+  });
   const base = emptyClassification(game, list);
   if (!catalog || typeof catalog.values !== "function" || !list.length) return base;
 
   // Same tolerance as isNoClaimGame: "overwatch" ↔ "overwatch 2". The drops'
   // own game labels count too (the ledger may store a shorter label).
-  const gameKeys = new Set([settings.normGameName(game)]);
+  const gameKeys = new Set([requested]);
   for (const d of list) {
     const k = settings.normGameName(d.game);
     if (k) gameKeys.add(k);
@@ -357,7 +365,7 @@ function classifyHoldings(game, drops, catalog, now = Date.now()) {
     const ek = e.gameKey || settings.normGameName(e.game);
     if (!ek) return false;
     for (const k of gameKeys) {
-      if (ek === k || ek.includes(k) || k.includes(ek)) return true;
+      if (sameGameKey(ek, k)) return true;
     }
     return false;
   };
@@ -811,7 +819,7 @@ function gameFloorFrom(pricing, game) {
   if (!g) return 0;
   for (const k of Object.keys(floors)) {
     const key = settings.normGameName(k);
-    if (key && g.includes(key)) return Math.max(0, pos(floors[k]));
+    if (matchesGameKeyword(g, key)) return Math.max(0, pos(floors[k]));
   }
   return 0;
 }
@@ -943,7 +951,7 @@ async function loadCatalog({ games } = {}) {
     const wanted = list.map((g) => settings.normGameName(g)).filter(Boolean);
     keep = (c) => {
       const g = settings.normGameName(c.game);
-      return !!g && wanted.some((k) => g === k || g.includes(k));
+      return !!g && wanted.some((k) => matchesGameKeyword(g, k));
     };
   } else {
     keep = (c) => settings.isNoClaimGame(c.game);

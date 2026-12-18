@@ -5,6 +5,7 @@ const crypto = require("crypto");
 const fs = require("fs");
 const fsp = require("fs/promises");
 const path = require("path");
+const { matchesGameKeyword } = require("./gameKeyword");
 
 // SETTINGS_FILE is for tests only (tests/settingsSafeWrite.test.js runs the
 // store against a temp dir); production never sets it.
@@ -40,12 +41,15 @@ const AUTO_FARM_DEFAULTS = {
   // Games that CANNOT be sold via the normal click-claim-then-sell flow
   // (Overwatch, Rainbow Six, Call of Duty): the auto-farmer must NOT farm OR
   // list them — they are handled by the standalone no-claim farming system
-  // instead. These are loose keywords matched as a SUBSTRING of the normalised
+  // instead. Except for base Tarkov, these are keywords within the normalised
   // game label (see isNoClaimGame), so "overwatch" also catches "Overwatch 2",
   // "rainbow six" catches "Tom Clancy's Rainbow Six Siege", and "call of duty"
   // catches every CoD title (e.g. "Call of Duty: Warzone", "Call of Duty: Black
   // Ops 6"). Editable from that tab.
   noClaimGames: ["overwatch", "rainbow six", "call of duty"],
+  // Optional single Eldorado offer for base Tarkov. Empty keeps ordinary
+  // listing rules. The dedicated fleet is sized through noclaimGameSizing.
+  tarkovBundleOfferId: "",
   // Unclaimed-farms auto-listing (utils/unclaimedAutoList.js): auto-list and
   // auto-sell accounts from the no-claim farm + web-token farm on the same
   // marketplaces the auto-farmer uses. Ships ON per the owner's build request;
@@ -1537,16 +1541,13 @@ function normGameName(s) {
 // True when a game is on the no-claim list — i.e. it must be excluded from the
 // normal auto-farmer's farm + list paths and handled by the standalone no-claim
 // farming system instead. Single source of truth for both systems. Each entry
-// is a keyword matched as a SUBSTRING of the normalised label, so "rainbow six"
-// catches "Tom Clancy's Rainbow Six Siege" and "overwatch" catches "Overwatch 2".
+// is a keyword ("overwatch" includes "Overwatch 2"). The full base-game
+// Tarkov keyword is exact so it does not also select Arena.
 function isNoClaimGame(game) {
   const list = getAutoFarm().noClaimGames || [];
   const g = normGameName(game);
   if (!g) return false;
-  return list.some((x) => {
-    const key = normGameName(x);
-    return key && g.includes(key);
-  });
+  return list.some((x) => matchesGameKeyword(g, normGameName(x)));
 }
 
 // True when a game is on the reuse-only list — the auto-farmer may farm it but
@@ -1681,14 +1682,13 @@ function getUnclaimedPricing() {
   };
 }
 
-// First matching key of a substring-keyed per-game map (same rule as
-// noClaimGames / gameFloorFor). Returns the value or undefined.
+// First matching per-game key, with the same base-game boundary as noClaimGames.
 function gameMapLookup(map, game) {
   const g = normGameName(game);
   if (!g || !map) return undefined;
   for (const k of Object.keys(map)) {
     const key = normGameName(k);
-    if (key && g.includes(key)) return map[k];
+    if (matchesGameKeyword(g, key)) return map[k];
   }
   return undefined;
 }
@@ -1713,18 +1713,9 @@ function gameCapFor(game) {
   return n > 0 ? n : 0;
 }
 
-// Per-game unclaimed price floor: the first unclaimedGameFloors key that is a
-// SUBSTRING of the normalised game label (same matching rule as noClaimGames).
-// 0 when no key matches.
+// Per-game unclaimed price floor, or 0 when no key matches.
 function gameFloorFor(game) {
-  const floors = getUnclaimedPricing().gameFloors || {};
-  const g = normGameName(game);
-  if (!g) return 0;
-  for (const k of Object.keys(floors)) {
-    const key = normGameName(k);
-    if (key && g.includes(key)) return Math.max(0, num(floors[k], 0));
-  }
-  return 0;
+  return Math.max(0, num(gameMapLookup(getUnclaimedPricing().gameFloors, game), 0));
 }
 
 // ---------------------------------------------------------------------------

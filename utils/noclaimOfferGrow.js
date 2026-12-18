@@ -39,6 +39,7 @@
 const settings = require("./settings");
 const rot = require("./noclaimOfferRotation");
 const pk = require("./noclaimOfferPack");
+const eft = require("./tarkovBundle");
 
 const {
   MIN_ACCOUNTS,
@@ -136,7 +137,14 @@ function addedLabel(added) {
 //   current  — those of them that hold the whole current bundle: the offer's
 //              stock, and the only accounts that decide
 //   covering — those of them that hold the bigger one (>= GROW_KEEP of current)
-function pickGrowBundle({ holdings, isFree, isFresh, game, campaigns, current, now = Date.now() } = {}) {
+function pickGrowBundle({
+  holdings, isFree, isFresh, game, campaigns, current, now = Date.now(), tarkov = eft.isTarkov(game), waveIsDurable,
+} = {}) {
+  if (tarkov && eft.isTarkov(game)) {
+    if (!current || !current.length) return { items: null, reason: "the set has no items" };
+    const pick = eft.selectCases({ holdings, isFree, isFresh, current, minimum: MIN_ACCOUNTS, share: GROW_KEEP, waveIsDurable });
+    if (pick) return pick;
+  }
   const required = new Map();
   const order = [];
   const curMeta = new Map();
@@ -163,6 +171,7 @@ function pickGrowBundle({ holdings, isFree, isFresh, game, campaigns, current, n
     const seen = [];
     for (const it of h.items || []) {
       if (!it || !sameGame(it.game, game)) continue;
+      if (tarkov && !eft.isOtherReward(it)) continue;
       const k = keyOfItem(it);
       if (!k) continue;
       counts.set(k, (counts.get(k) || 0) + copiesOf(it));
@@ -350,9 +359,10 @@ async function applyText(d, row, live, ctx) {
 
 // Title, description and uploaded cover for a set. Throws; the caller decides
 // what a failure means.
-async function listingCopy(d, set) {
-  const text = await d.text(set);
+async function listingCopy(d, set, tarkov, externalId) {
+  const text = await d.text(set, { tarkov });
   if (!str(text && text.title).trim()) throw new Error("no title for the bundle");
+  if (tarkov) await rot.checkTarkovTitle(d, text.title, externalId);
   let cover = "";
   try {
     cover = await d.buildCover(set);
@@ -401,6 +411,29 @@ async function readOffers(d, group, out, label) {
     }
   }
   return live;
+}
+
+// Keep the smaller set available until Eldorado confirms that the new set
+// can cover every unit for sale. stockForListing accounts for other markets
+// and counts this row's prospective share even before it joins the new set.
+async function capTarkovStock(d, row, target) {
+  const ext = str(row.externalId);
+  const stock = await d.ncs.stockForListing({ ...row, set: target._id });
+  const paid = await d.mp.eldoradoPaidOrders();
+  if (!Array.isArray(paid) || paid.some((o) => str(o && o.offerId) === ext)) {
+    throw new Error("could not confirm there are no paid orders on this offer");
+  }
+  const live = await d.mp.eldoradoOffer(ext);
+  if (!live || live.offerState !== "Active" || !(Number(live.quantity) > 0)) {
+    throw new Error("Tarkov offer is no longer active with stock");
+  }
+  const patch = rot.tarkovStockPatch(live, Math.min(Number(live.quantity), stock));
+  if (patch.quantity === Number(live.quantity) && patch.volumeDiscounts.length === (live.volumeDiscounts || []).length) {
+    return live;
+  }
+  const after = await d.mp.eldoradoUpdateOffer(ext, patch);
+  rot.verifyTarkovStock(live, after, patch.quantity);
+  return after;
 }
 
 // Advertise what the row's (new) set really has. A failure is the next stock
@@ -480,7 +513,7 @@ async function growPass(opts = {}) {
     let setsDone = 0;
     let rowsLeft = MAX_ROWS_PER_PASS;
     const leads = rot.expiryLeads(d);
-    for (const { setId, group, set } of groups) {
+    for (const { setId, group: rowsOfSet, set } of groups) {
       const label = set ? setGame(set) + " " + bundleLabel(set.items) : setId;
       const skip = (why) => out.skipped.push({ set: setId, label, why });
       if (!set || set.stockSource !== "noclaim") {
@@ -488,6 +521,8 @@ async function growPass(opts = {}) {
         continue;
       }
       const game = setGame(set);
+      const { tarkov, group } = rot.scopedGroup(af, set, rowsOfSet);
+      if (!group.length) continue;
       const budgetLeft = () => setsDone < MAX_SETS_PER_PASS && (rowsLeft >= group.length || rowsLeft === MAX_ROWS_PER_PASS);
 
       // 1. A row that moved on an earlier pass but whose text did not land.
@@ -504,7 +539,7 @@ async function growPass(opts = {}) {
         setsDone++;
         let copy;
         try {
-          copy = await listingCopy(d, set);
+          copy = await listingCopy(d, set, tarkov, group[0].externalId);
         } catch (e) {
           out.errors.push({ set: setId, label, error: e.message });
           continue;
@@ -553,6 +588,8 @@ async function growPass(opts = {}) {
         game,
         campaigns,
         current: set.items,
+        tarkov,
+        waveIsDurable: rot.durableWaveCheck(d, base, now + leads.bundleLeadMs),
         now,
       });
       // Nothing more to sell is the normal answer — not worth a log line.
@@ -583,7 +620,7 @@ async function growPass(opts = {}) {
       if (dryRun) {
         let title = "";
         try {
-          title = str((await d.text({ stockSource: "noclaim", coverGame: game, items: pick.items })).title);
+          title = str((await d.text({ stockSource: "noclaim", coverGame: game, items: pick.items }, { tarkov })).title);
         } catch (e) {
           title = "(title not built: " + e.message + ")";
         }
@@ -619,7 +656,8 @@ async function growPass(opts = {}) {
             "Made " + new Date(now).toISOString().slice(0, 10) + " by the no-claim offer grow: the accounts behind set " +
             String(set._id) + " (" + bundleLabel(set.items) + ") now also hold " + addedLabel(pick.added) + ".",
         });
-        const copy = await listingCopy(d, target.set);
+        const copy = await listingCopy(d, target.set, tarkov, group[0].externalId);
+        if (tarkov) live.set(str(group[0].externalId), await capTarkovStock(d, group[0], target.set));
         ctx = { ...copy, set: target.set, created: target.created, now, note: baseNote(set._id, target.set._id, now) };
       } catch (e) {
         out.errors.push({ set: setId, label, error: e.message });

@@ -48,6 +48,7 @@ const fsp = require("fs/promises");
 const mongoose = require("mongoose");
 const hosts = require("./botHosts");
 const settings = require("./settings");
+const { TARKOV } = require("./gameKeyword");
 const { noclaimRelistEligibility } = require("./noclaimRelistEligibility");
 const pricingEngine = require("./pricing");
 const pricingEvidenceMod = require("./pricingEvidence");
@@ -1270,8 +1271,15 @@ function platiTakesNewStock(af) {
   return typeof mp.digisellerTakesNewStock === "function" ? mp.digisellerTakesNewStock() : true;
 }
 
+// An empty gameMarketsFor result normally allows every vault. A single
+// dedicated shelf must stay exclusive even if a disabled market comes back.
+function dedicatedShelf(af, game) {
+  return !!String(af.tarkovBundleOfferId || "").trim() && settings.normGameName(game) === TARKOV;
+}
+
 async function enabledMarketsForGame(game) {
   const af = settings.getAutoFarm();
+  if (dedicatedShelf(af, game)) return { markets: [], ggselCategoryId: "" };
   const markets = ["gameflip"];
   if (platiTakesNewStock(af)) markets.push("digiseller");
   // GGSel only while the owner's switch is on (autoFarm.ggselEnabled) — and
@@ -4590,10 +4598,11 @@ async function reconcileRowsPass(opts = {}) {
 
 // Scan candidates + list new sellable accounts into their item's ONE listing.
 async function scanAndListPass() {
-  const relistRecycled = settings.getAutoFarm().noclaimRelistRecycled === true;
+  const af = settings.getAutoFarm();
+  const relistRecycled = af.noclaimRelistRecycled === true;
   const cands = [];
   try {
-    cands.push(...(await collectNoClaimCandidates()));
+    cands.push(...(await collectNoClaimCandidates()).filter((c) => !dedicatedShelf(af, c.game)));
   } catch (e) {
     return { skipped: true, error: e.message };
   }
@@ -4800,6 +4809,8 @@ async function scanAndListPass() {
       // only one game per account — otherwise a listing titled "Rainbow Six
       // Siege" advertises Call of Duty / Delta Force drops.
       const { game, drops } = pickListingGroup(cand.game, sellable);
+      // A different game's inventory can also contain base Tarkov rewards.
+      if (dedicatedShelf(af, game)) return;
       // Inventory may select a different game from the bot's FavouriteGame.
       // Never let that fallback sell the very game recorded in soldGames.
       if (relistRecycled && cand.source === "noclaim" && !mayRelist(cand, game, login)) return;

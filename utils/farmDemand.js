@@ -44,6 +44,7 @@ const SaleSignal = require("../models/SaleSignal");
 const UnclaimedAccount = require("../models/UnclaimedAccount");
 const MarketplaceListing = require("../models/MarketplaceListing");
 const settings = require("./settings");
+const { matchesGameKeyword } = require("./gameKeyword");
 const sizing = require("./farmSizing");
 
 const DAY_MS = 86400000;
@@ -69,9 +70,7 @@ const OBJECT_ID_RE = /^[a-f0-9]{24}$/i;
 // now (197 "Overwatch" rows + 50 "overwatch" rows) roll into one number instead
 // of reading as two half-sized games.
 //
-// Matching is EXACTLY settings.isNoClaimGame's rule — substring of the
-// normalised label — so a game can never be in a different bucket here than the
-// one the farming engines put it in.
+// Use the same keyword rule as settings.isNoClaimGame for both farms.
 function noClaimKeys() {
   const list = settings.getAutoFarm().noClaimGames || [];
   return [...new Set(list.map((g) => settings.normGameName(g)).filter(Boolean))];
@@ -86,7 +85,7 @@ function bucketFor(game, keys = noClaimKeys()) {
   if (!g) return "";
   let best = "";
   for (const k of keys) {
-    if (k && g.includes(k) && k.length > best.length) best = k;
+    if (matchesGameKeyword(g, k) && k.length > best.length) best = k;
   }
   return best;
 }

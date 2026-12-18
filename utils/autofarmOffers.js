@@ -67,6 +67,7 @@
 //      anything — and a set gets a new chain only after the last one sold out.
 // ---------------------------------------------------------------------------
 const settings = require("./settings");
+const { matchesGameKeyword, sameGameKey } = require("./gameKeyword");
 
 const HOUR_MS = 60 * 60 * 1000;
 const FARM = "autofarm";
@@ -242,12 +243,9 @@ function gameKey(label) {
   return settings.normGameName(label) || lower(label);
 }
 
-// Same game, matched as substrings both ways — the claim layer's own rule, so
-// "Overwatch 2" items count for an "Overwatch" set.
+// Keep franchise aliases like Overwatch 2, but never fold Arena into Tarkov.
 function sameKey(a, b) {
-  const x = str(a);
-  const y = str(b);
-  return !!x && !!y && (x === y || x.includes(y) || y.includes(x));
+  return sameGameKey(str(a), str(b));
 }
 
 // The claim layer's item key: a stored itemKey wins, else "name|game".
@@ -570,7 +568,7 @@ function fleetKeys(base) {
 
 // Is this a game the no-claim bots (or the owner's no-claim list) own?
 function ownersGame(key, c, fleet) {
-  return c.noClaimGames.some((g) => key.includes(g)) || [...fleet].some((f) => sameKey(f, key));
+  return c.noClaimGames.some((g) => matchesGameKeyword(key, g)) || [...fleet].some((f) => sameKey(f, key));
 }
 
 // One fresh auto-farm account as the rules below read it:
