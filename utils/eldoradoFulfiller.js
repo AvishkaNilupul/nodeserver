@@ -413,7 +413,7 @@ function messageDigest(text) {
 // whatever the limit or the text has become since: going back to one message
 // would put the units the buyer already holds in front of them again, on the
 // path that neither counts its failures nor pages.
-function unitMessagesFor(orderId, picked, blocks, message) {
+function unitMessagesFor(orderId, picked, blocks, message, unitName = "ACCOUNT") {
   const total = blocks.length;
   if (total < 2) return null;
   if (!longDeliveryProgress.has(orderId)) {
@@ -428,7 +428,7 @@ function unitMessagesFor(orderId, picked, blocks, message) {
     logins: units.map((u) => u.login),
     blank: units.findIndex((u) => !String(u.block || "").trim()),
     messages: units.map(
-      (u, i) => "=== ACCOUNT " + (i + 1) + " of " + total + " ===\n\n" + u.block,
+      (u, i) => "=== " + unitName + " " + (i + 1) + " of " + total + " ===\n\n" + u.block,
     ),
   };
 }
@@ -626,10 +626,11 @@ async function deliverOrder(order, { dryRun, unitGapMs }) {
     for (const p of picked) {
       blocks.push(await supplied.deliveryText(p, offer));
     }
+    const unitName = require("./codeShop/owBundle").isCodeOffer(offer) ? "CODE BUNDLE" : "ACCOUNT";
     const message =
       qty > 1
         ? blocks
-            .map((b, i) => "=== ACCOUNT " + (i + 1) + " of " + qty + " ===\n\n" + b)
+            .map((b, i) => "=== " + unitName + " " + (i + 1) + " of " + qty + " ===\n\n" + b)
             .join("\n\n")
         : blocks[0];
     if (!String(message || "").trim()) {
@@ -642,7 +643,7 @@ async function deliverOrder(order, { dryRun, unitGapMs }) {
     // A long multi-unit delivery goes out as one message per unit (see
     // ELD_LONG_DELIVERY_CHARS). `perUnit` is null for every other order, which
     // is then sent, marked and recorded exactly as before this existed.
-    const perUnit = unitMessagesFor(orderId, picked, blocks, message);
+    const perUnit = unitMessagesFor(orderId, picked, blocks, message, unitName);
     if (perUnit && perUnit.blank >= 0) {
       // In the single message a unit that rendered empty hides behind the other
       // units. Here it would be a message holding nothing but its header: the
@@ -735,6 +736,11 @@ async function deliverOrder(order, { dryRun, unitGapMs }) {
       picked.map((p) => p.ledgerId),
       { orderId, market: "eldorado" },
     );
+    if (unitName === "CODE BUNDLE") {
+      require("./codeShop/receipts").afterDelivery({
+        market: "eldorado", orderId, order, listing, messageCount: perUnit ? perUnit.messages.length : 1,
+      });
+    }
     listing.units = (listing.units || []).concat(
       picked.map((p) => ({
         contentId: p.ledgerId,

@@ -133,6 +133,7 @@ const GUIDES = {
     deliveryHelp: "Americas event. Use an eligible linked Free Fire account at https://reward.ff.garena.com/es. Verify your character and region, redeem each code and check your in-game mail.",
   },
   "12": {
+    owCodes: true,
     displayName: "Overwatch 2",
     marketGame: "Overwatch",
     accountWord: "Battle.net",

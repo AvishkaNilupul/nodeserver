@@ -97,6 +97,9 @@ function createCover(deps = {}) {
     const images = slots.slice(0, MAX_TILES).map((s) => tileRef(current.get(s.slotKey) || (/:tiktok-/.test(s.slotKey) ? "" : s.image)));
     if (!images.some(Boolean)) throw new Error("no item images for the cover");
 
+    if (String(p.gameNo) === "12") {
+      return require("./owCover").build(p, images, setImage(), sharp());
+    }
     let filler = null;
     try {
       if (images.length < total || images.some((x) => !x)) {

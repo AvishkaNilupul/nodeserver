@@ -208,6 +208,11 @@ function suppliedDeliveryBlockedBy(offer) {
 // cannot be sent would strand a paid buyer, so anything that does not fit falls
 // back to the house copy, which chunks credentials by construction.
 function suppliedMessages(stock, accounts, offer) {
+  if (require("./codeShop/owBundle").isCodeOffer(offer)) {
+    const messages = codeUnitMessages(stock, accounts, offer);
+    if (!messages) throw new Error("Overwatch bundle needs manual delivery review");
+    return messages;
+  }
   try {
     const parts = accounts.map((a) => stock.deliveryText(a, offer));
     if (parts.length && parts.every((t) => t && t.length <= copy.LIMIT)) {
@@ -256,7 +261,8 @@ function codeUnitMessages(stock, accounts, rawOffer) {
       .map((l) => l.trim())
       .filter(Boolean);
     if (!lines.length || !lines.every((l) => CODE_LINE_RE.test(l))) return null;
-    const opening = [accounts.length > 1 ? "Bundle " + (i + 1) + " of " + accounts.length : "", render(a, head)]
+    const unitName = require("./codeShop/owBundle").isCodeOffer(offer) ? "CODE BUNDLE " : "Bundle ";
+    const opening = [accounts.length > 1 ? unitName + (i + 1) + " of " + accounts.length : "", render(a, head)]
       .filter(Boolean)
       .join("\n");
     const packed = packLines([...splitLong(opening, limit), ...lines], limit);
@@ -323,7 +329,7 @@ function bundleKind(row) {
 // the confirm started working.
 async function handOver({
   orderId, accounts, kind, days, game, offerTitle, itemCount,
-  alreadyMessaged = false, onMessaged, messages: preset,
+  alreadyMessaged = false, onMessaged, messages: preset, codeBundle = false,
 }) {
   // `preset` is the account-listing path handing in the offer's own rendered
   // template. Absent — which is every existing caller — the house copy is built
@@ -345,6 +351,11 @@ async function handOver({
       offerTitle,
       accountCount: accounts.length,
       itemCount,
+      ...(codeBundle ? {
+        codeBundle: true,
+        method: "Redeem codes sent in order messages",
+        banner: "Codes sent through the order chat. In-game redemption is not verified by this receipt.",
+      } : {}),
     });
     await mp.playerauctionsMarkDelivered(orderId, [img]);
   } finally {
@@ -820,6 +831,7 @@ async function deliverOrder(order, { dryRun, supplied = suppliedDeps }) {
       offerTitle,
       itemCount: paItemCount(row),
       messages: msgs,
+      codeBundle: require("./codeShop/owBundle").isCodeOffer(offer),
       // Skip the send only when nothing new was claimed AND every unit already
       // went out — otherwise a freshly claimed account would never reach the
       // buyer while the order was marked delivered.
@@ -832,6 +844,11 @@ async function deliverOrder(order, { dryRun, supplied = suppliedDeps }) {
       orderId,
       market: "playerauctions",
     });
+    if (require("./codeShop/owBundle").isCodeOffer(offer)) {
+      require("./codeShop/receipts").afterDelivery({
+        market: "playerauctions", orderId, order, listing: row, messageCount: msgs.length,
+      });
+    }
     await syncStock(row, supplied);
     return {
       orderId,

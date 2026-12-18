@@ -568,6 +568,9 @@ function createCodeShopRoutes({ service, createHeld } = {}) {
 
   // ---- state and views --------------------------------------------------------
 
+  route("get", "/receipts", async ({ query, res }) =>
+    require("../utils/codeShop/receiptPage").page(require("mongoose").connection.db, query, res),
+  );
   route("get", "/state", async () => ({ ...(await mod("views").state()) }));
 
   route("get", "/stock", async () => ({ ...(await mod("views").stock()) }));

@@ -7474,8 +7474,8 @@ async function playerauctionsUpdateOffer(offerId, patch = {}) {
     deliveryGuarantee:
       patch.deliveryGuarantee !== undefined ? patch.deliveryGuarantee : cur.deliveryGuarantee,
     discounts: patch.discounts !== undefined ? patch.discounts : cur.discounts,
-    blobName: cur.blobName,
-    screenShot: cur.screenShot,
+    blobName: patch.blobName ?? cur.blobName,
+    screenShot: patch.screenShot ?? cur.screenShot,
   });
   body.offerId = Number(offerId);
   const res = await paSend(
@@ -7576,6 +7576,17 @@ async function playerauctionsOrders({ pageIndex = 1, pageSize = 100 } = {}) {
     "PlayerAuctions orders",
   );
   return { count: (res && res.count) || 0, items: (res && res.items) || [] };
+}
+
+// Seller dispute monitoring is read-only. The list carries both open and closed cases.
+async function playerauctionsDisputes(page = 1) {
+  const qs = new URLSearchParams({ pageIndex: String(page), pageSize: "50" });
+  return paGet(PA_ORDER_API, "/Dispute/Disputes/?" + qs, "PlayerAuctions disputes");
+}
+
+async function playerauctionsDisputeInfo(id) {
+  if (!/^\d+$/.test(String(id))) throw new Error("Invalid dispute ID");
+  return paGet(PA_ORDER_API, "/Dispute/disputesInfo?DisputeId=" + id, "PlayerAuctions dispute");
 }
 
 async function playerauctionsOrderDetail(orderId) {
@@ -7990,6 +8001,8 @@ module.exports = {
   playerauctionsCancelOffer,
   playerauctionsUploadImage,
   playerauctionsOrders,
+  playerauctionsDisputes,
+  playerauctionsDisputeInfo,
   playerauctionsOrderDetail,
   playerauctionsBalance,
   playerauctionsMessages,

@@ -77,6 +77,7 @@ function proofSvg({
   orderId,
   offerTitle,
   accountCount,
+  codeBundle = false,
   itemCount,
   when,
   sellerName,
@@ -88,9 +89,9 @@ function proofSvg({
   const stamp = (when || new Date()).toISOString().replace("T", " ").slice(0, 19) + " UTC";
   const what =
     (accountCount || 1) +
-    " account" +
+    (codeBundle ? " code bundle" : " account") +
     ((accountCount || 1) === 1 ? "" : "s") +
-    (itemCount ? " · " + itemCount + " item" + (itemCount === 1 ? "" : "s") : "");
+    (codeBundle ? "" : itemCount ? " · " + itemCount + " item" + (itemCount === 1 ? "" : "s") : "");
 
   // The card flows: title block, rule, five rows, then the banner. Computing
   // these keeps a two-line title from pushing the last row under the banner.

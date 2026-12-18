@@ -375,6 +375,18 @@ function defaultTexts({ slots, guide, useBy, now, eventStarts } = {}) {
   const titleLabels = g.titleLabel && n > 1 ? labels.map(g.titleLabel) : labels;
   const items = titleItems(titleLabels, { dropEvent: !!eventPart });
 
+  if (g.owCodes) {
+    const facts = [
+      eventLong && (eventCount > 1
+        ? `EVENTS: ${eventLong} - each code is from one of these events.`
+        : `EVENT: ${eventLong} - ${n === 1 ? "the code is" : "every code in this bundle is"} from this event.`),
+      useByText && (near ? "REDEEM BY " : "VALID UNTIL ") + useByText,
+    ].filter(Boolean);
+    return {
+      title: buildTitle(display, items, eventPart, n),
+      ...require("./owBundle").copy({ labels, display, facts, eventShort, useByText, one: n === 1 }),
+    };
+  }
   return {
     title: buildTitle(display, items, eventPart, n),
     description: buildDescription({ display, labels, guide: g, redeemBy, validUntil, eventLong, eventCount }),
@@ -411,6 +423,7 @@ function fitTitle(title, max) {
 // lines while they fit. Plain lines from games.js, so nothing new to guard.
 function marketInstruction(guide, max) {
   const g = guide || {};
+  if (g.owCodes && max >= 500) return require("./owBundle").INSTRUCTION;
   const how = Array.isArray(g.howTo) ? g.howTo : [];
   const good = Array.isArray(g.goodToKnow) ? g.goodToKnow : [];
   const lines = ["HOW TO REDEEM", ...how];

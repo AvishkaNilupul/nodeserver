@@ -1069,6 +1069,8 @@ async function buildBulkFarmCoverImage(game, days, opts) {
 }
 
 module.exports = {
+  loadImage,
+  writeCoverFile,
   buildSetGridImage,
   buildPromoCoverImage,
   buildBulkCoverImage,

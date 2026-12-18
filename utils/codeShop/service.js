@@ -751,6 +751,7 @@ function createService(overrides = {}) {
       if (!started || gen !== generation) return false;
       try {
         schedule();
+        if (o.monitorReceipts) require("./receiptWatch").start();
         return true;
       } catch (err) {
         console.error("[code-shop] not started: " + errText(err));
@@ -765,6 +766,7 @@ function createService(overrides = {}) {
 
   // Clears the timers; a tick already running finishes on its own.
   function stop() {
+    if (o.monitorReceipts) require("./receiptWatch").stop();
     started = false;
     generation += 1;
     startJob = null;
@@ -798,7 +800,7 @@ module.exports = { createService, STEPS };
 Object.defineProperty(module.exports, "service", {
   enumerable: true,
   get() {
-    if (!singleton) singleton = createService();
+    if (!singleton) singleton = createService({ monitorReceipts: true });
     return singleton;
   },
 });
