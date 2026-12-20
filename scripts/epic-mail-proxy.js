@@ -3,10 +3,8 @@
 // Cloud deployment uses the central private pool files and a loopback bearer API.
 // Legacy Mac deployments may still use a reverse SSH tunnel.
 //
-// Self-contained on purpose: no npm packages (Node's own fetch), so a copy can
-// run from ~/epic-mail-proxy/ and keeps working whatever branch the project
-// checkout is on. The two data files it reads are found through env, falling
-// back to the project's scripts/ folder:
+// Shared Graph/IMAP reader dependencies are installed in the cloud runtime.
+// The two private data files are found through env:
 //   EPIC_MAIL_PROXY_OUTLOOKS  scripts/outlooks.txt   — email : password : refresh_token : client_id
 //   EPIC_MAIL_PROXY_USAGE     scripts/mail-usage.json — which inboxes other sites use
 //   EPIC_MAIL_PROXY_TOKEN     bearer token prod sends (required)
@@ -29,6 +27,7 @@
 const fs = require("fs");
 const path = require("path");
 const http = require("http");
+const { reader: mailboxReader } = require("../utils/outlookMailbox");
 
 const PORT = Number(process.env.EPIC_MAIL_PROXY_PORT || 4123);
 const TOKEN = process.env.EPIC_MAIL_PROXY_TOKEN || "";
@@ -304,13 +303,11 @@ async function handle(req, res) {
     if (!Number.isFinite(Date.parse(sinceIso))) return send(res, 400, { ok: false, error: "bad sinceIso" });
     const top = Math.min(50, Math.max(1, Number(body.top) || 20));
     try {
-      const token = await accessTokenFor(acct);
-      const messages = await listMessages({
-        accessToken: token,
-        sinceIso: new Date(sinceIso).toISOString(),
-        top,
-        allowed: senderCheck(kind),
-      });
+      const result = await mailboxReader.read(acct, async () => listMessages({
+        accessToken: await accessTokenFor(acct),
+        sinceIso: new Date(sinceIso).toISOString(), top, allowed: senderCheck(kind),
+      }), { sinceIso: new Date(sinceIso).toISOString(), top, allowed: senderCheck(kind) });
+      const messages = result.via === "imap" ? result.messages.map(shape) : result.messages;
       return send(res, 200, { ok: true, inboxAddress: acct.email, messages });
     } catch (err) {
       if (err && err.status === 401) tokenCache.delete(acct.email);
@@ -324,8 +321,11 @@ async function handle(req, res) {
     const kind = kindOf(body);
     if (kind === "steam" && !usedForSteam(acct.email)) return send(res, 403, { ok: false, error: "not a steam inbox" });
     try {
-      const token = await accessTokenFor(acct);
-      const message = await fetchOneMessage({ accessToken: token, id: String(body.id || ""), allowed: senderCheck(kind) });
+      const id = String(body.id || "");
+      const result = await mailboxReader.read(acct, async () => [await fetchOneMessage({
+        accessToken: await accessTokenFor(acct), id, allowed: senderCheck(kind),
+      })], { id, top: 1, allowed: senderCheck(kind) });
+      const message = result.via === "imap" ? shape(result.messages[0]) : result.messages[0];
       return send(res, 200, { ok: true, message });
     } catch (err) {
       if (err && err.code === "not_found") return send(res, 404, { ok: false, code: "not_found", error: "not found" });

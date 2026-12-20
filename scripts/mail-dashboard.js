@@ -18,6 +18,7 @@ const axios = require("axios");
 const { PublicClientApplication } = require("@azure/msal-node");
 
 const { findEpicOtp } = require("../utils/epicMailOtp");
+const { reader: mailboxReader } = require("../utils/outlookMailbox");
 
 const PORT = Number(process.env.PORT || 3999);
 const OUT_FILE = process.env.OUTLOOK_ACCOUNTS_FILE || path.resolve(__dirname, "outlooks.txt");
@@ -635,8 +636,8 @@ app.post("/api/accounts/:email/check", async (req, res) => {
   const acct = findAccount(req.params.email);
   if (!acct) return res.status(404).json({ ok: false, error: "unknown account" });
   try {
-    const token = await mintAccessToken(acct);
-    res.json({ ok: true, tokenLen: token.length });
+    const result = await mailboxReader.read(acct, async () => { await mintAccessToken(acct); return []; }, { checkOnly: true });
+    res.json({ ok: true, via: result.via });
   } catch (err) {
     res.json({ ok: false, error: err.errorMessage || err.message || String(err) });
   }
@@ -647,8 +648,8 @@ app.post("/api/accounts/:email/read", async (req, res) => {
   if (!acct) return res.status(404).json({ ok: false, error: "unknown account" });
   const top = Math.min(50, Math.max(1, Number(req.query.top) || 10));
   try {
-    const token = await mintAccessToken(acct);
-    const raw = await listMessages(token, top);
+    const result = await mailboxReader.read(acct, async () => listMessages(await mintAccessToken(acct), top), { top });
+    const raw = result.messages;
     // Add extracted codes + flatten body.content into a plain body field so
     // the frontend doesn't have to know Graph's shape.
     const messages = raw.map((m) => {
@@ -664,7 +665,7 @@ app.post("/api/accounts/:email/read", async (req, res) => {
         codes: extractCodes(`${m.subject || ""}\n${body}`),
       };
     });
-    res.json({ ok: true, via: "graph", messages });
+    res.json({ ok: true, via: result.via, messages });
   } catch (err) {
     const detail =
       err.response?.data?.error?.message ||

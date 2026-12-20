@@ -4,6 +4,10 @@ The cloud runtime is the single writer for registration reservations. Epic, Stea
 
 Runtime layout: `scripts/mail-dashboard.js`, `scripts/epic-mail-proxy.js`, `utils/epicMailOtp.js`, `utils/epicLocalProxy.js`, the dependencies in this directory's package.json, and ecosystem.config.cjs. Set OUTLOOK_RUNTIME_ROOT when using a location other than the ecosystem default. Install dependencies in the runtime root. Run the ecosystem with PM2 and save its process list.
 
+Both readers also require `utils/outlookMailbox.js` and the locked `imapflow` / `mailparser` dependencies. Graph remains the first backend. A Graph consent-scope mismatch can fall back to the original OAuth grant (refresh request without `scope`) and direct Microsoft IMAP. This does not request additional consent or use the vendor's mailbox service. The API reports `via: "imap"` for these reads and keeps the existing message shape, including decoded text and receipt times. IMAP opens INBOX read-only, fetches with BODY.PEEK, bounds connections/time/message size, and leaves flags unchanged. Buyer reads retain sender/cutoff/Steam-custody checks; IMAP message IDs bind to the mailbox UIDVALIDITY.
+
+An imported inbox becomes available to connected signup tools through the cloud API automatically. It is not a SOOP account: the local creator must still register, email-verify and capture the account before the existing farm-import bridge can assign it. Never add raw email rows to the SOOP account collection.
+
 Private files, mode 0600 inside a mode 0700 runtime directory:
 
 - data/outlooks.txt: existing vendor/harvester account format.
