@@ -6,14 +6,14 @@ const account = {email:'fixture@outlook.com',clientId:'fixture-client',refreshTo
 const mismatch = async () => { throw Error('AADSTS70000: unauthorized scope'); };
 const receipt = new Date('2026-12-20T06:00:00Z');
 const source = Buffer.from('From: =?UTF-8?B?U09PUA==?= <notice@sooplive.com>\r\nSubject: =?UTF-8?B?VmVyaWZ5?=\r\nDate: Mon, 1 Jan 2001 00:00:00 +0000\r\nMIME-Version: 1.0\r\nContent-Type: text/html; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n<p>Verification code: <b>829341</b></p><a href="https://sooplive.com/verify?id=fixture">Verify</a>');
-function setup({headers, tokenScope='https://outlook.office.com/IMAP.AccessAsUser.All', ...options}={}) {
+function setup({headers, messageSource=source, tokenScope='https://outlook.office.com/IMAP.AccessAsUser.All', ...options}={}) {
   const calls = [], clients = [];
   class Client extends EventEmitter {
     constructor(config){ super();this.config=config;clients.push(this); }
     async connect(){calls.push('connect');}
     async mailboxOpen(name, opts){calls.push({name,...opts});return {exists:3,uidValidity:47n};}
     async *fetch(range,query,opts){calls.push({range,query,opts});for(const h of headers||[{uid:9,size:source.length,flags:new Set(),internalDate:receipt,envelope:{from:[{address:'notice@sooplive.com'}]}}])yield h;}
-    async fetchOne(uid,query,opts){calls.push({uid,query,opts});return {source};}
+    async fetchOne(uid,query,opts){calls.push({uid,query,opts});return {source:messageSource};}
     close(){calls.push('close');}
   }
   const requests=[];
@@ -77,4 +77,25 @@ test('buyer HTTP routes keep bearer auth, Steam custody, cutoff and SOOP sender 
  let r=await post('/list',{sinceIso:'2026-12-01T00:00:00Z'});assert.deepEqual((await r.json()).messages,[]);assert.equal(s.calls.filter(c=>c.uid).length,0);
  r=await post('/message',{id:'imap:47:9'});assert.equal(r.status,404);assert.equal(s.calls.filter(c=>c.uid).length,0);
  r=await post('/list',{sinceIso:'invalid'});assert.equal(r.status,400);
+});
+
+
+test('multipart plain text cannot discard an HTML-only verification button',async()=>{
+ const url='https://entryweb.sooplive.com/web.php?szMethodName=EMAIL_SHORT_URL&hash=fixture';
+ const mime=Buffer.from([
+  'From: SOOP <no_reply@sooplive.com>', 'Subject: Email Verification Required',
+  'MIME-Version: 1.0', 'Content-Type: multipart/alternative; boundary="fixture-boundary"', '',
+  '--fixture-boundary', 'Content-Type: text/plain; charset=utf-8', '',
+  'Your registration is almost complete. Click Verify Email in the HTML message.',
+  '--fixture-boundary', 'Content-Type: text/html; charset=utf-8', '',
+  '<p>Complete registration</p><a HREF="'+url.replace('&','&amp;')+'">Verify Email</a>',
+  '<a href="javascript:alert(1)">Ignore</a><a href="https://user:pass@example.test/">Ignore</a>',
+  '--fixture-boundary--', ''
+ ].join('\r\n'));
+ const s=setup({messageSource:mime});const {messages}=await s.reader.read(account,mismatch);
+ assert.match(messages[0].body.content,/Click Verify Email/);
+ assert.ok(messages[0].body.content.includes(url));
+ assert.ok(!messages[0].body.content.includes('javascript:'));
+ assert.ok(!messages[0].body.content.includes('user:pass'));
+ assert.equal(messages[0].body.contentType,'text');
 });

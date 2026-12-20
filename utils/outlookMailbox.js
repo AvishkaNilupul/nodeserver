@@ -13,6 +13,24 @@ function scopeMismatch(error) {
   return /AADSTS70000/.test(String(error?.errorMessage || error?.message || ""));
 }
 
+// Multipart mail can contain a text part that omits the HTML action link.
+// Keep plain-text API output, but retain HTTP(S) anchor destinations as text.
+function messageText(parsed) {
+  const text = parsed.text || "";
+  const links = new Set();
+  const html = typeof parsed.html === "string" ? parsed.html : "";
+  for (const match of html.matchAll(/\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/gi)) {
+    const raw = (match[1] ?? match[2] ?? match[3]).replace(/&(?:amp|quot|apos|#(\d+)|#x([a-f0-9]+));/gi, (entity, dec, hex) => {
+      if (dec || hex) { const code = parseInt(dec || hex, dec ? 10 : 16); return code <= 0x10ffff ? String.fromCodePoint(code) : entity; }
+      return ({"&amp;":"&", "&quot;":'"', "&apos;":"'"})[entity.toLowerCase()];
+    });
+    let url; try { url = new URL(raw); } catch { continue; }
+    if (!["https:", "http:"].includes(url.protocol) || url.username || url.password) continue;
+    if (!text.includes(url.href)) links.add(url.href);
+  }
+  return links.size ? text + "\n\n" + [...links].join("\n") : text;
+}
+
 function createReader({ Client = ImapFlow, parse = simpleParser, request = fetch, timeoutMs = 20000 } = {}) {
   const cache = new Map();
   let active = 0;
@@ -93,7 +111,7 @@ function createReader({ Client = ImapFlow, parse = simpleParser, request = fetch
         const parsed = await parse(message.source, { skipHtmlToText: false, skipTextToHtml: true, skipImageLinks: true, maxHtmlLengthToParse: 2 * 1024 * 1024 });
         const from = parsed.from?.value?.[0];
         if (options.allowed && !options.allowed(from?.address || "")) continue;
-        const text = parsed.text || "";
+        const text = messageText(parsed);
         out.push({
           id: `imap:${validity}:${header.uid}`,
           subject: parsed.subject || "(no subject)",
