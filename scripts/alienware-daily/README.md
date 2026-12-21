@@ -1,9 +1,9 @@
 # Alienware daily login worker
 
 A standalone Python 3 worker for an existing personal Alienware Arena account.
-It visits Control Center at 01:00 UTC daily and retries failures after one hour.
-On its first start it visits immediately. PM2 can keep it running on a Termux
-phone independently of the development computer.
+It visits Control Center at 01:00 UTC daily and retries failures or unfinished
+daily time/Twitch caps after one hour. On its first start it visits immediately.
+PM2 keeps it running on a Termux phone independently of other computers.
 
 The worker accepts a Cookie-Editor JSON export through `--import-cookies` and
 keeps only `PHPSESSID`, scoped to HTTPS on `www.alienwarearena.com`. Its private
@@ -34,6 +34,32 @@ HTTP 200. Failures retain the last successful timestamp and retry hourly; the
 worker does not renew credentials by signing in. No browser is needed during
 normal operation. Inspect `state.json` and `pm2 logs alienware-daily` for status.
 
+The worker maintains the site's ordinary time-on-site connection at its actual
+one-minute cadence, for up to 30 minutes, and checks the server-provided counter.
+It stops when the daily cap is met and skips this work if already capped. No
+elapsed-time claims are submitted or timers accelerated. A successful heartbeat
+response alone is not proof of newly credited ARP.
+
+Optional Twitch playback uses `twitch_playback.py`, the official Termux `ffmpeg`
+package, and `yt-dlp` (live-tested version `2026.12.12`). Install these on the phone:
+
+```sh
+pkg install ffmpeg
+python -m pip install yt-dlp==2026.12.12
+```
+
+Privately configure `twitch.json` with `login` and the matching existing website
+session `token`. The account must already be linked to Alienware and have granted
+the Arena Rewards Tracker its normal permissions. The worker validates that
+identity, selects live channels advertised by Control Center, gets Twitch-issued
+extension credentials, and decodes the lowest available video quality at actual
+playback speed. Only after decoded frames advance does it make the official
+widget request, at one-minute intervals. It stops at the daily cap, a stall, or
+the playback budget. Each channel attempt is bounded to one hour, with at most
+three advertised channels attempted. No chat messages or invented watch-time
+values are sent. Partial earning is reported and retried hourly. A `running`
+state covers the bounded session and is resumed after a worker restart.
+
 `history.jsonl` keeps each check, balance change, lifetime ARP earned since the
 tracking baseline, login ARP and quest/game ARP recorded for that UTC day. Net
 balance changes can include spending; lifetime changes measure earned ARP.
@@ -49,21 +75,29 @@ are reported as requiring attention; it never manufactures game results. The
 currently displayed quests can already be complete, so that live state alone
 does not prove a future simple quest will be credited.
 
-The optional `telegram-monitor.cjs` runs on the existing application server. It
-reads only `alienware-daily/state.json` over the phone's existing management SSH
-connection every five minutes, and sends reports through that server's existing
-Telegram recipients and retry transport. No bot token goes to the phone. Set
-`ALIENWARE_ACCOUNT`, `ALIENWARE_APP_ROOT`, and optionally
-`ALIENWARE_SSH_CONFIG`, `ALIENWARE_PHONE_HOST`, `ALIENWARE_MONITOR_DIRECTORY` in
-private service configuration. It sends each successful check once, alerts on a
-failed/overdue visit or three failed phone reads, repeats unresolved alerts
-after six hours, and reports recovery. Delivery stamps advance only after
-Telegram confirms delivery. The first report establishes the live baseline.
+`phone_reporter.py` sends reports directly from the phone. Put the existing
+Telegram bot `token` and recipient `chatIds` array in private `telegram.json`
+(mode 0600), in the same private directory. It reports balances and each ARP
+source, unfinished quests, visit failures and recovery. Delivery stamps advance
+only after every configured recipient has a confirmed Telegram delivery;
+unsent reports are retried every five minutes. Reports are deduplicated and
+unresolved alerts repeat after six hours. A phone-local reporter cannot report
+the entire phone losing power or network access until it reconnects.
+
+```sh
+pm2 start phone_reporter.py --name alienware-arp-reporter --interpreter python -- --account YOUR_USERNAME
+pm2 save
+```
+
+The earlier `telegram-monitor.cjs` server implementation is retained for
+reference/rollback. It is not needed in the phone-only setup; disable any
+previous server monitor when switching to the phone reporter to avoid duplicates.
 
 ```sh
 python -m unittest discover -s scripts/alienware-daily -p 'test_*.py'
 node --test scripts/alienware-daily/test_telegram_monitor.cjs
 ```
 
-To remove the job, delete only `alienware-daily` from PM2 and save the remaining
-process list. Keep other phone jobs and recovery configuration intact.
+To remove this integration, delete only `alienware-daily` and
+`alienware-arp-reporter` from PM2 and save the remaining process list. Keep
+other phone jobs and recovery configuration intact.

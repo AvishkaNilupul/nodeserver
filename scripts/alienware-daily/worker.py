@@ -67,7 +67,7 @@ def save_jar(jar, path):
 
 
 def js_value(html, name):
-    match = re.search(r"\bvar\s+" + re.escape(name) + r"\s*=\s*([^;]+);", html)
+    match = re.search(r"\b(?:var|let|const)\s+" + re.escape(name) + r"\s*=\s*([^;]+);", html)
     if not match:
         raise VisitError("account_page_changed")
     try:
@@ -98,6 +98,20 @@ def parse_account(html, expected):
             raise VisitError("account_page_changed")
     if not values["loginId"] or not values["streakDay"] or not values["calendarDay"]:
         raise VisitError("login_not_registered")
+    try:
+        daily = js_value(html, "dailyArpData")
+    except VisitError:
+        daily = None
+    if isinstance(daily, dict):
+        for key in ("timeOnSiteArp", "timeOnSiteCap"):
+            if type(daily.get(key)) is int and daily[key] >= 0:
+                values[key] = daily[key]
+        twitch = daily.get("twitchData", {})
+        if isinstance(twitch, dict) and type(twitch.get("totalPoints")) is int:
+            values["twitchArp"] = twitch["totalPoints"] + twitch.get("bonusPoints", 0)
+            values["twitchMinutes"] = twitch.get("timeWatched")
+            values["twitchUnderCap"] = twitch.get("underCap")
+            values["twitchUpdatedAt"] = twitch.get("updatedAt")
     return values
 
 
@@ -249,6 +263,80 @@ def next_daily(now):
     return candidate if candidate > now else candidate + timedelta(days=1)
 
 
+def time_on_site(opener, html, account, *, budget_seconds=1800, pause=time.sleep, clock=time.monotonic):
+    before = parse_account(html, account)
+    earned, cap = before.get("timeOnSiteArp"), before.get("timeOnSiteCap")
+    if earned is None or cap is None:
+        return html, {"status": "unavailable"}
+    if earned >= cap:
+        return html, {"status": "already_capped", "arp": earned, "cap": cap, "creditedDuringRun": 0}
+    started = clock()
+    initial = earned
+    polls = 0
+    status = "budget_reached"
+    while clock() - started < budget_seconds:
+        request = Request(ORIGIN + "/tos/track", method="POST",
+                          data=json.dumps({"url": ORIGIN + "/control-center"}).encode(),
+                          headers={"Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+                                   "X-Requested-With": "XMLHttpRequest", "Origin": ORIGIN,
+                                   "Referer": ORIGIN + "/control-center"})
+        try:
+            with opener.open(request, timeout=25) as response:
+                result = json.loads(response.read(10000))
+            if result.get("success") is not True:
+                status = "heartbeat_rejected"
+                break
+            polls += 1
+            # Keep the same real one-minute cadence as the site's client.
+            # Never submit a claimed duration or accelerate elapsed time.
+            pause(min(60, max(0, budget_seconds - (clock() - started))))
+            html = request_html(opener, "/control-center")
+            snapshot = parse_account(html, account)
+            earned, cap = snapshot.get("timeOnSiteArp", earned), snapshot.get("timeOnSiteCap", cap)
+            if earned >= cap:
+                status = "cap_verified"
+                break
+        except Exception:
+            status = "request_failed"
+            break
+    return html, {"status": status, "arp": earned, "cap": cap,
+                  "creditedDuringRun": earned - initial, "polls": polls,
+                  "elapsedSeconds": int(clock() - started)}
+
+
+def eligible_twitch_channels(html):
+    start = html.find('id="control-center__twitch-arp"')
+    if start < 0:
+        return []
+    end = html.find("Time on Site", start)
+    section = html[start:end if end >= 0 else len(html)]
+    return list(dict.fromkeys(re.findall(r'href="https://(?:www\.)?twitch\.tv/([a-zA-Z0-9_]{1,50})"', section)))
+
+
+def watch_twitch(directory, opener, html, account):
+    if not (directory / "twitch.json").exists():
+        return html, {"status": "not_configured"}
+    snapshot = parse_account(html, account)
+    if snapshot.get("twitchUnderCap") is False:
+        return html, {"status": "already_capped", "creditedDuringRun": 0}
+    channels = eligible_twitch_channels(html)
+    if not channels:
+        return html, {"status": "no_live_channels"}
+    from twitch_playback import watch, PlaybackError
+    def read_status():
+        return parse_account(request_html(opener, "/control-center"), account)
+    def progress(value):
+        print(json.dumps({"source": "phone_twitch_playback", **value}), flush=True)
+    last_error = "playback_unavailable"
+    for channel in channels[:3]:
+        try:
+            result = watch(directory, channel, 3600, read_status, progress)
+            return request_html(opener, "/control-center"), result
+        except Exception as error:
+            last_error = str(error) if isinstance(error, PlaybackError) else "playback_transport_failed"
+    return request_html(opener, "/control-center"), {"status": "failed", "error": last_error}
+
+
 def visit(directory, account):
     jar_path = directory / "cookies.txt"
     if not jar_path.exists():
@@ -259,8 +347,12 @@ def visit(directory, account):
     try:
         account_html = request_html(opener, "/control-center")
         result = parse_account(account_html, account)
+        account_html, time_result = time_on_site(opener, account_html, account)
         account_html, quests = complete_simple_quests(opener, account_html, account)
+        account_html, twitch_result = watch_twitch(directory, opener, account_html, account)
         result = parse_account(account_html, account)
+        result["timeOnSite"] = time_result
+        result["twitchPlayback"] = twitch_result
         result["dailyQuests"] = quests
         # Reuse the browser's ordinary read-only ARP log, scoped to this UTC day.
         today = datetime.now(UTC).date()
@@ -288,12 +380,19 @@ def run_once(directory, account):
     now = datetime.now(UTC)
     state_path = directory / "state.json"
     previous = json.loads(state_path.read_text()) if state_path.exists() else {}
+    private_json(state_path, {**previous, "account": account, "status": "running", "checkedAt": now.isoformat(),
+                             "nextAttemptAt": (now + timedelta(hours=4)).isoformat()})
     try:
         result = visit(directory, account)
+        completed = datetime.now(UTC)
         baseline_balance = previous.get("baselineRedeemableArp", previous.get("redeemableArp", result["redeemableArp"]))
         baseline_lifetime = previous.get("baselineLifetimeArp", previous.get("lifetimeArp", result["lifetimeArp"]))
-        state = {"checkedAt": now.isoformat(), "lastSuccessAt": now.isoformat(),
-                 "nextAttemptAt": next_daily(now).isoformat(), **result,
+        pending = ((type(result.get("timeOnSiteArp")) is int and type(result.get("timeOnSiteCap")) is int
+                    and result["timeOnSiteArp"] < result["timeOnSiteCap"])
+                   or ((directory / "twitch.json").exists() and result.get("twitchUnderCap") is True))
+        state = {"checkedAt": completed.isoformat(), "lastSuccessAt": completed.isoformat(),
+                 "startedAt": now.isoformat(),
+                 "nextAttemptAt": (completed + timedelta(hours=1) if pending else next_daily(completed)).isoformat(), **result,
                  "trackingStartedAt": previous.get("trackingStartedAt", previous.get("lastSuccessAt", now.isoformat())),
                  "baselineRedeemableArp": baseline_balance, "baselineLifetimeArp": baseline_lifetime,
                  "balanceChange": result["redeemableArp"] - previous["redeemableArp"] if "redeemableArp" in previous else None,
@@ -334,10 +433,14 @@ def main():
             import_cookies(args.import_cookies, args.directory / "cookies.txt")
         if args.once:
             parser.exit(1 if run_once(args.directory, args.account)["status"] == "failed" else 0)
+        recovering = True
         while True:
             state_path = args.directory / "state.json"
             state = json.loads(state_path.read_text()) if state_path.exists() else {}
             due = datetime.fromisoformat(state["nextAttemptAt"]) if state.get("nextAttemptAt") else datetime.now(UTC)
+            if recovering and state.get("status") == "running":
+                due = datetime.now(UTC)
+            recovering = False
             if datetime.now(UTC) >= due:
                 run_once(args.directory, args.account)
             time.sleep(60)

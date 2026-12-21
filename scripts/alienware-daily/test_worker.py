@@ -134,6 +134,48 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(worker.parse_quest_arp(html, "2026-12-21"),
                          [{"type": "Game Prize", "arp": 15, "date": "2026-12-21"}])
 
+    def test_daily_source_counters_and_capped_time_skip(self):
+        html = account_page() + 'let dailyArpData = {"timeOnSiteArp":5,"timeOnSiteCap":5,"twitchData":{"totalPoints":8,"bonusPoints":0,"timeWatched":42,"underCap":true}};'
+        state = worker.parse_account(html, "Owner")
+        self.assertEqual((state["timeOnSiteArp"], state["twitchArp"]), (5, 8))
+        with patch.object(worker, "request_html") as request:
+            _, result = worker.time_on_site(None, html, "Owner")
+        request.assert_not_called()
+        self.assertEqual(result["status"], "already_capped")
+
+    def test_time_on_site_waits_real_cadence_and_checks_credit(self):
+        html = account_page() + 'let dailyArpData = {"timeOnSiteArp":0,"timeOnSiteCap":1};'
+        after = html.replace('"timeOnSiteArp":0', '"timeOnSiteArp":1')
+        class Response:
+            def __enter__(self): return self
+            def __exit__(self, *args): pass
+            def read(self, limit): return b'{"success":true}'
+        class Opener:
+            def open(self, request, timeout):
+                self.request = request
+                return Response()
+        opener = Opener()
+        ticks = [0]
+        def pause(seconds): ticks[0] += seconds
+        with patch.object(worker, "request_html", return_value=after):
+            _, result = worker.time_on_site(opener, html, "Owner", pause=pause, clock=lambda: ticks[0])
+        self.assertEqual(ticks[0], 60)
+        self.assertEqual(opener.request.full_url, worker.ORIGIN + "/tos/track")
+        self.assertEqual(json.loads(opener.request.data), {"url": worker.ORIGIN + "/control-center"})
+        self.assertEqual((result["status"], result["creditedDuringRun"]), ("cap_verified", 1))
+
+    def test_partial_daily_sources_retry_and_publish_running_state(self):
+        with tempfile.TemporaryDirectory() as name:
+            directory = Path(name);(directory/'twitch.json').write_text('{}')
+            def visit(unused, account):
+                self.assertEqual(json.loads((directory/'state.json').read_text())['status'],'running')
+                return {'redeemableArp':100,'lifetimeArp':150,'status':'daily_rewards_recorded',
+                        'rewardLog':[],'questRewardLog':[],'twitchUnderCap':True}
+            with patch.object(worker,'visit',side_effect=visit),patch('builtins.print'):
+                state=worker.run_once(directory,'Owner')
+            delta=datetime.fromisoformat(state['nextAttemptAt'])-datetime.fromisoformat(state['checkedAt'])
+            self.assertEqual(delta.total_seconds(),3600)
+
 
 if __name__ == "__main__":
     unittest.main()

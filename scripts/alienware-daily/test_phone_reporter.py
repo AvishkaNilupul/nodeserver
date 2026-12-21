@@ -1,0 +1,61 @@
+import json
+import unittest
+from unittest.mock import patch
+
+import phone_reporter as reporter
+
+
+class ReporterTests(unittest.TestCase):
+    def setUp(self):
+        self.snapshot = {"account": "Owner", "checkedAt": "2026-12-21T10:00:00Z", "nextAttemptAt": "2026-12-22T01:00:00Z",
+                         "status": "daily_rewards_recorded", "redeemableArp": 100, "lifetimeArp": 150,
+                         "streakDay": 1, "calendarDay": 1, "dailyLoginArp": 2, "dailyQuestArp": 5,
+                         "timeOnSiteArp": 5, "timeOnSiteCap": 5, "twitchArp": 8}
+        self.now = reporter.epoch("2026-12-21T12:00:00Z")
+
+    def test_report_includes_each_source_and_phone_execution(self):
+        text = reporter.report(self.snapshot)
+        self.assertIn("quest/game ARP: 5", text)
+        self.assertIn("Time on site: 5/5; Twitch ARP: 8", text)
+        self.assertIn("run on the phone", text)
+
+    def test_delivery_failure_retries_and_success_deduplicates(self):
+        state = {}
+        reporter.tick(state, self.snapshot, "Owner", lambda text: False, now=self.now)
+        self.assertNotIn("lastReportedCheck", state)
+        messages = []
+        send = lambda text: messages.append(text) or True
+        reporter.tick(state, self.snapshot, "Owner", send, now=self.now)
+        reporter.tick(state, self.snapshot, "Owner", send, now=self.now)
+        self.assertEqual(len(messages), 1)
+
+    def test_failure_and_recovery_are_reported(self):
+        state = {};messages = []
+        send = lambda text: messages.append(text) or True
+        reporter.tick(state, {**self.snapshot, "status": "failed", "error": "session_expired"}, "Owner", send, now=self.now)
+        reporter.tick(state, self.snapshot, "Owner", send, now=self.now)
+        self.assertIn("session_expired", messages[0])
+        self.assertIn("recovered", messages[1])
+
+    def test_wrong_account_alerts_instead_of_reporting_balances(self):
+        messages = []
+        reporter.tick({}, self.snapshot, "Other", lambda text: messages.append(text) or True, now=self.now)
+        self.assertIn("invalid_worker_state", messages[0])
+        self.assertNotIn("Redeemable", messages[0])
+
+    def test_telegram_requires_actual_ok_and_does_not_emit_token_on_errors(self):
+        class Response:
+            def __enter__(self): return self
+            def __exit__(self, *args): pass
+            def read(self, limit): return b'{"ok":true}'
+        self.assertTrue(reporter.send_telegram({"token":"test-token", "chatIds":["test-chat"]}, "test",
+                                             open_url=lambda request, timeout: Response()))
+        with patch("builtins.print") as output:
+            self.assertFalse(reporter.send_telegram({"token":"test-token", "chatIds":["test-chat"]}, "test",
+                                                   open_url=lambda request, timeout: (_ for _ in ()).throw(RuntimeError("test-token")), pause=lambda seconds: None))
+        output.assert_not_called()
+
+    def test_running_worker_does_not_send_a_stale_or_failed_report(self):
+        messages = []
+        reporter.tick({}, {**self.snapshot,"status":"running"}, "Owner", lambda text: messages.append(text) or True, now=self.now)
+        self.assertEqual(messages, [])
