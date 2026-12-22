@@ -19,6 +19,13 @@ class ReporterTests(unittest.TestCase):
         self.assertIn("Time on site: 5/5; Twitch ARP: 8", text)
         self.assertIn("run on the phone", text)
 
+    def test_battle_pass_report_separates_tokens_and_new_arp(self):
+        snapshot = {**self.snapshot, "battlePass": {"status": "claimed_verified", "tokens": 20,
+                    "arpCredited": 25, "claimed": [{"title": "25 ARP"}]}}
+        text = reporter.report(snapshot)
+        self.assertIn("tokens: 20; ARP credited this check: 25", text)
+        self.assertIn("Battle pass rewards: 25 ARP", text)
+
     def test_delivery_failure_retries_and_success_deduplicates(self):
         state = {}
         reporter.tick(state, self.snapshot, "Owner", lambda text: False, now=self.now)

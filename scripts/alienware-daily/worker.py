@@ -10,7 +10,7 @@ import re
 import time
 from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urlencode, urljoin, urlsplit
 from urllib.request import HTTPRedirectHandler, HTTPCookieProcessor, Request, build_opener
 
 ORIGIN = "https://www.alienwarearena.com"
@@ -347,6 +347,97 @@ def watch_twitch(directory, opener, html, account):
     return request_html(opener, "/control-center"), {"status": "failed", "error": last_error}
 
 
+
+class BattlePassPage(HTMLParser):
+    """Read only the site's explicit free reward forms and milestone states."""
+    def __init__(self, html):
+        super().__init__()
+        self.forms = []
+        self.form = None
+        self.markers = {}
+        self.tokens = None
+        self.read_tokens = False
+        self.feed(html)
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag == "div" and "bp-marker" in attrs.get("class", "").split():
+            self.markers[attrs.get("data-milestone-id")] = {
+                "title": attrs.get("title", ""), "state": attrs.get("data-state")}
+        if tag == "strong" and "data-token-count" in attrs:
+            self.read_tokens = True
+        if tag == "form":
+            self.form = {"action": attrs.get("action", ""), "milestone": attrs.get("data-milestone-id"),
+                         "method": attrs.get("method", "").lower(), "fields": {},
+                         "claim": "data-claim-form" in attrs}
+        if tag == "input" and self.form is not None and attrs.get("name"):
+            self.form["fields"][attrs["name"]] = attrs.get("value", "")
+
+    def handle_endtag(self, tag):
+        if tag == "strong":
+            self.read_tokens = False
+        if tag == "form" and self.form is not None:
+            form = self.form
+            self.form = None
+            if (form["claim"] and form["method"] == "post"
+                    and re.fullmatch(r"/battle-pass/claim/\d+", form["action"])
+                    and set(form["fields"]) == {"_csrf_token"} and form["fields"]["_csrf_token"]
+                    and form["milestone"] in self.markers):
+                self.forms.append(form)
+
+    def handle_data(self, data):
+        if self.read_tokens and data.strip().isdigit():
+            self.tokens = int(data.strip())
+
+
+def collect_battle_pass(opener, control_html, account):
+    # No enrollment, spending or new-season decisions in the daily collector.
+    paths = re.findall(r'href=["\'](/control-center/battle-pass/\d+)["\']', control_html)
+    if not paths:
+        return {"status": "not_available", "claimed": []}
+    path = paths[0]
+    claimed = []
+    result = {"status": "checked", "path": path, "claimed": claimed}
+    try:
+        html = request_html(opener, path)
+        before = parse_account(html, account)
+        page = BattlePassPage(html)
+        if "Your Battle Pass Has Started!" not in html:
+            return {**result, "status": "not_started"}
+        attempted = set()
+        for unused in range(20):
+            forms = [f for f in page.forms if f["action"] not in attempted]
+            if not forms:
+                break
+            form = forms[0]
+            attempted.add(form["action"])
+            request = Request(ORIGIN + form["action"], method="POST",
+                              data=urlencode(form["fields"]).encode(),
+                              headers={"User-Agent": "AlienwareDailyVisit/1.0",
+                                       "Content-Type": "application/x-www-form-urlencoded",
+                                       "Origin": ORIGIN, "Referer": ORIGIN + path})
+            with opener.open(request, timeout=25) as response:
+                response.read()
+            html = request_html(opener, path)
+            parse_account(html, account)
+            page = BattlePassPage(html)
+            marker = page.markers.get(form["milestone"], {})
+            if marker.get("state") != "claimed":
+                result["status"] = "claim_unverified"
+                break
+            claimed.append({"milestone": form["milestone"], "title": marker["title"]})
+        else:
+            result["status"] = "claim_limit_reached"
+        after = parse_account(html, account)
+        result.update(tokens=page.tokens, arpCredited=after["redeemableArp"] - before["redeemableArp"])
+        if claimed and result["status"] == "checked":
+            result["status"] = "claimed_verified"
+    except Exception:
+        # Raw errors and parsed forms can contain the session's CSRF token.
+        result["status"] = "unavailable"
+    return result
+
+
 def visit(directory, account):
     jar_path = directory / "cookies.txt"
     if not jar_path.exists():
@@ -360,7 +451,10 @@ def visit(directory, account):
         account_html, time_result = time_on_site(opener, account_html, account)
         account_html, quests = complete_simple_quests(opener, account_html, account)
         account_html, twitch_result = watch_twitch(directory, opener, account_html, account)
+        battle_pass = collect_battle_pass(opener, account_html, account)
+        account_html = request_html(opener, "/control-center")
         result = parse_account(account_html, account)
+        result["battlePass"] = battle_pass
         result["timeOnSite"] = time_result
         result["twitchPlayback"] = twitch_result
         result["dailyQuests"] = quests

@@ -45,6 +45,12 @@ def report(snapshot, recovered=False):
         f"Streak: day {snapshot['streakDay']}/7; calendar: day {snapshot['calendarDay']}",
         f"Daily quests: {len(quests) - len(pending)}/{len(quests)} complete",
     ]
+    battle = snapshot.get("battlePass", {})
+    if battle:
+        lines.append(f"Battle pass: {battle.get('status')}; tokens: {battle.get('tokens', '?')}; "
+                     f"ARP credited this check: {battle.get('arpCredited', 0)}")
+        if battle.get("claimed"):
+            lines.append("Battle pass rewards: " + "; ".join(item['title'] for item in battle["claimed"]))
     if snapshot.get("status") != "daily_rewards_recorded":
         lines.append("Daily login reward credit is not fully verified.")
     if pending:

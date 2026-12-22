@@ -112,3 +112,11 @@ node --test scripts/alienware-daily/test_telegram_monitor.cjs
 To remove this integration, delete only `alienware-daily` and
 `alienware-arp-reporter` from PM2 and save the remaining process list. Keep
 other phone jobs and recovery configuration intact.
+
+An already-started Battle Pass is checked after the daily earning sources. Only
+explicit unlocked free milestone claim forms are submitted; each reward must be
+marked `claimed` by a fresh server page before it is reported. Duplicate desktop
+and mobile forms are deduplicated. The collector never enrolls a new season or
+spends ARP/tokens. Results include token balance, claimed reward names and actual
+ARP balance change, separately from daily login and game rewards, in Telegram.
+Pass enrollment is a one-time setup; a future season must be started separately.
