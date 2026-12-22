@@ -121,3 +121,42 @@ class ReporterTests(unittest.TestCase):
         messages = []
         reporter.tick(state, snapshot, 'Owner', lambda text: messages.append(text) or True, now=self.now)
         self.assertIn("Refresh this account's cookies", messages[0])
+
+
+    def test_phase_stalls_alert_before_the_old_multi_hour_deadline(self):
+        snapshot={**self.snapshot,'status':'running','phase':'reward_actions',
+                  'phaseUpdatedAt':'2026-12-21T11:49:00Z'}
+        messages=[]
+        reporter.tick({},snapshot,'Owner',lambda text:messages.append(text) or True,now=self.now)
+        self.assertIn('worker_phase_stalled',messages[0])
+
+    def test_long_site_cadence_and_current_video_progress_are_not_false_stalls(self):
+        snapshot={**self.snapshot,'status':'running','phase':'site_time',
+                  'phaseUpdatedAt':'2026-12-21T11:30:00Z'}
+        messages=[]
+        send=lambda text:messages.append(text) or True
+        reporter.tick({},snapshot,'Owner',send,now=self.now)
+        snapshot['phase']='twitch'
+        live={'account':'Owner','runCheckedAt':snapshot['checkedAt'],'updatedAt':'2026-12-21T11:59:00Z'}
+        reporter.tick({},snapshot,'Owner',send,now=self.now,playback=live)
+        self.assertEqual(messages,[])
+
+    def test_stale_playback_from_a_finished_phase_does_not_trigger_a_false_alert(self):
+        snapshot={**self.snapshot,'status':'running','phase':'battle_pass',
+                  'phaseUpdatedAt':'2026-12-21T11:59:00Z'}
+        old={'account':'Owner','runCheckedAt':snapshot['checkedAt'],'updatedAt':'2026-12-21T11:00:00Z'}
+        messages=[]
+        reporter.tick({},snapshot,'Owner',lambda text:messages.append(text) or True,now=self.now,playback=old)
+        self.assertEqual(messages,[])
+
+    def test_uncertain_spend_alert_deduplicates_and_recovery_reports(self):
+        snapshot={**self.snapshot,'rewardActions':{'status':'checked','scion':{'status':'needs_review'},
+                  'store':{'totalArpConverted':250}}}
+        messages=[];state={};send=lambda text:messages.append(text) or True
+        reporter.tick(state,snapshot,'Owner',send,now=self.now)
+        reporter.tick(state,snapshot,'Owner',send,now=self.now)
+        self.assertEqual(len(messages),1)
+        self.assertIn('reward_spend_unverified',messages[0])
+        self.assertIn('250 ARP',messages[0])
+        reporter.tick(state,self.snapshot,'Owner',send,now=self.now)
+        self.assertIn('recovered',messages[-1])

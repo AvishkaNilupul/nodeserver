@@ -140,14 +140,26 @@ def run(directory, opener, account, *, now=None):
     try:
         # Reconstruct earned free fragment credit from verified claimed pass
         # milestones, even after a crash between claim and local journal write.
-        pass_html = read(config['passPath'])
-        page = worker.BattlePassPage(pass_html)
-        if config.get('upgradeScion'):
-            free = sum(int(m['title'].split('x')[-1]) for m in page.markers.values()
-                       if m['state'] == 'claimed' and re.fullmatch(r'Fragments x\d+', m['title']))
+        if state.get('upgradeDone'):
+            result['scion'] = {'status': 'upgraded_verified'}
+        elif config.get('upgradeScion'):
+            source_unavailable = False
+            try:
+                pass_html = read(config['passPath'])
+                page = worker.BattlePassPage(pass_html)
+                awards = state.setdefault('freePassAwards', {})
+                for milestone, marker in page.markers.items():
+                    if marker['state'] == 'claimed' and re.fullmatch(r'Fragments x\d+', marker['title']):
+                        awards[milestone] = int(marker['title'].split('x')[-1])
+                save()
+            except Exception:
+                source_unavailable = True
+            free = sum(state.get('freePassAwards', {}).values())
             calendar_html = read('/control-center')
             calendar = worker.parse_account(calendar_html, account)
-            if (calendar['calendarDay'] == 28 and re.search(r'alt=["\']Day 28 reward:\s*5 fragments["\']', calendar_html, re.I)):
+            rewards = worker.CalendarRewards(calendar_html)
+            if (calendar['calendarDay'] == 28 and rewards.kinds.get(28) == 'non_arp'
+                    and rewards.rewards.get(28, '').lower() == '5 fragments'):
                 state.setdefault('freeCalendarAwards', {})[now.strftime('%Y-%m')] = 5
                 save()
             free += sum(state.get('freeCalendarAwards', {}).values())
@@ -169,6 +181,8 @@ def run(directory, opener, account, *, now=None):
                 result['scion'] = {'status': 'upgraded_verified' if state.get('upgradeDone') else 'already_upgraded'}
             elif not pending:
                 result['scion'].update(fragments=inv.fragments, verifiedFreeFragments=free)
+                if source_unavailable and free - state.get('freeFragmentsSpent', 0) < 2:
+                    raise ValueError('free_source_unavailable')
                 if (free - state.get('freeFragmentsSpent', 0) >= 2 and inv.fragments >= 2):
                     if card['id'] != str(config['scionId']) or card['title'] != 'Scion of the Light' or card['cost'] != '2' or card['max'] or 'Scion of the Light' not in inv.equipped:
                         raise ValueError('unexpected_upgrade')
@@ -184,6 +198,10 @@ def run(directory, opener, account, *, now=None):
                         result['scion'] = {'status': 'upgraded_verified', 'fragmentsSpent': 2}
                     else:
                         result['scion'] = {'status': 'needs_review'}
+    except Exception:
+        result['status'] = 'unavailable'
+        result['scion'] = {'status': 'needs_review' if state.get('upgradePending') else 'unavailable'}
+    try:
         if state.get('storeDone'):
             result['store'] = {'status': 'complete', 'tokens': state.get('remainingTokens', 0), 'arpCredited': 0}
         if config.get('redeemTokens') and now >= datetime.fromisoformat(config['storeOpensAt']):
@@ -249,10 +267,7 @@ def run(directory, opener, account, *, now=None):
                 result['store']['status'] = 'converted_verified'
     except Exception:
         result['status'] = 'unavailable'
-        if state.get('upgradePending'):
-            result['scion'] = {'status': 'needs_review'}
-        if state.get('storePending'):
-            result['store'] = {'status': 'needs_review'}
+        result['store'] = {'status': 'needs_review' if state.get('storePending') else 'unavailable'}
     finally:
         result['store']['totalArpConverted'] = state.get('convertedArp', 0)
         state['lastResult'] = result

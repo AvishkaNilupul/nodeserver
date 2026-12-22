@@ -116,6 +116,60 @@ def parse_account(html, expected):
     return values
 
 
+class CalendarRewards(HTMLParser):
+    def __init__(self, html):
+        super().__init__()
+        self.depth = 0
+        self.rewards = {}
+        self.kinds = {}
+        self.feed(html)
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag == "div":
+            if self.depth:
+                self.depth += 1
+            elif re.fullmatch(r"monthly-days-\d+", attrs.get("id", "")):
+                self.depth = 1
+        if self.depth and tag == "img":
+            match = re.fullmatch(r"Day (\d+) reward: (.+)", attrs.get("alt", ""))
+            if match:
+                day, reward = int(match[1]), match[2]
+                self.rewards[day] = reward
+                src = attrs.get("src", "")
+                if re.fullmatch(r"\d+ fragments", reward, re.I) and "calendar_fragment.png" in src:
+                    self.kinds[day] = "non_arp"
+                elif (src.startswith("https://media.alienwarearena.com/") and "ARP" not in reward.upper()
+                      and "{{" not in reward and not re.match(r"^\d+", reward)):
+                    self.kinds[day] = "non_arp"
+                else:
+                    self.kinds[day] = "arp_or_unknown"
+
+    def handle_endtag(self, tag):
+        if tag == "div" and self.depth:
+            self.depth -= 1
+
+
+def login_reward_status(html, snapshot, reward_log):
+    types = {entry["type"] for entry in reward_log}
+    calendar = CalendarRewards(html)
+    reward = calendar.rewards.get(snapshot["calendarDay"])
+    # A fragment or cosmetic calendar day has no Calendar ARP log entry.
+    # The authenticated monthly counter establishes the registered login;
+    # the current native calendar identifies the non-ARP reward explicitly.
+    non_arp = calendar.kinds.get(snapshot["calendarDay"]) == "non_arp"
+    verified = "Streak" in types and ("Calendar" in types or non_arp)
+    return ("daily_rewards_recorded" if verified else "visit_verified_reward_unverified", reward)
+
+
+def publish_phase(directory, account, phase):
+    path = directory / "state.json"
+    state = json.loads(path.read_text())
+    if state.get("account") != account or state.get("status") != "running":
+        raise VisitError("worker_state_mismatch")
+    private_json(path, {**state, "phase": phase, "phaseUpdatedAt": datetime.now(UTC).isoformat()})
+
+
 class LogRows(HTMLParser):
     def __init__(self):
         super().__init__()
@@ -446,19 +500,26 @@ def visit(directory, account):
     jar.load(ignore_discard=True)
     opener = build_opener(SameOriginRedirect(), HTTPCookieProcessor(jar))
     try:
+        publish_phase(directory, account, "login")
         account_html = request_html(opener, "/control-center")
         result = parse_account(account_html, account)
+        publish_phase(directory, account, "site_time")
         account_html, time_result = time_on_site(opener, account_html, account)
+        publish_phase(directory, account, "simple_quests")
         account_html, quests = complete_simple_quests(opener, account_html, account)
+        publish_phase(directory, account, "twitch")
         account_html, twitch_result = watch_twitch(directory, opener, account_html, account)
+        publish_phase(directory, account, "battle_pass")
         battle_pass = collect_battle_pass(opener, account_html, account)
         import reward_actions
+        publish_phase(directory, account, "reward_actions")
         reward_result = reward_actions.run(directory, opener, account)
         account_html = request_html(opener, "/control-center")
         result = parse_account(account_html, account)
         # A Scion upgrade may unlock one more real Twitch point after the first
         # playback run already reached the old cap.
         if reward_result.get("scion", {}).get("status") == "upgraded_verified" and result.get("twitchUnderCap") is True:
+            publish_phase(directory, account, "twitch")
             account_html, twitch_result = watch_twitch(directory, opener, account_html, account)
             result = parse_account(account_html, account)
         result["rewardActions"] = reward_result
@@ -467,6 +528,7 @@ def visit(directory, account):
         result["twitchPlayback"] = twitch_result
         result["dailyQuests"] = quests
         # Reuse the browser's ordinary read-only ARP log, scoped to this UTC day.
+        publish_phase(directory, account, "reward_log")
         today = datetime.now(UTC).date()
         day = today.isoformat()
         tomorrow = (today + timedelta(days=1)).isoformat()
@@ -480,8 +542,7 @@ def visit(directory, account):
             result["questRewardLog"] = parse_quest_arp(log_html, day)
         except Exception:
             result["rewardLogStatus"] = "unavailable"
-        types = {entry["type"] for entry in result["rewardLog"]}
-        result["status"] = "daily_rewards_recorded" if types == {"Calendar", "Streak"} else "visit_verified_reward_unverified"
+        result["status"], result["calendarReward"] = login_reward_status(account_html, result, result["rewardLog"])
         return result
     finally:
         # Preserve ordinary Set-Cookie rotations even when validation fails.
@@ -493,6 +554,7 @@ def run_once(directory, account):
     state_path = directory / "state.json"
     previous = json.loads(state_path.read_text()) if state_path.exists() else {}
     private_json(state_path, {**previous, "account": account, "status": "running", "checkedAt": now.isoformat(),
+                             "phase": "starting", "phaseUpdatedAt": now.isoformat(),
                              "nextAttemptAt": (now + timedelta(hours=4)).isoformat()})
     try:
         result = visit(directory, account)
@@ -501,11 +563,14 @@ def run_once(directory, account):
         baseline_lifetime = previous.get("baselineLifetimeArp", previous.get("lifetimeArp", result["lifetimeArp"]))
         pending = ((type(result.get("timeOnSiteArp")) is int and type(result.get("timeOnSiteCap")) is int
                     and result["timeOnSiteArp"] < result["timeOnSiteCap"])
-                   or ((directory / "twitch.json").exists() and result.get("twitchUnderCap") is True))
+                   or ((directory / "twitch.json").exists() and result.get("twitchUnderCap") is True)
+                   or result.get("rewardActions", {}).get("status") not in (None, "checked", "disabled")
+                   or any(result.get("rewardActions", {}).get(k, {}).get("status") == "needs_review"
+                          for k in ("scion", "store")))
         import reward_actions
         scheduled = reward_actions.next_check(directory, completed + timedelta(hours=1) if pending else next_daily(completed), completed)
         state = {"checkedAt": completed.isoformat(), "lastSuccessAt": completed.isoformat(),
-                 "startedAt": now.isoformat(),
+                 "startedAt": now.isoformat(), "phase": "completed", "phaseUpdatedAt": completed.isoformat(),
                  "nextAttemptAt": scheduled.isoformat(), **result,
                  "trackingStartedAt": previous.get("trackingStartedAt", previous.get("lastSuccessAt", now.isoformat())),
                  "baselineRedeemableArp": baseline_balance, "baselineLifetimeArp": baseline_lifetime,

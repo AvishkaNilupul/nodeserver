@@ -198,7 +198,7 @@ class RewardActionTests(unittest.TestCase):
         def read(opener, path):
             value = original(opener, path)
             if path == '/control-center':
-                value += '<img alt="Day 28 reward: 5 fragments">'
+                value += '<div id="monthly-days-4"><img src="https://media.alienwarearena.com/images/artifacts/calendar_fragment.png" alt="Day 28 reward: 5 fragments"></div>'
             return value
         with patch('worker.request_html', side_effect=read):
             result = actions.run(self.directory, self.site, 'Owner', now=NOW-timedelta(days=1))
@@ -208,6 +208,43 @@ class RewardActionTests(unittest.TestCase):
         self.run_actions()
         deadline=NOW+timedelta(hours=5)
         self.assertEqual(actions.next_check(self.directory, deadline, NOW), deadline)
+
+    def test_missing_scion_source_does_not_block_eligible_store_exchange(self):
+        original=self.site.read
+        def read(opener,path):
+            if path=='/control-center/battle-pass/3':raise TimeoutError('private-error')
+            return original(opener,path)
+        with patch('worker.request_html',side_effect=read):
+            result=actions.run(self.directory,self.site,'Owner',now=NOW)
+        self.assertEqual(result['scion']['status'],'unavailable')
+        self.assertEqual(result['store']['status'],'converted_verified')
+        self.assertEqual(result['store']['totalArpConverted'],250)
+        self.assertNotIn('private-error',json.dumps(result))
+
+    def test_calendar_free_fragments_can_upgrade_when_old_pass_is_unavailable(self):
+        self.site.fragments=5
+        original=self.site.read
+        def read(opener,path):
+            if path=='/control-center/battle-pass/3':raise TimeoutError()
+            value=original(opener,path)
+            if path=='/control-center':
+                value += '<div id="monthly-days-4"><img src="https://media.alienwarearena.com/images/artifacts/calendar_fragment.png" alt="Day 28 reward: 5 fragments"></div>'
+            return value
+        with patch('worker.request_html',side_effect=read):
+            result=actions.run(self.directory,self.site,'Owner',now=NOW-timedelta(days=1))
+        self.assertEqual(result['scion']['status'],'upgraded_verified')
+
+    def test_completed_upgrade_does_not_require_retired_pass_page(self):
+        state={'account':'Owner','upgradeDone':True}
+        (self.directory/'reward-actions-state.json').write_text(json.dumps(state))
+        original=self.site.read
+        def read(opener,path):
+            if path=='/control-center/battle-pass/3':self.fail('Retired pass should not be read')
+            return original(opener,path)
+        with patch('worker.request_html',side_effect=read):
+            result=actions.run(self.directory,self.site,'Owner',now=NOW)
+        self.assertEqual(result['scion']['status'],'upgraded_verified')
+        self.assertEqual(result['store']['status'],'converted_verified')
 
     def test_output_and_journal_do_not_contain_csrf(self):
         result=self.run_actions()

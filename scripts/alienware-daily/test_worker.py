@@ -180,6 +180,41 @@ class WorkerTests(unittest.TestCase):
             delta=datetime.fromisoformat(state['nextAttemptAt'])-datetime.fromisoformat(state['checkedAt'])
             self.assertEqual(delta.total_seconds(),3600)
 
+    def test_native_cosmetic_and_fragment_calendar_rewards_need_no_arp_log_row(self):
+        for reward, src in [("Socks Border", "https://media.alienwarearena.com/media/socks.png"),
+                            ("5 fragments", "https://media.alienwarearena.com/images/artifacts/calendar_fragment.png")]:
+            html = f'<div id="monthly-days-4"><div><img src="{src}" alt="Day 28 reward: {reward}"></div></div>'
+            status, title = worker.login_reward_status(html, {'calendarDay':28}, [{'type':'Streak','arp':5}])
+            self.assertEqual(status, 'daily_rewards_recorded')
+            self.assertEqual(title, reward)
+
+    def test_missing_arp_log_or_placeholder_calendar_does_not_become_success(self):
+        for html, log in [('<div id="monthly-days-4"><img src="/AW-calendar-reward.svg" alt="Day 28 reward: 5 ARP"></div>', [{'type':'Streak','arp':5}]),
+                          ('<img src="https://media.alienwarearena.com/media/a.png" alt="Day 28 reward: Border">',[{'type':'Streak','arp':5}]),
+                          ('<div id="monthly-days-4"><img src="https://media.alienwarearena.com/media/a.png" alt="Day 28 reward: Border"></div>',[])]:
+            status, unused = worker.login_reward_status(html, {'calendarDay':28}, log)
+            self.assertEqual(status, 'visit_verified_reward_unverified')
+
+    def test_phase_publication_preserves_the_playback_run_identifier(self):
+        with tempfile.TemporaryDirectory() as d:
+            directory=Path(d)
+            state={'account':'Owner','status':'running','checkedAt':'2026-12-22T01:00:00+00:00'}
+            worker.private_json(directory/'state.json',state)
+            worker.publish_phase(directory,'Owner','battle_pass')
+            result=json.loads((directory/'state.json').read_text())
+            self.assertEqual(result['checkedAt'],state['checkedAt'])
+            self.assertEqual(result['phase'],'battle_pass')
+            with self.assertRaises(worker.VisitError):worker.publish_phase(directory,'Other','battle_pass')
+
+    def test_reward_action_failure_schedules_an_hourly_retry(self):
+        with tempfile.TemporaryDirectory() as d:
+            result={'redeemableArp':123,'lifetimeArp':456,'status':'daily_rewards_recorded',
+                    'rewardLog':[],'questRewardLog':[],'rewardActions':{'status':'unavailable'}}
+            with patch.object(worker,'visit',return_value=result),patch('builtins.print'):
+                state=worker.run_once(Path(d),'Owner')
+            delta=datetime.fromisoformat(state['nextAttemptAt'])-datetime.fromisoformat(state['checkedAt'])
+            self.assertEqual(delta.total_seconds(),3600)
+
 
 if __name__ == "__main__":
     unittest.main()

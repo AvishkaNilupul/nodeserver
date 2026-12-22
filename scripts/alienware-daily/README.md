@@ -138,3 +138,24 @@ its own configuration. The private write-ahead journal prevents blind duplicate
 spending after uncertain network outcomes; unresolved outcomes are reported on
 Telegram for attention. Current waiting conditions can be live-tested, but actual
 future upgrades and store purchases remain unverified until eligible.
+
+The worker publishes its current phase without changing the playback run ID.
+The reporter detects stalled short phases after 10 minutes, gives native site
+tracking its full 40-minute allowance, and uses actual playback progress during
+Twitch. An uncertain upgrade/exchange raises a deduplicated alert and retains its
+journal; transient action failures are checked again hourly. Scion and store
+checks have independent error boundaries, so an unavailable old pass/inventory
+cannot block an eligible token conversion. Previously verified free fragment
+milestones stay in the private journal for recovery.
+
+Native cosmetic/fragment calendar days are shown separately from ARP. A
+registered login plus its native non-ARP calendar reward and recorded streak is
+valid without a Calendar ARP log row. Missing ARP logs and unknown calendar
+markup are still reported as unverified.
+
+An optional primary-account-only `phone-health.json` enables battery, temperature
+and free-storage alerts. Defaults warn at <=20% battery while unplugged, >=45 C,
+or <1024 MB free. Termux's existing battery-status API is read locally; no system
+settings are changed. Device alerts retry failed deliveries, deduplicate for six
+hours, and send a recovery message once healthy. Missing/corrupt optional health
+configuration cannot break normal ARP reporting.

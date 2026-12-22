@@ -21,6 +21,9 @@ ATTENTION = {
     "wrong_twitch_identity": "The saved Twitch session belongs to a different account. Check its configuration.",
     "twitch_no_credit": "Video played for 15 minutes without new Twitch ARP below the cap. Playback stopped; the phone will retry.",
     "playback_progress_stale": "The phone's playback progress stopped updating for 10 minutes. Check the worker and network.",
+    "worker_phase_stalled": "The phone worker stopped progressing through its current step. Check the process and network.",
+    "reward_spend_unverified": "An upgrade or token exchange has an uncertain result. Its spend is paused to prevent duplicates.",
+    "reward_action_unavailable": "The reward action could not be checked. The phone will retry; its saved spend journal is preserved.",
     "twitch_counter_unavailable": "The Twitch ARP counter is unavailable. Credit cannot be verified.",
 }
 
@@ -45,6 +48,8 @@ def report(snapshot, recovered=False):
         f"Streak: day {snapshot['streakDay']}/7; calendar: day {snapshot['calendarDay']}",
         f"Daily quests: {len(quests) - len(pending)}/{len(quests)} complete",
     ]
+    if snapshot.get("calendarReward"):
+        lines.append("Calendar reward: " + snapshot["calendarReward"])
     battle = snapshot.get("battlePass", {})
     if battle:
         lines.append(f"Battle pass: {battle.get('status')}; tokens: {battle.get('tokens', '?')}; "
@@ -106,6 +111,13 @@ def send_telegram(config, text, *, open_url=urlopen, pause=time.sleep):
 
 
 def running_health(snapshot, playback, account, now):
+    phase = snapshot.get("phase")
+    if phase:
+        age = now - epoch(snapshot.get("phaseUpdatedAt", snapshot["checkedAt"]))
+        if phase != "twitch":
+            return "worker_phase_stalled" if age > (2400 if phase == "site_time" else 600) else None
+        if (not playback or playback.get("account") != account or playback.get("runCheckedAt") != snapshot["checkedAt"]):
+            return "worker_phase_stalled" if age > 600 else None
     # Ignore a previous run's progress, including another account's file.
     if not playback or playback.get("account") != account or playback.get("runCheckedAt") != snapshot["checkedAt"]:
         return None
@@ -136,11 +148,19 @@ def tick(state, snapshot, account, send, *, now=None, playback=None):
         else:
             code = snapshot.get("twitchPlayback", {}).get("error")
             failure = code if code in ATTENTION else None
+            actions = snapshot.get("rewardActions", {})
+            if not failure and any(actions.get(k, {}).get("status") == "needs_review" for k in ("scion", "store")):
+                failure = "reward_spend_unverified"
+            if not failure and actions.get("status") not in (None, "checked", "disabled"):
+                failure = "reward_action_unavailable"
     except Exception:
         failure = "missing_or_invalid_worker_state"
     if failure:
         if not state.get("failureAlerted") or state.get("failureCode") != failure or now - state.get("lastFailureSent", 0) >= 6 * HOUR:
             detail = ATTENTION.get(failure, "The phone will retry. Interactive sign-in may be needed.")
+            converted = snapshot.get("rewardActions", {}).get("store", {}).get("totalArpConverted", 0)
+            if converted:
+                detail += f"\nVerified token conversions so far: {converted} ARP."
             if send(f"Alienware ARP needs attention — {account}\n{failure}\n{detail}"):
                 state.update(failureAlerted=True, failureCode=failure, lastFailureSent=now)
     elif state.get("lastReportedCheck") != snapshot["checkedAt"] or state.get("failureAlerted"):
@@ -178,6 +198,10 @@ def main():
                 except Exception:
                     playback = None
                 tick(state, snapshot, args.account, lambda text: send_telegram(config, text), playback=playback)
+                health_path = directory / "phone-health.json"
+                if health_path.exists():
+                    import phone_health
+                    phone_health.check(health_path, state, lambda text: send_telegram(config, text))
                 private_json(state_path, state)
                 if json.dumps(state, sort_keys=True) != before:
                     print(json.dumps({"at": datetime.now(timezone.utc).isoformat(), "phoneReportStateUpdated": True,
