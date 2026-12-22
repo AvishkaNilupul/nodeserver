@@ -71,6 +71,9 @@ function snapshot(market, order, listing, recovered) {
     market === "playerauctions" && /^\$[0-9]+(?:\.\d{1,2})?$/.test(order.price)
       ? Number(order.price.slice(1))
       : null;
+  // A public Eldorado UUID has three consecutive four-character groups.
+  // Validate identifiers separately so free-text code redaction cannot mask it.
+  const offerId = String(order.offerId || (!recovered && listing.externalId) || "");
   const fields = {
     title: plain(title || (!recovered && listing.title), 240),
     description: plain(originalText || (!recovered && listing.description)),
@@ -80,7 +83,7 @@ function snapshot(market, order, listing, recovered) {
         ? "Unavailable at recovery"
         : "Seller listing at delivery",
     image: typeof image === "string" && /^[\w.-]+$/.test(image) ? image : "",
-    offerId: plain(String(order.offerId || (!recovered && listing.externalId) || ""), 90),
+    offerId: key(market, offerId) ? offerId : "",
     ordered: Number.isInteger(order.purchaseQuantity) ? order.purchaseQuantity : null,
     total: total?.currency === "USD" && Number.isFinite(total.amount) ? total.amount : usd,
     orderedAt: date(order.createdDate),

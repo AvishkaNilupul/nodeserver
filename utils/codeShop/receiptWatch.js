@@ -96,6 +96,15 @@ async function syncCases(db, mp, market, now = new Date()) {
       const detail = await mp.eldRequest("GET", "/api/orders/me/" + orderId);
       if (detail?.id !== orderId || !detail.latestDispute) throw Error("Missing dispute details");
       d = eldCase(detail, now);
+      // Paid-order captures precede the platform's delivery log. Keep any
+      // later confirmation separate from the original terms and fingerprint.
+      const confirmed = date(detail.stateLogs?.find((entry) => entry.state === "Delivered")?.createdDate);
+      if (confirmed && !receipt.marketplaceDelivery && !receipt.terms.marketplaceDelivery) {
+        await store.updateOne(
+          { _id: id, marketplaceDelivery: null },
+          { $set: { marketplaceDelivery: confirmed } },
+        );
+      }
     } else {
       const detail = await mp.playerauctionsDisputeInfo(o.disputeId);
       if (String(detail?.order?.orderID) !== orderId || String(detail.disputeID) !== String(o.disputeId))

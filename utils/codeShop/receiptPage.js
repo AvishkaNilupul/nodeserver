@@ -77,7 +77,9 @@ function report(r, standalone = false) {
         ["Order placed", when(t.orderedAt)],
         ["Payment recorded", when(t.paidAt)],
         ["Seller delivery", when(r.deliveredAt)],
-        ...(t.marketplaceDelivery ? [["Marketplace marked delivered", when(t.marketplaceDelivery)]] : []),
+        ...(t.marketplaceDelivery || r.marketplaceDelivery
+          ? [["Marketplace marked delivered", when(t.marketplaceDelivery || r.marketplaceDelivery)]]
+          : []),
         ...(r.quantity > 1 ? r.deliveryTimes.map((d, i) => ["Unit record " + (i + 1), when(d)]) : []),
         ...(t.total != null ? [["Order total", "$" + t.total.toFixed(2) + " USD"]] : []),
         ...(t.ordered ? [["Units ordered", t.ordered]] : []),

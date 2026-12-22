@@ -1,6 +1,9 @@
 // Code shop — cover image of a product (docs/code-shop/03-MARKETS.md, cover.js).
 //
-// Reuses the promo cover generator (utils/setImage.buildPromoCoverImage) with
+// New offers use the marketplace layout in listingCover. A render failure or
+// unsupported product falls back to the existing Overwatch or promo cover.
+//
+// The promo cover generator (utils/setImage.buildPromoCoverImage) works with
 // the product's reward images as tiles, in slot order. That generator reads a
 // tile only from an https URL or a path under public/, and it CYCLES through
 // whatever it loaded, so every tile position gets an explicit image here: a
@@ -84,22 +87,34 @@ function createCover(deps = {}) {
   // image (a cover of nothing but fillers says nothing about the product), and
   // when the cover title or service text is empty: the generator would put its
   // farming-service default on a code bundle's picture.
-  async function build(product) {
+  async function build(product, { marketplace } = {}) {
     const p = product || {};
     const slots = Array.isArray(p.slots) ? p.slots : [];
     const texts = p.texts || {};
     if (isBlank(texts.coverTitle)) throw new Error("the cover title is empty: " + COVER_FALLBACK);
     if (isBlank(texts.coverServiceText)) throw new Error("the cover service text is empty: " + COVER_FALLBACK);
     const n = slots.length;
-    const { cols, rows } = gridFor(n);
-    const total = cols * rows;
     const current = await require("./tiktok").images(deps, slots);
-    const images = slots.slice(0, MAX_TILES).map((s) => tileRef(current.get(s.slotKey) || (/:tiktok-/.test(s.slotKey) ? "" : s.image)));
+    const refs = slots.map((s) => tileRef(current.get(s.slotKey) || (/:tiktok-/.test(s.slotKey) ? "" : s.image)));
+    if (marketplace && refs.some(Boolean)) {
+      try {
+        const render = deps.buildCodeCover || require("../listingCover").buildCodeCover;
+        const file = await render(p, refs, { marketplace, setImage: setImage(), sharp: sharp() });
+        if (file) return file;
+      } catch {
+        // Renderer errors can contain private source URLs.
+        console.warn("[code-shop] cover render failed, using the previous layout");
+      }
+    }
+
+    const images = refs.slice(0, MAX_TILES);
     if (!images.some(Boolean)) throw new Error("no item images for the cover");
 
     if (String(p.gameNo) === "12") {
       return require("./owCover").build(p, images, setImage(), sharp());
     }
+    const { cols, rows } = gridFor(n);
+    const total = cols * rows;
     let filler = null;
     try {
       if (images.length < total || images.some((x) => !x)) {

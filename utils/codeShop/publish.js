@@ -642,9 +642,17 @@ function createPublisher(deps = {}) {
 
     const enabled = cfg.markets || {};
     const results = [];
-    // One cover per call, shared by the markets, deleted in `finally`.
-    let coverJob = null;
-    const coverPath = () => coverJob || (coverJob = Promise.resolve().then(() => cover().build(product)));
+    // Scheduled approvals and missing-market publishes use market layouts.
+    // Manual Publish, Approve and Resume share one lazy build as before.
+    const coverFiles = new Set();
+    let manualCover;
+    const coverPath = async (marketplace) => {
+      const file = actor === "auto"
+        ? await cover().build(product, { marketplace })
+        : await (manualCover ||= Promise.resolve().then(() => cover().build(product)));
+      if (file) coverFiles.add(file);
+      return file;
+    };
     try {
       const only = Array.isArray(markets) ? new Set(markets.map(str)) : null;
       const named = [...new Set((Array.isArray(product.markets) ? product.markets : []).map(str))].filter((m) => !only || only.has(m));
@@ -658,7 +666,7 @@ function createPublisher(deps = {}) {
           r = { market, ok: false, skipped: "switched off in the code shop settings" };
         } else {
           try {
-            r = await publishOne(product, market, coverPath, cfg);
+            r = await publishOne(product, market, () => coverPath(market), cfg);
           } catch (err) {
             r = { market, ok: false, error: errText(err) };
           }
@@ -667,10 +675,7 @@ function createPublisher(deps = {}) {
         await reportMarket(product, r, actor);
       }
     } finally {
-      if (coverJob) {
-        const file = await coverJob.catch(() => null);
-        if (file) await fsp.unlink(file).catch(() => {});
-      }
+      for (const file of coverFiles) await fsp.unlink(file).catch(() => {});
     }
 
     const lastError = results
