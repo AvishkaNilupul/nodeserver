@@ -267,6 +267,21 @@ class RewardActionTests(unittest.TestCase):
         self.assertEqual(self.site.requests,[])
         self.assertTrue(json.loads((self.directory/'reward-actions-state.json').read_text())['storeClosed'])
 
+    def test_free_fragments_from_a_future_active_pass_can_upgrade_scion(self):
+        self.site.fragments=5
+        original=self.site.read
+        def read(opener,path):
+            if path=='/control-center/battle-pass/4':
+                return self.site.account()+'<div class="bp-marker" data-milestone-id="88" data-state="claimed" title="Fragments x5"></div>'
+            value=original(opener,path)
+            if path=='/control-center':value += '<a href="/control-center/battle-pass/4">New Pass</a>'
+            return value
+        with patch('worker.request_html',side_effect=read):
+            result=actions.run(self.directory,self.site,'Owner',now=NOW-timedelta(days=1))
+        self.assertEqual(result['scion']['status'],'upgraded_verified')
+        state=json.loads((self.directory/'reward-actions-state.json').read_text())
+        self.assertEqual(state['freePassAwards'],{'/control-center/battle-pass/4#88':5})
+
     def test_output_and_journal_do_not_contain_csrf(self):
         result=self.run_actions()
         self.assertNotIn('private-test-only',json.dumps(result))

@@ -143,20 +143,27 @@ def run(directory, opener, account, *, now=None):
         if state.get('upgradeDone'):
             result['scion'] = {'status': 'upgraded_verified'}
         elif config.get('upgradeScion'):
-            source_unavailable = False
-            try:
-                pass_html = read(config['passPath'])
-                page = worker.BattlePassPage(pass_html)
-                awards = state.setdefault('freePassAwards', {})
-                for milestone, marker in page.markers.items():
-                    if marker['state'] == 'claimed' and re.fullmatch(r'Fragments x\d+', marker['title']):
-                        awards[milestone] = int(marker['title'].split('x')[-1])
-                save()
-            except Exception:
-                source_unavailable = True
-            free = sum(state.get('freePassAwards', {}).values())
             calendar_html = read('/control-center')
             calendar = worker.parse_account(calendar_html, account)
+            active_paths = re.findall(r'href=["\'](/control-center/battle-pass/\d+)["\']', calendar_html)
+            source_paths = list(dict.fromkeys(active_paths[:1] + [config['passPath']]))
+            old_awards = state.get('freePassAwards', {})
+            awards = {key if '#' in key else config['passPath'] + '#' + key: value
+                      for key, value in old_awards.items()}
+            state['freePassAwards'] = awards
+            source_unavailable = True
+            for source_path in source_paths:
+                try:
+                    pass_html = read(source_path)
+                    page = worker.BattlePassPage(pass_html)
+                    for milestone, marker in page.markers.items():
+                        if marker['state'] == 'claimed' and re.fullmatch(r'Fragments x\d+', marker['title']):
+                            awards[source_path + '#' + milestone] = int(marker['title'].split('x')[-1])
+                    source_unavailable = False
+                    save()
+                except Exception:
+                    continue
+            free = sum(awards.values())
             rewards = worker.CalendarRewards(calendar_html)
             if (calendar['calendarDay'] == 28 and rewards.kinds.get(28) == 'non_arp'
                     and rewards.rewards.get(28, '').lower() == '5 fragments'):
