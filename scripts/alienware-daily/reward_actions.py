@@ -163,6 +163,13 @@ def run(directory, opener, account, *, now=None):
                 state.setdefault('freeCalendarAwards', {})[now.strftime('%Y-%m')] = 5
                 save()
             free += sum(state.get('freeCalendarAwards', {}).values())
+            birthday_path = directory / 'bonus-actions-state.json'
+            if birthday_path.exists():
+                birthday_state = json.loads(birthday_path.read_text())
+                if birthday_state.get('account') != account:
+                    raise ValueError('birthday_account_mismatch')
+                free += sum(g.get('fragmentsCredited', 0) for g in birthday_state.get('gifts', {}).values()
+                            if g.get('status') == 'claimed_verified')
             inventory_path = '/member/' + account + '/artifacts'
             inv = Inventory(read(inventory_path))
             if inv.fragments is None or len(inv.scions) != 1:
@@ -204,10 +211,19 @@ def run(directory, opener, account, *, now=None):
     try:
         if state.get('storeDone'):
             result['store'] = {'status': 'complete', 'tokens': state.get('remainingTokens', 0), 'arpCredited': 0}
-        if config.get('redeemTokens') and now >= datetime.fromisoformat(config['storeOpensAt']):
+        if state.get('storeClosed'):
+            result['store'] = {'status': 'season_closed', 'arpCredited': 0}
+        if config.get('redeemTokens') and not state.get('storeClosed') and now >= datetime.fromisoformat(config['storeOpensAt']):
             # Ensure this remains the approved pass, rather than another season.
             html = read('/battle-store')
             if config['storeLabel'] not in html:
+                active_html = read('/control-center')
+                active_paths = re.findall(r'href=["\'](/control-center/battle-pass/\d+)["\']', active_html)
+                if active_paths and config['passPath'] not in active_paths and not state.get('storePending'):
+                    state.update(storeClosed=True, storeDone=True)
+                    save()
+                    result['store'] = {'status': 'season_closed', 'arpCredited': 0}
+                    return result
                 raise ValueError('store_season_changed')
             store = Store(html, now)
             if store.tokens is not None and store.tokens > state.get('remainingTokens', 0):

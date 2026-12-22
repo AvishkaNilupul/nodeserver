@@ -160,3 +160,15 @@ class ReporterTests(unittest.TestCase):
         self.assertIn('250 ARP',messages[0])
         reporter.tick(state,self.snapshot,'Owner',send,now=self.now)
         self.assertIn('recovered',messages[-1])
+
+
+    def test_bonus_claims_report_actual_credit_and_unverified_states_alert(self):
+        snapshot={**self.snapshot,'bonusActions':{'enrollment':{'status':'started_verified'},
+                  'birthday':{'status':'claimed_verified','arpCredited':50,'fragmentsCredited':5}}}
+        text=reporter.report(snapshot)
+        self.assertIn('Free pass enrollment: started_verified',text)
+        self.assertIn('Birthday gift: claimed_verified; ARP credited: 50; fragments: 5',text)
+        snapshot['bonusActions']['birthday']['status']='credit_unverified'
+        messages=[]
+        reporter.tick({},snapshot,'Owner',lambda text:messages.append(text) or True,now=self.now)
+        self.assertIn('bonus_action_unverified',messages[0])

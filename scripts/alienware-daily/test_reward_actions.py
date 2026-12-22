@@ -246,6 +246,27 @@ class RewardActionTests(unittest.TestCase):
         self.assertEqual(result['scion']['status'],'upgraded_verified')
         self.assertEqual(result['store']['status'],'converted_verified')
 
+    def test_verified_birthday_fragments_can_fund_the_single_scion_upgrade(self):
+        self.site.fragments=5
+        data={'account':'Owner','gifts':{'77':{'status':'claimed_verified','arpCredited':50,'fragmentsCredited':5}}}
+        (self.directory/'bonus-actions-state.json').write_text(json.dumps(data))
+        result=self.run_actions(NOW-timedelta(days=1))
+        self.assertEqual(result['scion']['status'],'upgraded_verified')
+        self.assertEqual(self.site.fragments,3)
+
+    def test_new_season_retires_old_spending_policy_without_spending_new_tokens(self):
+        original=self.site.read
+        def read(opener,path):
+            value=original(opener,path)
+            if path=='/battle-store':value=value.replace('Devolver - Season of Peace','Next Season')
+            if path=='/control-center':value += '<a href="/control-center/battle-pass/4">New Pass</a>'
+            return value
+        with patch('worker.request_html',side_effect=read):
+            result=actions.run(self.directory,self.site,'Owner',now=NOW)
+        self.assertEqual(result['store']['status'],'season_closed')
+        self.assertEqual(self.site.requests,[])
+        self.assertTrue(json.loads((self.directory/'reward-actions-state.json').read_text())['storeClosed'])
+
     def test_output_and_journal_do_not_contain_csrf(self):
         result=self.run_actions()
         self.assertNotIn('private-test-only',json.dumps(result))

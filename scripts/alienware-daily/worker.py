@@ -503,6 +503,13 @@ def visit(directory, account):
         publish_phase(directory, account, "login")
         account_html = request_html(opener, "/control-center")
         result = parse_account(account_html, account)
+        import bonus_actions
+        bonus = bonus_actions.BonusActions(directory, opener, account)
+        publish_phase(directory, account, "pass_enrollment")
+        enrollment = bonus.enroll(account_html)
+        publish_phase(directory, account, "birthday")
+        birthday = bonus.birthday(account_html)
+        account_html = request_html(opener, "/control-center")
         publish_phase(directory, account, "site_time")
         account_html, time_result = time_on_site(opener, account_html, account)
         publish_phase(directory, account, "simple_quests")
@@ -522,6 +529,7 @@ def visit(directory, account):
             publish_phase(directory, account, "twitch")
             account_html, twitch_result = watch_twitch(directory, opener, account_html, account)
             result = parse_account(account_html, account)
+        result["bonusActions"] = {"enrollment": enrollment, "birthday": birthday}
         result["rewardActions"] = reward_result
         result["battlePass"] = battle_pass
         result["timeOnSite"] = time_result
@@ -566,7 +574,10 @@ def run_once(directory, account):
                    or ((directory / "twitch.json").exists() and result.get("twitchUnderCap") is True)
                    or result.get("rewardActions", {}).get("status") not in (None, "checked", "disabled")
                    or any(result.get("rewardActions", {}).get(k, {}).get("status") == "needs_review"
-                          for k in ("scion", "store")))
+                          for k in ("scion", "store"))
+                   or any(result.get("bonusActions", {}).get(k, {}).get("status") in
+                          ("unavailable", "credit_unverified", "enrollment_unverified", "requires_interaction", "requires_verification")
+                          for k in ("enrollment", "birthday")))
         import reward_actions
         scheduled = reward_actions.next_check(directory, completed + timedelta(hours=1) if pending else next_daily(completed), completed)
         state = {"checkedAt": completed.isoformat(), "lastSuccessAt": completed.isoformat(),

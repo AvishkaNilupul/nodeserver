@@ -116,10 +116,10 @@ other phone jobs and recovery configuration intact.
 An already-started Battle Pass is checked after the daily earning sources. Only
 explicit unlocked free milestone claim forms are submitted; each reward must be
 marked `claimed` by a fresh server page before it is reported. Duplicate desktop
-and mobile forms are deduplicated. The collector never enrolls a new season or
-spends ARP/tokens. Results include token balance, claimed reward names and actual
+and mobile forms are deduplicated. The milestone collector never enrolls a new season or
+spends ARP/tokens. Optional free enrollment is handled separately below. Results include token balance, claimed reward names and actual
 ARP balance change, separately from daily login and game rewards, in Telegram.
-Pass enrollment is a one-time setup; a future season must be started separately.
+The optional bonus policy can start future free seasons before the daily earning sources run.
 
 Optional private `reward-actions.json` enables the owner's one-time upgrade and
 current-season exchange policy. It binds the account, owned Scion instance ID,
@@ -159,3 +159,22 @@ or <1024 MB free. Termux's existing battery-status API is read locally; no syste
 settings are changed. Device alerts retry failed deliveries, deduplicate for six
 hours, and send a recovery message once healthy. Missing/corrupt optional health
 configuration cannot break normal ARP reporting.
+
+
+Private `bonus-actions.json` binds `account`, `autoStartFreePass` and
+`claimBirthdayGift`. Free enrollment discovers the current Control Center pass
+link and submits only its exact native start form with a hidden CSRF field and
+an explicit free-pass disclosure. Paid, extra-consent and changed forms require
+attention. Enrollment runs before the daily quests/Twitch sources; a fresh
+started banner verifies completion. It does not alter the separately approved
+current-season token-spending policy.
+
+Birthday claiming reads only the account's native birthday_gift notifications.
+It never reads or changes the birthday setting, guesses notification IDs, or
+marks unrelated messages seen. The native endpoint returns awarded,
+already_awarded or expired. A journal plus confirmed +50 ARP/+5 fragments
+prevents duplicate credit after a lost response; verification gates pause the
+claim. Verified birthday fragments are eligible for the existing one-time Scion
+upgrade. Both bonus results appear in Telegram, with uncertain outcomes alerted.
+Actual future eligibility and future-season page compatibility remain dependent
+on the site's normal flows; current already-active passes need no new request.

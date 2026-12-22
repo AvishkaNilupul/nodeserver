@@ -21,6 +21,7 @@ ATTENTION = {
     "wrong_twitch_identity": "The saved Twitch session belongs to a different account. Check its configuration.",
     "twitch_no_credit": "Video played for 15 minutes without new Twitch ARP below the cap. Playback stopped; the phone will retry.",
     "playback_progress_stale": "The phone's playback progress stopped updating for 10 minutes. Check the worker and network.",
+    "bonus_action_unverified": "A birthday claim or free pass enrollment needs verification. Check its reported status; no dates or access settings were changed.",
     "worker_phase_stalled": "The phone worker stopped progressing through its current step. Check the process and network.",
     "reward_spend_unverified": "An upgrade or token exchange has an uncertain result. Its spend is paused to prevent duplicates.",
     "reward_action_unavailable": "The reward action could not be checked. The phone will retry; its saved spend journal is preserved.",
@@ -56,6 +57,12 @@ def report(snapshot, recovered=False):
                      f"ARP credited this check: {battle.get('arpCredited', 0)}")
         if battle.get("claimed"):
             lines.append("Battle pass rewards: " + "; ".join(item['title'] for item in battle["claimed"]))
+    bonus = snapshot.get("bonusActions", {})
+    if bonus:
+        enrollment = bonus.get("enrollment", {})
+        birthday = bonus.get("birthday", {})
+        lines.append(f"Free pass enrollment: {enrollment.get('status', '?')}")
+        lines.append(f"Birthday gift: {birthday.get('status', '?')}; ARP credited: {birthday.get('arpCredited', 0)}; fragments: {birthday.get('fragmentsCredited', 0)}")
     actions = snapshot.get("rewardActions", {})
     if actions and actions.get("status") != "disabled":
         scion = actions.get("scion", {})
@@ -153,6 +160,10 @@ def tick(state, snapshot, account, send, *, now=None, playback=None):
                 failure = "reward_spend_unverified"
             if not failure and actions.get("status") not in (None, "checked", "disabled"):
                 failure = "reward_action_unavailable"
+            if not failure and any(snapshot.get("bonusActions", {}).get(k, {}).get("status") in
+                                   ("unavailable", "credit_unverified", "enrollment_unverified", "requires_interaction", "requires_verification")
+                                   for k in ("enrollment", "birthday")):
+                failure = "bonus_action_unverified"
     except Exception:
         failure = "missing_or_invalid_worker_state"
     if failure:
