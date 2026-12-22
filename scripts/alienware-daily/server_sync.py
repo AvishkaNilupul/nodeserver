@@ -2,6 +2,7 @@
 import hashlib
 from html.parser import HTMLParser
 import json
+import re
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
 from urllib.request import Request, HTTPRedirectHandler, build_opener
@@ -41,9 +42,13 @@ class EmailInput(HTMLParser):
         super().__init__(); self.email = None; self.feed(html)
     def handle_starttag(self, tag, attrs):
         a=dict(attrs)
-        if tag=='input' and ('email' in a.get('name','').lower() or a.get('type')=='email'):
+        # Arena shows the current email in an unnamed disabled text input.
+        # Pending change-email fields are not the account's current address.
+        current_text = not a.get('name') and 'disabled' in a and a.get('type')=='text'
+        email_field = ('email' in a.get('name','').lower() or a.get('type')=='email') and not a.get('name','').startswith('change_email[')
+        if tag=='input' and (current_text or email_field):
             value=a.get('value','')
-            if '@' in value and len(value)<=254:
+            if re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+',value) and len(value)<=254:
                 self.email=value
 
 

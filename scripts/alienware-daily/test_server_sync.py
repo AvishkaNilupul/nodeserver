@@ -28,6 +28,13 @@ class ServerSyncTests(unittest.TestCase):
 
     def tearDown(self):self.temp.cleanup()
 
+    def test_current_email_uses_native_disabled_field_not_pending_change(self):
+        html='''<input type="text" disabled="disabled" value="current@example.test">
+        <input name="change_email[pendingEmail][first]" type="email" value="pending@example.test">
+        <input id="current_address" type="text" disabled value="Street address">
+        <input type="password" value="private-password">'''
+        self.assertEqual(sync.EmailInput(html).email,'current@example.test')
+
     def test_publish_omits_auth_sessions_and_uses_scoped_header(self):
         seen=[]
         def open_url(req,timeout):
