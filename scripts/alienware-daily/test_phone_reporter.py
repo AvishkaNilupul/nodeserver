@@ -26,6 +26,15 @@ class ReporterTests(unittest.TestCase):
         self.assertIn("tokens: 20; ARP credited this check: 25", text)
         self.assertIn("Battle pass rewards: 25 ARP", text)
 
+    def test_reward_actions_report_waiting_success_and_attention(self):
+        for status in ['waiting_free_fragments', 'upgraded_verified', 'needs_review']:
+            snapshot = {**self.snapshot, 'rewardActions': {'status': 'checked',
+                        'scion': {'status': status}, 'store': {'status': 'converted_verified', 'arpCredited': 250}}}
+            text = reporter.report(snapshot)
+            self.assertIn('Scion auto-upgrade: ' + status, text)
+            self.assertIn('ARP credited: 250', text)
+            if status == 'needs_review': self.assertIn('needs attention', text)
+
     def test_delivery_failure_retries_and_success_deduplicates(self):
         state = {}
         reporter.tick(state, self.snapshot, "Owner", lambda text: False, now=self.now)

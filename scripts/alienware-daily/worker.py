@@ -452,8 +452,16 @@ def visit(directory, account):
         account_html, quests = complete_simple_quests(opener, account_html, account)
         account_html, twitch_result = watch_twitch(directory, opener, account_html, account)
         battle_pass = collect_battle_pass(opener, account_html, account)
+        import reward_actions
+        reward_result = reward_actions.run(directory, opener, account)
         account_html = request_html(opener, "/control-center")
         result = parse_account(account_html, account)
+        # A Scion upgrade may unlock one more real Twitch point after the first
+        # playback run already reached the old cap.
+        if reward_result.get("scion", {}).get("status") == "upgraded_verified" and result.get("twitchUnderCap") is True:
+            account_html, twitch_result = watch_twitch(directory, opener, account_html, account)
+            result = parse_account(account_html, account)
+        result["rewardActions"] = reward_result
         result["battlePass"] = battle_pass
         result["timeOnSite"] = time_result
         result["twitchPlayback"] = twitch_result
@@ -494,9 +502,11 @@ def run_once(directory, account):
         pending = ((type(result.get("timeOnSiteArp")) is int and type(result.get("timeOnSiteCap")) is int
                     and result["timeOnSiteArp"] < result["timeOnSiteCap"])
                    or ((directory / "twitch.json").exists() and result.get("twitchUnderCap") is True))
+        import reward_actions
+        scheduled = reward_actions.next_check(directory, completed + timedelta(hours=1) if pending else next_daily(completed), completed)
         state = {"checkedAt": completed.isoformat(), "lastSuccessAt": completed.isoformat(),
                  "startedAt": now.isoformat(),
-                 "nextAttemptAt": (completed + timedelta(hours=1) if pending else next_daily(completed)).isoformat(), **result,
+                 "nextAttemptAt": scheduled.isoformat(), **result,
                  "trackingStartedAt": previous.get("trackingStartedAt", previous.get("lastSuccessAt", now.isoformat())),
                  "baselineRedeemableArp": baseline_balance, "baselineLifetimeArp": baseline_lifetime,
                  "balanceChange": result["redeemableArp"] - previous["redeemableArp"] if "redeemableArp" in previous else None,

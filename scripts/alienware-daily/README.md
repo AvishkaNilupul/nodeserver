@@ -120,3 +120,21 @@ and mobile forms are deduplicated. The collector never enrolls a new season or
 spends ARP/tokens. Results include token balance, claimed reward names and actual
 ARP balance change, separately from daily login and game rewards, in Telegram.
 Pass enrollment is a one-time setup; a future season must be started separately.
+
+Optional private `reward-actions.json` enables the owner's one-time upgrade and
+current-season exchange policy. It binds the account, owned Scion instance ID,
+pass path, store label and opening time. `upgradeScion` uses at most two fragments
+credited by verified claimed free pass milestones or the server's day-28 free
+fragment calendar reward. It never buys fragments or upgrades another card.
+The owned upgraded card and equipped slot are re-read before reporting success.
+
+`redeemTokens` waits for the approved opening time AND actual enabled purchase
+forms. It considers only the six approved ARP bundle titles at their known token
+prices, maximizes total ARP with each product used at most once, and refreshes
+forms after every purchase. It verifies both token debit and ARP credit. No game,
+cosmetic, cash or ARP purchases are part of this policy. The worker wakes at the
+store opening and retries hourly until conversion completes. A new season needs
+its own configuration. The private write-ahead journal prevents blind duplicate
+spending after uncertain network outcomes; unresolved outcomes are reported on
+Telegram for attention. Current waiting conditions can be live-tested, but actual
+future upgrades and store purchases remain unverified until eligible.

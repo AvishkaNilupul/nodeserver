@@ -51,6 +51,16 @@ def report(snapshot, recovered=False):
                      f"ARP credited this check: {battle.get('arpCredited', 0)}")
         if battle.get("claimed"):
             lines.append("Battle pass rewards: " + "; ".join(item['title'] for item in battle["claimed"]))
+    actions = snapshot.get("rewardActions", {})
+    if actions and actions.get("status") != "disabled":
+        scion = actions.get("scion", {})
+        store = actions.get("store", {})
+        lines.append(f"Scion auto-upgrade: {scion.get('status', '?')}")
+        lines.append(f"Token exchange: {store.get('status', '?')}; ARP credited: {store.get('arpCredited', 0)}; total converted: {store.get('totalArpConverted', 0)}")
+        if store.get("opensAt"):
+            lines.append(f"Token store opens: {store['opensAt']}")
+        if actions.get("status") != "checked" or any(x.get("status") == "needs_review" for x in (scion, store)):
+            lines.append("Reward action needs attention; ambiguous spends will not be repeated.")
     if snapshot.get("status") != "daily_rewards_recorded":
         lines.append("Daily login reward credit is not fully verified.")
     if pending:
