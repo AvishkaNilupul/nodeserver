@@ -59,3 +59,49 @@ class ReporterTests(unittest.TestCase):
         messages = []
         reporter.tick({}, {**self.snapshot,"status":"running"}, "Owner", lambda text: messages.append(text) or True, now=self.now)
         self.assertEqual(messages, [])
+
+    def test_live_fault_alert_deduplicates_and_finished_success_recovers(self):
+        snapshot = {**self.snapshot, 'status': 'running'}
+        live = {'account': 'Owner', 'runCheckedAt': snapshot['checkedAt'],
+                'updatedAt': '2026-12-21T12:00:00Z', 'healthCode': 'twitch_no_credit'}
+        messages = []; state = {}; send = lambda text: messages.append(text) or True
+        reporter.tick(state, snapshot, 'Owner', send, now=self.now, playback=live)
+        reporter.tick(state, snapshot, 'Owner', send, now=self.now, playback=live)
+        self.assertEqual(len(messages), 1)
+        self.assertIn('15 minutes', messages[0])
+        reporter.tick(state, self.snapshot, 'Owner', send, now=self.now)
+        self.assertIn('recovered', messages[-1])
+        self.assertFalse(state['failureAlerted'])
+
+    def test_previous_run_and_wrong_account_progress_do_not_trigger_alert(self):
+        for live in ({'account': 'Other', 'runCheckedAt': self.snapshot['checkedAt']},
+                     {'account': 'Owner', 'runCheckedAt': '2026-12-20T10:00:00Z'}):
+            messages = []
+            reporter.tick({}, {**self.snapshot, 'status': 'running'}, 'Owner',
+                          lambda text: messages.append(text) or True, now=self.now, playback=live)
+            self.assertEqual(messages, [])
+
+    def test_playback_that_stops_publishing_is_reported(self):
+        live = {'account': 'Owner', 'runCheckedAt': self.snapshot['checkedAt'],
+                'updatedAt': '2026-12-21T11:49:00Z'}
+        messages = []
+        reporter.tick({}, {**self.snapshot, 'status': 'running'}, 'Owner',
+                      lambda text: messages.append(text) or True, now=self.now, playback=live)
+        self.assertIn('playback_progress_stale', messages[0])
+
+    def test_completed_playback_session_failure_is_not_a_healthy_balance_report(self):
+        messages = []; state = {}
+        snapshot = {**self.snapshot, 'twitchPlayback': {'status': 'failed', 'error': 'twitch_session_expired_or_rejected'}}
+        reporter.tick(state, snapshot, 'Owner', lambda text: messages.append(text) or True, now=self.now)
+        self.assertTrue(state['failureAlerted'])
+        self.assertIn('Refresh this account', messages[0])
+        self.assertNotIn('Redeemable', messages[0])
+
+    def test_failed_alert_delivery_is_retried(self):
+        state = {}
+        snapshot = {**self.snapshot, 'status': 'failed', 'error': 'session_expired_or_challenge'}
+        reporter.tick(state, snapshot, 'Owner', lambda text: False, now=self.now)
+        self.assertNotIn('failureAlerted', state)
+        messages = []
+        reporter.tick(state, snapshot, 'Owner', lambda text: messages.append(text) or True, now=self.now)
+        self.assertIn("Refresh this account's cookies", messages[0])

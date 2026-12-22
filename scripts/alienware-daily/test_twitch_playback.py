@@ -3,6 +3,7 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
+from urllib.error import HTTPError
 
 import twitch_playback as playback
 import worker
@@ -18,6 +19,62 @@ class FakeProcess:
 
 
 class PlaybackTests(unittest.TestCase):
+    def simulate(self, states, tracker_state="streamer_online", seconds=1800):
+        with tempfile.TemporaryDirectory() as name:
+            directory = Path(name)
+            (directory / 'twitch.json').write_text('{}')
+            clock = [0]
+            def sleep(value): clock[0] += value
+            process = FakeProcess(); events = []; snapshots = iter(states)
+            with patch.object(playback, 'extension_context', return_value=('1', 'test-jwt')), \
+                 patch.object(playback, 'stream_url', return_value=('https://example.test/live', 160)), \
+                 patch.object(playback, 'read_progress', side_effect=lambda path: (clock[0] * 30, clock[0])), \
+                 patch.object(playback, 'tracker_poll', return_value={'state': tracker_state}), \
+                 patch.object(playback.subprocess, 'Popen', return_value=process), \
+                 patch.object(playback.time, 'monotonic', side_effect=lambda: clock[0]), \
+                 patch.object(playback.time, 'sleep', side_effect=sleep):
+                result = playback.watch(directory, 'channel', seconds, lambda: next(snapshots), events.append)
+            self.assertTrue(process.stopped)
+            self.assertFalse(list(directory.glob('*.progress')))
+            return result, events, clock[0]
+
+    def test_no_credit_stops_decoder_after_fifteen_minutes(self):
+        snapshot = {'twitchArp': 0, 'twitchUnderCap': True}
+        result, events, elapsed = self.simulate([snapshot] * 16)
+        self.assertEqual((elapsed, result['status'], result['error']), (900, 'earning_stalled', 'twitch_no_credit'))
+        self.assertEqual(events[-1]['healthCode'], 'twitch_no_credit')
+
+    def test_a_new_point_resets_the_no_credit_window(self):
+        zero = {'twitchArp': 0, 'twitchUnderCap': True}
+        one = {'twitchArp': 1, 'twitchUnderCap': True}
+        result, events, elapsed = self.simulate([zero] * 15 + [one] * 3, seconds=1020)
+        self.assertEqual(result['status'], 'credit_verified')
+        self.assertEqual(events[-1]['lastCreditAgeSeconds'], 120)
+        self.assertIsNone(events[-1]['healthCode'])
+
+    def test_reaching_cap_wins_over_no_credit_timeout(self):
+        zero = {'twitchArp': 0, 'twitchUnderCap': True}
+        result, events, elapsed = self.simulate([zero] * 15 + [{'twitchArp': 0, 'twitchUnderCap': False}])
+        self.assertNotEqual(result['status'], 'earning_stalled')
+        self.assertIsNone(events[-1]['healthCode'])
+
+    def test_daily_counter_reset_starts_a_fresh_grace_period(self):
+        old = {'twitchArp': 14, 'twitchUnderCap': True}
+        new = {'twitchArp': 0, 'twitchUnderCap': True}
+        result, events, elapsed = self.simulate([old] * 15 + [new] * 3, seconds=1020)
+        self.assertNotEqual(result['status'], 'earning_stalled')
+        self.assertEqual(events[-1]['lastCreditAgeSeconds'], 120)
+
+    def test_permission_loss_stops_after_first_real_playback_pulse(self):
+        snapshot = {'twitchArp': 0, 'twitchUnderCap': True}
+        result, events, elapsed = self.simulate([snapshot] * 2, tracker_state='grant_permission')
+        self.assertEqual((elapsed, result['error']), (60, 'tracker_permission_required'))
+
+    def test_expired_twitch_session_is_classified_without_credentials(self):
+        with patch.object(playback, 'urlopen', side_effect=HTTPError('private-token-url', 401, '', {}, None)):
+            with self.assertRaisesRegex(playback.PlaybackError, '^twitch_session_expired_or_rejected$'):
+                playback.extension_context({'token': 'test-token'}, 'channel')
+
     def test_already_capped_skips_token_and_video_requests(self):
         with patch.object(playback, "extension_context") as context:
             result = playback.watch(Path('/unused'), 'channel', 60, lambda: {"twitchUnderCap": False})

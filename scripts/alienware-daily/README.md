@@ -84,6 +84,17 @@ unsent reports are retried every five minutes. Reports are deduplicated and
 unresolved alerts repeat after six hours. A phone-local reporter cannot report
 the entire phone losing power or network access until it reconnects.
 
+The phone publishes private `playback-status.json` on each real video/tracker
+pulse, including the current ARP, watched minutes, channel and update time.
+This is the live view while `state.json` still holds a run's starting balances.
+Reports only use progress from the matching account and run. Missing updates
+for ten minutes trigger an alert while playback is in progress. Permission loss
+stops playback after the next real pulse; fifteen minutes without new ARP below
+the daily cap stops playback and raises an earning alert. New points or a daily
+counter reset restart that grace period. The phone retries incomplete earning
+hourly. Cookie expiry, a rejected Twitch session and permission loss have
+specific Telegram messages; successful subsequent runs report recovery.
+
 ```sh
 pm2 start phone_reporter.py --name alienware-arp-reporter --interpreter python -- --account YOUR_USERNAME
 pm2 save

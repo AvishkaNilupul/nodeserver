@@ -79,7 +79,8 @@ def js_value(html, name):
 def parse_account(html, expected):
     if "We have detected an issue with your network" in html:
         raise VisitError("network_blocked")
-    if not re.search(r"\bvar\s+user_is_logged_in\s*=\s*true\s*;", html):
+    if (re.search(r"<title>\s*Log in to your account\b", html, re.I)
+            or not re.search(r"\bvar\s+user_is_logged_in\s*=\s*true\s*;", html)):
         raise VisitError("session_expired_or_challenge")
     if js_value(html, "user_username") != expected:
         raise VisitError("wrong_account")
@@ -323,17 +324,26 @@ def watch_twitch(directory, opener, html, account):
     if not channels:
         return html, {"status": "no_live_channels"}
     from twitch_playback import watch, PlaybackError
+    run_checked_at = json.loads((directory / "state.json").read_text())["checkedAt"]
     def read_status():
         return parse_account(request_html(opener, "/control-center"), account)
     def progress(value):
+        private_json(directory / "playback-status.json", {
+            "account": account, "runCheckedAt": run_checked_at,
+            "updatedAt": datetime.now(UTC).isoformat(), **value})
         print(json.dumps({"source": "phone_twitch_playback", **value}), flush=True)
+    progress({"phase": "starting"})
     last_error = "playback_unavailable"
     for channel in channels[:3]:
         try:
             result = watch(directory, channel, 3600, read_status, progress)
             return request_html(opener, "/control-center"), result
         except Exception as error:
+            if isinstance(error, VisitError):
+                raise
             last_error = str(error) if isinstance(error, PlaybackError) else "playback_transport_failed"
+            if last_error in ("twitch_session_expired_or_rejected", "wrong_twitch_identity"):
+                break
     return request_html(opener, "/control-center"), {"status": "failed", "error": last_error}
 
 

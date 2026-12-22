@@ -9,8 +9,10 @@ import subprocess
 import tempfile
 import time
 from urllib.request import Request, urlopen
+from urllib.error import HTTPError
 
 EXTENSION = "ehc5ey5g9hoehi8ys54lr6eknomqgr"
+NO_CREDIT_SECONDS = 15 * 60
 
 
 class PlaybackError(Exception):
@@ -26,8 +28,13 @@ class QuietLogger:
 
 def extension_context(config, channel):
     request = Request("https://id.twitch.tv/oauth2/validate", headers={"Authorization": "OAuth " + config["token"]})
-    with urlopen(request, timeout=20) as response:
-        identity = json.load(response)
+    try:
+        with urlopen(request, timeout=20) as response:
+            identity = json.load(response)
+    except HTTPError as error:
+        if error.code in (401, 403):
+            raise PlaybackError("twitch_session_expired_or_rejected") from None
+        raise
     if identity.get("login") != config["login"]:
         raise PlaybackError("wrong_twitch_identity")
     query = "query($channel:String!) { channel(name:$channel) { id selfInstalledExtensions { token { jwt } helixToken { extensionID } } } }"
@@ -93,6 +100,9 @@ def watch(directory, channel, seconds, read_status, progress=lambda value: None)
     pulses = 0
     started = time.monotonic()
     after = initial
+    best_arp = initial.get("twitchArp", 0)
+    last_credit_at = started
+    stopped_reason = None
     refresh_at = started + 14 * 60
     try:
         with os.fdopen(fd, "wb") as output:
@@ -114,16 +124,33 @@ def watch(directory, channel, seconds, read_status, progress=lambda value: None)
                 result = tracker_poll(channel_id, jwt)
                 pulses += 1
                 after = read_status()
+                current_arp = after.get("twitchArp")
+                if type(current_arp) is not int:
+                    raise PlaybackError("twitch_counter_unavailable")
+                # A daily reset lowers the counter; begin a fresh grace period.
+                if current_arp != best_arp:
+                    best_arp = current_arp
+                    last_credit_at = time.monotonic()
+                no_credit_age = int(time.monotonic() - last_credit_at)
+                if after.get("twitchUnderCap") is not False:
+                    if result.get("state") == "grant_permission":
+                        stopped_reason = "tracker_permission_required"
+                    elif no_credit_age >= NO_CREDIT_SECONDS:
+                        stopped_reason = "twitch_no_credit"
                 progress({"elapsedSeconds": int(time.monotonic() - started), "frames": frames,
                           "decodedSeconds": round(decoded, 1), "trackerState": result.get("state"),
                           "trackerKeys": sorted(result.keys()), "twitchArp": after.get("twitchArp"),
-                          "twitchMinutes": after.get("twitchMinutes")})
-                if after.get("twitchUnderCap") is False:
+                          "twitchMinutes": after.get("twitchMinutes"), "channel": channel,
+                          "lastCreditAgeSeconds": no_credit_age,
+                          "healthCode": stopped_reason})
+                if after.get("twitchUnderCap") is False or stopped_reason:
                     break
                 if process.poll() is not None:
                     break
         gained = after.get("twitchArp", 0) - initial.get("twitchArp", 0)
-        return {"status": "credit_verified" if gained > 0 else "playback_verified_credit_unverified",
+        return {"status": "earning_stalled" if stopped_reason else (
+                    "credit_verified" if gained > 0 else "playback_verified_credit_unverified"),
+                "error": stopped_reason,
                 "channel": channel, "height": height, "pulses": pulses, "frames": last_frames,
                 "creditedDuringRun": gained, "before": initial, "after": after}
     finally:

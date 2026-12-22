@@ -36,6 +36,10 @@ class WorkerTests(unittest.TestCase):
         with self.assertRaisesRegex(worker.VisitError, "account_page_changed"):
             worker.parse_account(account_page().replace('var monthly_logins', 'var changed'), "Owner")
 
+    def test_login_page_with_stale_signed_in_globals_is_rejected(self):
+        with self.assertRaisesRegex(worker.VisitError, 'session_expired_or_challenge'):
+            worker.parse_account('<title>Log in to your account | Alienware Arena</title>' + account_page(), 'Owner')
+
     def test_script_values_are_never_evaluated(self):
         with self.assertRaisesRegex(worker.VisitError, "account_page_changed"):
             worker.js_value('var number = process.exit();', "number")
