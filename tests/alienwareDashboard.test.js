@@ -24,7 +24,7 @@ function fakeModel() {
       if (old&&filter.phoneReportedAt&&+new Date(filter.phoneReportedAt)!==+new Date(old.phoneReportedAt))return null;
       const row={...old,...update.$set};rows.set(filter.account,row);return row;
     }),
-    async updateOne(filter,update){const old=rows.get(filter.account);if(!old)return{matchedCount:0};Object.assign(old,update.$set);return{matchedCount:1};}
+    async updateOne(filter,update){const old=rows.get(filter.account);if(!old)return{matchedCount:0};Object.assign(old,update.$set);if(update.$addToSet)old.withheldHashes=[update.$addToSet.withheldHashes];return{matchedCount:1};}
   };
 }
 
@@ -59,7 +59,10 @@ test('HTTP routes enforce publisher scope, superadmin, 2FA and same-origin revea
   const Model=fakeModel(),secret='fixture-publisher-secret-'.repeat(3);
   const app=express();app.use(express.json());
   app.use((req,res,next)=>{if(req.get('x-fixture-role'))req.session={admin:{id:'test',role:req.get('x-fixture-role'),tfa:req.get('x-fixture-2fa')==='yes'}};next();});
-  app.use(createRouter({Model,getConfig:()=>({secret,accounts:['OwnerOne']}),limiter:(_q,_r,n)=>n()}));
+  const service={exclusive:fn=>fn(), modules:{config:{get:async()=>({sources:{},expiryLeadHours:36})}}};
+  const empty={find:()=>({select:()=>({lean:async()=>[]})})};
+  const models={CodeStock:empty,CodeProduct:empty};
+  app.use(createRouter({Model,service,models,getConfig:()=>({secret,accounts:['OwnerOne']}),limiter:(_q,_r,n)=>n()}));
   const server=app.listen(0,'127.0.0.1');await new Promise(resolve=>server.once('listening',resolve));
   const base='http://127.0.0.1:'+server.address().port;
   const request=(path,options={})=>fetch(base+path,options);
@@ -72,6 +75,13 @@ test('HTTP routes enforce publisher scope, superadmin, 2FA and same-origin revea
     const sync=await request('/api/alienware/phone-sync',{method:'POST',headers:{'content-type':'application/json',authorization:'Bearer '+secret},body:JSON.stringify(payload())});
     assert.equal(sync.status,200);assert.equal((await sync.json()).storedKeys,1);
     assert.equal((await request('/api/alienware/accounts',{headers:{authorization:'Bearer '+secret}})).status,401);
+    for (const path of ['/api/alienware/review/123', '/api/alienware/auto-list']) {
+      assert.equal((await request(path,{method:'POST',headers:admin,body:'{}'})).status,403);
+      assert.equal((await request(path,{method:'POST',headers:{...admin,origin:base,'x-fixture-role':'seller'},body:'{}'})).status,403);
+      assert.equal((await request(path,{method:'POST',headers:{...admin,origin:base},body:'{}'})).status,400);
+    }
+    assert.equal((await request('/api/alienware/covers/2176917')).status,401);
+    assert.equal((await request('/api/alienware/covers/unknown',{headers:admin})).status,404);
     const listed=await (await request('/api/alienware/accounts',{headers:admin})).json();
     assert.equal(listed.accounts[0].keys.length,1);assert.equal(JSON.stringify(listed).includes('FAKE-TEST-KEY'),false);
     const route='/api/alienware/accounts/OwnerOne/keys/123/reveal';

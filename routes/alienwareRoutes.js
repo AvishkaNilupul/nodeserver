@@ -3,12 +3,13 @@ const path = require("path");
 const rateLimit = require("express-rate-limit");
 const { requireSuperadmin, enforce2fa } = require("../middleware/auth");
 const Account = require("../models/AlienwareAccount");
-const box = require("../utils/secretBox");
+const { createShop } = require("./alienwareShop");
 const dashboard = require("../utils/alienwareDashboard");
 
 function createRouter(options = {}) {
   const router = express.Router();
   const Model = options.Model || Account;
+  const shop = createShop({ ...options, Model });
   const getConfig = options.getConfig || dashboard.readSyncConfig;
   const guards = options.guards || [requireSuperadmin, enforce2fa];
   const limiter = options.limiter || rateLimit({ windowMs: 60000, max: 12, standardHeaders: true, legacyHeaders: false });
@@ -51,17 +52,29 @@ function createRouter(options = {}) {
     res.sendFile(path.join(__dirname, "../admin-pages/alienware-accounts.html"));
   });
   router.get("/api/alienware/accounts", noCache, ...guards, handle(async (_req, res) => {
-    const rows = await Model.find({}).select("+emailEncrypted -keys.codeEncrypted -keys.codeHash").lean();
-    res.json({ success: true, accounts: rows.map(dashboard.publicAccount), serverTime: new Date().toISOString() });
+    res.json({ success: true, ...await shop.dashboard(), serverTime: new Date().toISOString() });
+  }));
+  router.post("/api/alienware/auto-list", noCache, ...guards, handle(async (req, res) => {
+    if (!dashboard.sameOrigin(req)) return res.status(403).json({ success: false, message: "Same-origin request required" });
+    if (typeof req.body?.enabled !== "boolean") return res.status(400).json({ success: false, message: "Expected enabled flag" });
+    res.json({ success: true, ...await shop.enable(req.body.enabled) });
+  }));
+  router.post("/api/alienware/review/:id", noCache, ...guards, handle(async (req, res) => {
+    if (!dashboard.sameOrigin(req)) return res.status(403).json({ success: false, message: "Same-origin request required" });
+    await shop.review(req.params.id, req.body);
+    res.json({ success: true });
+  }));
+  router.get("/api/alienware/covers/:id", noCache, ...guards, handle(async (req, res) => {
+    const pack = await shop.profile(req.params.id);
+    if (!pack) return res.sendStatus(404);
+    res.type("png").send(await require("../utils/codeShop/packCover").render(pack));
   }));
   router.post("/api/alienware/accounts/:account/keys/:giveawayId/reveal", noCache, ...guards, handle(async (req, res) => {
     if (!dashboard.sameOrigin(req)) return res.status(403).json({ success: false, message: "Same-origin request required" });
     if (!/^[1-9]\d{0,19}$/.test(req.params.giveawayId)) return res.status(400).json({ success: false, message: "Invalid giveaway ID" });
-    const row = await Model.findOne({ account: req.params.account }).select("+keys.codeEncrypted").lean();
-    const key = row?.keys.find(k => k.giveawayId === req.params.giveawayId);
-    const code = key && box.decrypt(key.codeEncrypted);
-    if (!code) return res.status(404).json({ success: false, message: "Saved code is unavailable" });
-    res.json({ success: true, code });
+    const result = await shop.reveal(req.params.account, req.params.giveawayId);
+    if (result.status) return res.status(result.status).json({ success: false, message: result.message });
+    res.json({ success: true, code: result.code });
   }));
   return router;
 }

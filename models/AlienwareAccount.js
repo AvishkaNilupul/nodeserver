@@ -8,6 +8,7 @@ const keySchema = new mongoose.Schema({
   codeHint: String,
   assignedAt: Date,
   firstSavedAt: Date,
+  unusedConfirmedAt: Date,
 }, { _id: false });
 
 const schema = new mongoose.Schema({
@@ -17,6 +18,8 @@ const schema = new mongoose.Schema({
   source: { type: String, default: "phone" },
   snapshot: { type: mongoose.Schema.Types.Mixed, default: {} },
   keys: { type: [keySchema], default: [] },
+  // This is server-owned state. A phone resync must never clear a reveal.
+  withheldHashes: { type: [String], select: false, default: [] },
   phoneReportedAt: Date,
   lastHeartbeatAt: Date,
 }, { timestamps: true });

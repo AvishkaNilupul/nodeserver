@@ -81,7 +81,7 @@ function publicAccount(row) {
   return { account: row.account, email: secretBox.decrypt(row.emailEncrypted), twitchLogin: row.twitchLogin || "",
     phoneReportedAt: row.phoneReportedAt, lastHeartbeatAt: row.lastHeartbeatAt, snapshot,
     keys: (row.keys || []).map(k => ({ giveawayId: k.giveawayId, title: k.title, codeHint: k.codeHint,
-      assignedAt: k.assignedAt, firstSavedAt: k.firstSavedAt,
+      assignedAt: k.assignedAt, firstSavedAt: k.firstSavedAt, unusedConfirmedAt: k.unusedConfirmedAt,
       url: "https://www.alienwarearena.com/ucf/show/" + k.giveawayId, validity: "unverified" })) };
 }
 function mergeAccount(current, input, now = new Date()) {
@@ -90,10 +90,16 @@ function mergeAccount(current, input, now = new Date()) {
   for (const incoming of input.keys) {
     const old = keys.get(incoming.giveawayId);
     const hash = crypto.createHash("sha256").update(incoming.code).digest("hex");
+    // Treat assignment IDs as immutable. Never silently replace a code
+    // behind an existing sale, or repurpose a reviewed campaign's title.
+    if (old && (old.codeHash !== hash || old.title !== incoming.title ||
+        +new Date(old.assignedAt || 0) !== +new Date(incoming.assignedAt || 0))) {
+      fail("Stored giveaway assignment changed. Review before replacing it.", 409);
+    }
     keys.set(incoming.giveawayId, { giveawayId: incoming.giveawayId, title: incoming.title,
       codeEncrypted: old?.codeHash === hash ? old.codeEncrypted : secretBox.encrypt(incoming.code),
       codeHash: hash, codeHint: incoming.code ? "••••••••" : "Empty",
-      assignedAt: incoming.assignedAt, firstSavedAt: old?.firstSavedAt || now });
+      assignedAt: incoming.assignedAt, firstSavedAt: old?.firstSavedAt || now, unusedConfirmedAt: old?.unusedConfirmedAt });
   }
   return { account: input.account, source: "phone", snapshot: input.snapshot,
     emailEncrypted: input.profile.email ? secretBox.encrypt(input.profile.email) : current?.emailEncrypted || "",

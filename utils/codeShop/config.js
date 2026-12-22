@@ -61,6 +61,8 @@ const DEFAULTS = deepFreeze({
   expiryLeadHours: 36,
   markets: { eldorado: true, ggsel: false, playerauctions: false },
   games: {
+    ...Object.fromEntries(Object.values(require("./giveaways").profiles).map(p =>
+      [p.gameNo, { sell: true, marketGame: p.game, displayName: p.game }])),
     "930001": { sell: true, marketGame: "Infinity Nikki", displayName: "Infinity Nikki" },
     "930002": { sell: true, marketGame: "Happy Clinic", displayName: "Happy Clinic" },
     "930003": { sell: true, marketGame: "World of Tanks", displayName: "World of Tanks (EU)" },
@@ -88,7 +90,7 @@ const DEFAULTS = deepFreeze({
     "910005": { sell: false, marketGame: "FC Online", displayName: "FC Online" },
   },
   // Where stored codes are read from. SOOP always; CHZZK can be switched off.
-  sources: { chzzk: true, tiktok: false },
+  sources: { chzzk: true, tiktok: false, alienware: false },
   ready: { graceHours: 4, stallHours: 24, earlyListDays: 7 },
   // minUnitsChzzk: CHZZK groups come from one or two logins (07-CHZZK-SOURCE.md).
   drafts: { minUnits: 3, maxPerGroup: 2, leftovers: true, minUnitsChzzk: 1, minUnitsTiktok: 1 },

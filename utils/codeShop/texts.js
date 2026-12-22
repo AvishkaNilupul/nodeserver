@@ -347,7 +347,10 @@ function buildDescription({ display, labels, guide, redeemBy, validUntil, eventL
 // decides whether the use-by date reads as a warning or a promise.
 // `eventStarts`: one entry per event its codes come from (eventDates.eventStarts:
 // a Date, or null when unknown); no date at all -> no event is named.
-function defaultTexts({ slots, guide, useBy, now, eventStarts } = {}) {
+function defaultTexts({ slots, guide, useBy, now, eventStarts, cfg } = {}) {
+  const packs = require("./giveaways");
+  const pack = slots?.length === 1 && packs.profileForSlot(slots[0], cfg);
+  if (pack) return packs.copy(pack);
   const g = guide || require("./games").GUIDES.default;
   const labels = (Array.isArray(slots) ? slots : []).map((s) => String((s && s.label) || "").trim());
   const n = labels.length;

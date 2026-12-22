@@ -94,6 +94,12 @@ function createCover(deps = {}) {
     if (isBlank(texts.coverTitle)) throw new Error("the cover title is empty: " + COVER_FALLBACK);
     if (isBlank(texts.coverServiceText)) throw new Error("the cover service text is empty: " + COVER_FALLBACK);
     const n = slots.length;
+    const pack = n === 1 && /:arena-/.test(slots[0].slotKey) &&
+      require("./giveaways").profileForSlot(slots[0], await deps.config?.get?.());
+    if (pack) {
+      const png = await require("./packCover").render(pack);
+      return setImage().writeCoverFile(png, "pack-");
+    }
     const current = await require("./tiktok").images(deps, slots);
     const refs = slots.map((s) => tileRef(current.get(s.slotKey) || (/:tiktok-/.test(s.slotKey) ? "" : s.image)));
     if (marketplace && refs.some(Boolean)) {

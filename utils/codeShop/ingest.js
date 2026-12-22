@@ -497,6 +497,10 @@ function createIngest(deps = {}) {
       try { rows.push(...await tiktok.rows(deps)); }
       catch { await note({ level: "warn", kind: "ingest", msg: "TikTok stock was not read; the next cycle will retry" }); }
     }
+    if (sourceConfig.sources?.alienware === true && sourceConfig.expiryGuard === true) {
+      try { rows.push(...await require("./giveaways").rows(deps, sourceConfig.expiryLeadHours)); }
+      catch { await note({ level: "warn", kind: "ingest", msg: "Giveaway inventory could not be read. Retrying next cycle." }); }
+    }
     out.scanned = rows.length;
 
     // Oldest first, so of two rows holding the same code the earlier one is

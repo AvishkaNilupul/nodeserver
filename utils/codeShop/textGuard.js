@@ -129,7 +129,7 @@ function checkBuyerText(texts = {}, { sourceWords } = {}) {
     ...labels.map((l, i) => [`label ${i + 1}`, l]),
   ];
   for (const [name, value] of fields) {
-    if (/tik\s*tok/i.test(value)) problems.push(`${name} names the reward source`);
+    if (/tik\s*tok|alien\s*ware/i.test(value)) problems.push(`${name} names the reward source`);
     const word = findSourceWord(value, re);
     if (word) problems.push(`${name} names where the codes come from: "${word}"`);
     const bad = firstNonAscii(value);

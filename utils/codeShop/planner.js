@@ -100,6 +100,7 @@ function isChzzkGroup(groupKey) {
 }
 
 function minUnitsFor(groupKey, d) {
+  if (/:arena-/.test(text(groupKey))) return 1;
   if (/:tiktok-/.test(text(groupKey))) return num(d.minUnitsTiktok, DEFAULTS.drafts.minUnitsTiktok);
   return isChzzkGroup(groupKey)
     ? num(d.minUnitsChzzk, DEFAULTS.drafts.minUnitsChzzk)
@@ -162,6 +163,8 @@ function summarize(groupKey, rows, { now, leadMs, sourceWords }) {
 
 // Why the group is ready to sell, or "" while it is still earning.
 function readyReason(g, cfg, now) {
+  // Each giveaway is already one complete pack. There are no tiers to wait for.
+  if (/:arena-/.test(g.groupKey)) return cfg.sources?.alienware && cfg.expiryGuard ? "complete giveaway pack" : "";
   const r = (cfg && cfg.ready) || {};
   const graceMs = num(r.graceHours, DEFAULTS.ready.graceHours) * HOUR_MS;
   const stallMs = num(r.stallHours, DEFAULTS.ready.stallHours) * HOUR_MS;
@@ -243,7 +246,7 @@ function createPlanner(deps = {}) {
     }
     const guide = guideFor(g.gameNo, cfg);
     const starts = await eventStarts({ SoopCampaign: SoopCampaign(), ChzzkCampaign: models.ChzzkCampaign, TikTokFarmRun: models.TikTokFarmRun, CodeStock: CodeStock() }, [g.groupKey]);
-    return defaultTexts({ slots, guide, useBy: useBy === null ? null : new Date(useBy), now: ctx.now, eventStarts: starts });
+    return defaultTexts({ slots, guide, useBy: useBy === null ? null : new Date(useBy), now: ctx.now, eventStarts: starts, cfg });
   }
 
   // -> { slots, texts } when a blank label of this (non-edited) draft can be
@@ -289,7 +292,9 @@ function createPlanner(deps = {}) {
   // without a name stays blank.
   async function finishLabels(g) {
     // Nothing free = nothing to draft: no read for an old, sold-out group.
-    if (!g.free.length) return;
+    // A key assignment date is not a campaign start date. Pack labels
+    // are already complete and must match the reviewed fulfillment text.
+    if (!g.free.length || /:arena-/.test(g.groupKey)) return;
     const metas = [...g.slots.values()].sort(slotOrder);
     if (!metas.some((s) => s.label)) return;
     const starts = await eventStarts({ SoopCampaign: SoopCampaign(), ChzzkCampaign: models.ChzzkCampaign, TikTokFarmRun: models.TikTokFarmRun, CodeStock: CodeStock() }, [g.groupKey]);
@@ -376,7 +381,7 @@ function createPlanner(deps = {}) {
         kind: set.slotKeys.length === g.slots.size ? "full" : "leftover",
         edited: false,
         stale: false,
-        texts: defaultTexts({ slots, guide, useBy: useBy === null ? null : new Date(useBy), now: ctx.now, eventStarts: starts }),
+        texts: defaultTexts({ slots, guide, useBy: useBy === null ? null : new Date(useBy), now: ctx.now, eventStarts: starts, cfg }),
         pricing: { mode: "fixed", priceUsd: startingPriceUsd(g.gameNo, slots), floorUsd: 0.5, clearance: false, followCompetitors: false },
         // PlayerAuctions only for a game allowed there (Overwatch, not Delta Force).
         markets: marketsForGame(ctx.markets, g.gameNo, cfg),

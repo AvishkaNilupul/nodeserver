@@ -216,6 +216,20 @@ function createPublisher(deps = {}) {
       out.push("none of its markets is switched on in the code shop settings");
     }
 
+    if (slots.some(s => /:arena-/.test(str(s?.slotKey)))) {
+      const packs = require("./giveaways");
+      const pack = slots.length === 1 && packs.profileForSlot(slots[0], cfg);
+      if (!pack || pack.gameNo !== str(p.gameNo) || pack.label !== slots[0].label)
+        out.push("Giveaway reward mismatch");
+      const d = packs.dates(pack, cfg.expiryLeadHours);
+      if (!d || Number(now()) >= d.cutoff) out.push("Missing redemption deadline or sales window closed");
+      if (d && [t.description, t.deliveryTemplate].some(value =>
+        !str(value).includes(d.expires) || !str(value).includes(d.redeemBy)))
+        out.push("Redemption deadlines are missing from buyer instructions");
+      if (!cfg.sources?.alienware || !cfg.expiryGuard || !(cfg.expiryLeadHours >= 36))
+        out.push("Giveaway listing needs the source enabled and at least 36 hours of expiry protection");
+      if (markets.some(m => m !== "eldorado")) out.push("Giveaway codes are enabled only on Eldorado");
+    }
     if (!str(p.marketGame).trim()) out.push("no marketplace game name");
     return out;
   }

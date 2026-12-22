@@ -114,6 +114,12 @@ function createExpiry(deps = {}) {
   async function run() {
     const out = { pulled: 0, expiring: 0, expired: 0, vaultWarned: 0, held: 0, errors: 0 };
     const cfg = await effectiveConfig();
+    // A pending takedown must keep retrying independently of source settings.
+    if (deps.publisher && deps.models?.AlienwareAccount) {
+      try { out.errors += await require("./giveaways").closeDue(deps, cfg, clock()); }
+      catch { out.errors++; }
+      if (out.errors) await note({ level: "error", kind: "expiry", msg: "Giveaway delisting needs attention. Retrying next cycle." });
+    }
     if (!cfg || !cfg.expiryGuard) return out;
 
     const now = clock();

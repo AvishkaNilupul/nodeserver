@@ -121,6 +121,7 @@ const MODEL_NAMES = [
   "ChzzkAccount",
   "ChzzkCampaign",
   "TikTokFarmRun",
+  "AlienwareAccount",
   "AccountOffer",
   "SuppliedAccount",
   "MarketplaceListing",
@@ -390,13 +391,14 @@ function createService(overrides = {}) {
     const enabled = cfg.markets || {};
 
     const rows =
-      (await leanOf(deps.models.CodeProduct.find({ status: "active" }, { name: 1, status: 1, offer: 1, markets: 1, publish: 1, origin: 1 }))) || [];
+      (await leanOf(deps.models.CodeProduct.find({ status: "active" }, { name: 1, status: 1, offer: 1, markets: 1, publish: 1, origin: 1, groupKeys: 1 }))) || [];
     const products = rows.filter((p) => p && p.status === "active" && p.offer);
     out.checked = products.length;
 
     const due = [];
     for (const p of products) {
       if (text(p.origin) === "adopted") continue;
+      if (p.groupKeys?.some(k => /:arena-/.test(k)) && !cfg.sources?.alienware) continue;
       if (text(p.publish && p.publish.lastError).trim()) continue;
       if (autoFailed.has(text(p._id))) continue;
       const markets = [...new Set((Array.isArray(p.markets) ? p.markets : []).map(text))].filter(
@@ -486,6 +488,7 @@ function createService(overrides = {}) {
     const chzzkMin = Number(cfg.drafts && cfg.drafts.minUnitsChzzk);
     const needChzzk = Number.isFinite(chzzkMin) && chzzkMin >= 0 ? chzzkMin : need;
     const needFor = (p) =>
+      (Array.isArray(p.groupKeys) ? p.groupKeys : []).some(k => /:arena-/.test(text(k))) ? 1 :
       (Array.isArray(p.groupKeys) ? p.groupKeys : []).some((k) => /:tiktok-/.test(text(k))) ? cfg.drafts.minUnitsTiktok :
       (Array.isArray(p.groupKeys) ? p.groupKeys : []).some((k) => /:chzzk-/.test(text(k))) ? needChzzk : need;
     const out = { checked: 0, approved: 0, refused: 0, failed: 0, products: [] };
