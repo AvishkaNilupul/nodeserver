@@ -550,6 +550,13 @@ def visit(directory, account):
             result["questRewardLog"] = parse_quest_arp(log_html, day)
         except Exception:
             result["rewardLogStatus"] = "unavailable"
+        if (directory / "server-sync.json").exists():
+            publish_phase(directory, account, "account_inventory")
+            try:
+                import server_sync
+                result["serverInventory"] = server_sync.refresh_inventory(directory, opener, account)
+            except Exception:
+                result["serverInventory"] = {"status": "unavailable"}
         result["status"], result["calendarReward"] = login_reward_status(account_html, result, result["rewardLog"])
         return result
     finally:

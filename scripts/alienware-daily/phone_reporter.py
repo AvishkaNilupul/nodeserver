@@ -213,6 +213,15 @@ def main():
                 if health_path.exists():
                     import phone_health
                     phone_health.check(health_path, state, lambda text: send_telegram(config, text))
+                import server_sync
+                sync = server_sync.publish(directory, args.account)
+                if sync.get("status") == "unavailable" and sync.get("failureCount", 0) >= 3:
+                    if not state.get("serverSyncAlerted"):
+                        if send_telegram(config, f"Alienware dashboard sync needs attention — {args.account}\nThe phone is running but could not update the server page. It will retry."):
+                            state["serverSyncAlerted"] = True
+                elif sync.get("status") in ("synced", "heartbeat") and state.get("serverSyncAlerted"):
+                    if send_telegram(config, f"Alienware dashboard sync recovered — {args.account}"):
+                        state["serverSyncAlerted"] = False
                 private_json(state_path, state)
                 if json.dumps(state, sort_keys=True) != before:
                     print(json.dumps({"at": datetime.now(timezone.utc).isoformat(), "phoneReportStateUpdated": True,

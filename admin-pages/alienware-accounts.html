@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Alienware accounts · RedeemHub</title>
+  <link rel="stylesheet" href="/alienware-accounts.css">
+  <script src="/admin-nav.js" defer></script><script src="/alienware-accounts.js" defer></script>
+</head>
+<body>
+  <aside class="nav"><a class="brand" href="/">RedeemHub<span>Workspace</span></a><div class="links"></div><div id="meRole" class="role"></div></aside>
+  <main>
+    <header><div><div class="eyebrow">ACCOUNT LIBRARY</div><h1>Alienware accounts</h1><p>Phone automation, account progress and saved giveaway codes.</p></div><button id="refresh" class="button secondary">Refresh</button></header>
+    <div id="notice" role="status" class="notice" hidden></div>
+    <section class="totals" aria-label="Overview">
+      <article><span>Redeemable ARP</span><strong id="totalArp">—</strong><small>Across separate account balances</small></article>
+      <article><span>Saved giveaway codes</span><strong id="totalKeys">—</strong><small>Historical assignments · validity unverified</small></article>
+      <article><span>Phone connection</span><strong id="phoneStatus">Waiting</strong><small id="lastSync">No phone snapshot received</small></article>
+    </section>
+    <div class="section-heading"><h2>Accounts</h2><span class="quiet">Earning and account access run on the phone</span></div>
+    <section id="accounts" class="accounts"><div class="empty">Waiting for the first phone sync.</div></section>
+    <section class="library">
+      <div class="library-heading"><div><h2>Saved codes</h2><p>Codes stay masked until you choose to reveal or copy one.</p></div><span id="keyCount" class="badge">0 codes</span></div>
+      <div class="filters"><label>Search<input id="search" type="search" placeholder="Find a game, DLC or playtest…" autocomplete="off"></label><label>Account<select id="accountFilter"><option value="">All accounts</option></select></label></div>
+      <div class="table-wrap"><table><thead><tr><th>Giveaway</th><th>Account</th><th>Assigned</th><th>Code</th><th>Actions</th></tr></thead><tbody id="keys"></tbody></table></div>
+      <div id="emptyKeys" class="empty" hidden>No saved codes match this filter.</div>
+      <footer>These are saved assignments, not proof of a valid or activated game. New giveaway claims may require hCaptcha; games can also cost ARP. This page does not purchase or redeem anything.</footer>
+    </section>
+  </main>
+</body></html>

@@ -434,6 +434,8 @@ app.use(adminAuthRoutes);
 // 2FA setup + login second step. Mounted before the enforcement guard so an
 // admin who hasn't enrolled yet can still reach these to set it up.
 app.use(twoFactorRoutes);
+// Phone-scoped ingestion and session-protected Alienware account dashboard.
+app.use(require("./routes/alienwareRoutes"));
 // Per-admin self-service settings (e.g. linking a personal Telegram chat).
 // Each route guards with requireAdmin; kept out of the 2FA enforcement gate so
 // it stays reachable like the security page.

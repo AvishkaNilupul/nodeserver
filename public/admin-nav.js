@@ -314,6 +314,12 @@
           superOnly: true,
         },
         {
+          href: "/alienware-accounts",
+          label: "Alienware accounts",
+          icon: ICONS.radar,
+          superOnly: true,
+        },
+        {
           href: "/epic-accounts.html",
           label: "Epic accounts",
           icon: ICONS.epicAccounts,

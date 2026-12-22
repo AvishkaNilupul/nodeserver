@@ -1,0 +1,120 @@
+const crypto = require("crypto");
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
+const secretBox = require("./secretBox");
+
+const SNAPSHOT_FIELDS = new Set([
+  "account", "checkedAt", "lastSuccessAt", "startedAt", "nextAttemptAt", "phase", "phaseUpdatedAt",
+  "status", "error", "loginId", "streakDay", "calendarDay", "calendarReward", "redeemableArp", "lifetimeArp",
+  "timeOnSiteArp", "timeOnSiteCap", "twitchArp", "twitchMinutes", "twitchUnderCap", "twitchUpdatedAt",
+  "dailyLoginArp", "dailyQuestArp", "earnedSinceTracking", "netBalanceChangeSinceTracking",
+  "battlePass", "rewardActions", "bonusActions", "dailyQuests", "twitchPlayback", "timeOnSite",
+]);
+const NESTED_FIELDS = new Set([
+  "status", "path", "tokens", "arpCredited", "claimed", "milestone", "title", "scion", "store", "opensAt",
+  "fragments", "verifiedFreeFragments", "fragmentsSpent", "totalArpConverted", "purchases", "tokensSpent", "arp",
+  "reconciled", "enrollment", "birthday", "fragmentsCredited", "totalArpCredited", "totalFreeFragments",
+  "id", "complete", "rewardArp", "error", "channel", "creditedDuringRun", "cap", "elapsedSeconds", "polls",
+]);
+function fail(message, status = 400) { const error = new Error(message); error.status = status; throw error; }
+function text(value, limit) { if (typeof value !== "string" || value.length > limit) fail("Invalid text field"); return value; }
+function cleanNested(value, depth = 0) {
+  if (depth > 5) fail("Status nesting too deep");
+  if (value === null || typeof value === "boolean") return value;
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value === "string") return text(value, 300);
+  if (Array.isArray(value)) {
+    if (value.length > 100) fail("Too many status entries");
+    return value.map(v => cleanNested(v, depth + 1));
+  }
+  if (!value || typeof value !== "object") fail("Invalid status field");
+  const result = {};
+  for (const [key, item] of Object.entries(value)) {
+    // Explicitly omit all fields outside this status schema, including secrets.
+    if (NESTED_FIELDS.has(key)) result[key] = cleanNested(item, depth + 1);
+  }
+  return result;
+}
+function validatePayload(body, allowedAccounts, now = new Date()) {
+  if (!body || typeof body !== "object" || Array.isArray(body)) fail("Invalid payload");
+  const roots = new Set(["version", "account", "phoneReportedAt", "heartbeatOnly", "profile", "snapshot", "keys"]);
+  if (Object.keys(body).some(k => !roots.has(k))) fail("Unexpected payload field");
+  if (body.version !== 1 || !allowedAccounts.includes(body.account)) fail("Account is not allowed", 403);
+  const stamp = new Date(body.phoneReportedAt);
+  if (!Number.isFinite(+stamp) || Math.abs(+now - +stamp) > 10 * 60000) fail("Phone clock or timestamp is stale");
+  const result = { account: body.account, phoneReportedAt: stamp, heartbeatOnly: body.heartbeatOnly === true };
+  if (result.heartbeatOnly) {
+    if (body.profile || body.snapshot || body.keys) fail("Heartbeat must not contain account data");
+    return result;
+  }
+  const profile = body.profile || {};
+  if (Object.keys(profile).some(k => !["email", "twitchLogin"].includes(k))) fail("Unexpected profile field");
+  result.profile = {};
+  if (profile.email) {
+    result.profile.email = text(profile.email, 254);
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(result.profile.email)) fail("Invalid account email");
+  }
+  if (profile.twitchLogin) result.profile.twitchLogin = text(profile.twitchLogin, 50);
+  if (!body.snapshot || typeof body.snapshot !== "object" || Array.isArray(body.snapshot)) fail("Missing phone status");
+  result.snapshot = {};
+  for (const [key, value] of Object.entries(body.snapshot)) {
+    if (SNAPSHOT_FIELDS.has(key)) result.snapshot[key] = cleanNested(value);
+  }
+  if (result.snapshot.account !== result.account) fail("Snapshot account mismatch");
+  if (!Array.isArray(body.keys) || body.keys.length > 500) fail("Invalid key inventory");
+  const seen = new Set();
+  result.keys = body.keys.map(k => {
+    if (!k || typeof k !== "object" || Object.keys(k).some(f => !["giveawayId", "title", "code", "assignedAt"].includes(f))) fail("Invalid giveaway record");
+    const id = String(k.giveawayId);
+    if (!/^[1-9]\d{0,19}$/.test(id) || seen.has(id)) fail("Invalid or duplicate giveaway ID");
+    seen.add(id);
+    const assigned = k.assignedAt ? new Date(k.assignedAt) : null;
+    return { giveawayId: id, title: text(k.title, 300), code: text(k.code, 4000),
+      assignedAt: assigned && Number.isFinite(+assigned) ? assigned : null };
+  });
+  return result;
+}
+function publicAccount(row) {
+  const snapshot = {};
+  for (const [key, value] of Object.entries(row.snapshot || {})) if (SNAPSHOT_FIELDS.has(key)) snapshot[key] = cleanNested(value);
+  return { account: row.account, email: secretBox.decrypt(row.emailEncrypted), twitchLogin: row.twitchLogin || "",
+    phoneReportedAt: row.phoneReportedAt, lastHeartbeatAt: row.lastHeartbeatAt, snapshot,
+    keys: (row.keys || []).map(k => ({ giveawayId: k.giveawayId, title: k.title, codeHint: k.codeHint,
+      assignedAt: k.assignedAt, firstSavedAt: k.firstSavedAt,
+      url: "https://www.alienwarearena.com/ucf/show/" + k.giveawayId, validity: "unverified" })) };
+}
+function mergeAccount(current, input, now = new Date()) {
+  if (current?.phoneReportedAt && +new Date(current.phoneReportedAt) > +input.phoneReportedAt) fail("Newer phone snapshot already stored", 409);
+  const keys = new Map((current?.keys || []).map(k => [k.giveawayId, { ...k }]));
+  for (const incoming of input.keys) {
+    const old = keys.get(incoming.giveawayId);
+    const hash = crypto.createHash("sha256").update(incoming.code).digest("hex");
+    keys.set(incoming.giveawayId, { giveawayId: incoming.giveawayId, title: incoming.title,
+      codeEncrypted: old?.codeHash === hash ? old.codeEncrypted : secretBox.encrypt(incoming.code),
+      codeHash: hash, codeHint: incoming.code ? "••••••••" : "Empty",
+      assignedAt: incoming.assignedAt, firstSavedAt: old?.firstSavedAt || now });
+  }
+  return { account: input.account, source: "phone", snapshot: input.snapshot,
+    emailEncrypted: input.profile.email ? secretBox.encrypt(input.profile.email) : current?.emailEncrypted || "",
+    twitchLogin: input.profile.twitchLogin || current?.twitchLogin || "", keys: [...keys.values()],
+    phoneReportedAt: input.phoneReportedAt, lastHeartbeatAt: now };
+}
+function readSyncConfig() {
+  const location = process.env.ALIENWARE_SYNC_CONFIG || path.join(os.homedir(), ".local/share/redeemer/alienware-sync.json");
+  try {
+    const value = JSON.parse(fs.readFileSync(location, "utf8"));
+    if (typeof value.secret !== "string" || value.secret.length < 40 || !Array.isArray(value.accounts)) return null;
+    return value;
+  } catch { return null; }
+}
+function matchesSecret(actual, expected) {
+  if (typeof actual !== "string" || typeof expected !== "string") return false;
+  const a = Buffer.from(actual), b = Buffer.from(expected);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+function sameOrigin(req) {
+  const origin = req.get("origin");
+  return origin === req.protocol + "://" + req.get("host");
+}
+module.exports = { validatePayload, publicAccount, mergeAccount, readSyncConfig, matchesSecret, sameOrigin };
