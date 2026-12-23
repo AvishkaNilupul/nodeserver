@@ -167,6 +167,26 @@ test("take-down hands nothing back when the sales cannot be read", async () => {
   assert.equal(w.rows[0].status, "active");
 });
 
+test("a timed round logs its errors once, and a sign of life every few hours", async () => {
+  const log = [];
+  let now = NOW;
+  const w = world({ free: 20, days: 30, offers: { log: (e) => log.push(e), now: () => now } });
+  const round = async () => { log.length = 0; w.store._.report(await w.store.runOnce({ list: 5 })); return log.map((e) => e.action); };
+  w.failPublish = true;
+  assert.deepEqual(await round(), ["round-errors", "alive"]);
+  assert.match(log[0].detail, /refused/);
+  assert.equal(log[0].category, "plati-store");
+  assert.deepEqual(await round(), [], "the same error is not written again");
+  w.failPublish = false;
+  assert.deepEqual(await round(), ["listed"]);
+  w.failSales = true;
+  await assert.rejects(round());
+  w.failSales = false;
+  now += 3 * 3600e3;
+  assert.deepEqual(await round(), ["alive"]);
+  assert.match(log[0].detail, /round 4 since start: 0 sales read, 1 products with stock/);
+});
+
 test("no sales read, no round", async () => {
   const w = world({ rows: [row([unit(1)])], free: 50 });
   w.failSales = true;

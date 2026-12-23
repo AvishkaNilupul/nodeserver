@@ -38,6 +38,8 @@ const RIVALS_TTL_MS = 6 * 3600e3;
 // fast enough to do that every round.
 const PLAN_EVERY_MS = 3 * 3600e3;
 const PUBLISH_GAP_MS = 5000;
+// How often the log gets a sign of life when nothing else happens.
+const ALIVE_EVERY_MS = 3 * 3600e3;
 const OVERWATCH_GAME_NO = "12";
 // Plati cataloguer (read 2026-12-23): Overwatch, platform Battle.net, and the
 // section's one required field, content type = Keys.
@@ -611,7 +613,7 @@ function createStore(overrides = {}) {
   // One round. `list`: how many new products at most (null = the daily limit).
   async function runOnce({ list = null } = {}) {
     const c = cfg();
-    const out = { at: new Date(d.now()), sales: null, pull: null, refilled: 0, closed: 0, listed: [], errors: [] };
+    const out = { at: new Date(d.now()), sales: null, pull: null, refilled: 0, closed: 0, live: 0, listed: [], errors: [] };
     // Products whose refill failed this round are not judged empty.
     const failedRefill = new Set();
     // Without a fresh sales read nothing is pulled or handed back.
@@ -635,6 +637,7 @@ function createStore(overrides = {}) {
     try { out.closed = await closeEmpty(c, failedRefill); } catch (e) { out.errors.push("closing empty products: " + errText(e)); }
     const today = await d.Listing().countDocuments({ marketplace: MARKET, note: NOTE_RE, createdAt: { $gte: new Date(d.now() - DAY) } });
     const live = (await storeRows()).filter((r) => undelivered(r).length).length;
+    out.live = live;
     let room = Math.min(list === null ? c.maxNewPerDay - today : list, c.maxProducts - live);
     for (const p of codes) {
       if (room < 1) break;
@@ -695,13 +698,29 @@ function createStore(overrides = {}) {
     return { config: c, accounts, codes };
   }
 
+  // What a timed round leaves in the log: its errors, once until they change,
+  // and a line every few hours, so silence means the store has stopped.
+  let errorsSeen = "";
+  let aliveAt = 0;
+  let rounds = 0;
+  function report(out) {
+    rounds++;
+    const errors = out.errors.join(" | ");
+    if (errors && errors !== errorsSeen) note("round-errors", "", errors, "warn");
+    errorsSeen = errors;
+    if (d.now() - aliveAt < ALIVE_EVERY_MS) return;
+    aliveAt = d.now();
+    note("alive", "", "round " + rounds + " since start: " + out.sales.read + " sales read, " + out.live + " products with stock, " +
+      out.refilled + " units added, " + out.listed.length + " listed, " + out.closed + " closed");
+  }
+
   let timer = null;
   function start() {
     if (timer) return;
     const next = (ms) => {
       timer = setTimeout(async () => {
         try {
-          if (cfg().enabled) await locked(() => runOnce());
+          if (cfg().enabled) report(await locked(() => runOnce()));
         } catch (e) {
           console.error("plati store round failed:", errText(e));
           note("round-failed", "", errText(e), "error");
@@ -719,7 +738,7 @@ function createStore(overrides = {}) {
     takeDown: (id) => locked(() => takeDown(id)),
     syncSales: () => locked(syncSales),
     pullBad: () => locked(() => pullBad(cfg())),
-    _: { planAccounts, planCodes, candidates, feed, refill, publishAccounts, publishCodes },
+    _: { planAccounts, planCodes, candidates, feed, refill, publishAccounts, publishCodes, report },
   };
 }
 
