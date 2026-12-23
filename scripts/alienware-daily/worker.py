@@ -578,6 +578,11 @@ def visit(directory, account):
             result["opportunities"] = opportunities.describe(account_html, quests, reward_result, battle_pass)
         except Exception:
             result["opportunities"] = {"status": "unavailable", "items": []}
+        try:
+            import promo_calendar
+            result["promoCalendar"] = promo_calendar.describe(account_html)
+        except Exception:
+            result["promoCalendar"] = {"status": "unavailable", "days": []}
         # Reuse the browser's ordinary read-only ARP log, scoped to this UTC day.
         publish_phase(directory, account, "reward_log")
         today = datetime.now(UTC).date()

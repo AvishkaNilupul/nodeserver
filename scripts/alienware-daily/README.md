@@ -125,6 +125,14 @@ spends ARP/tokens. Optional free enrollment is handled separately below. Results
 ARP balance change, separately from daily login and game rewards, in Telegram.
 The optional bonus policy can start future free seasons before the daily earning sources run.
 
+A few times a year the site shows a promotional calendar with one free reward
+per day (`Promotional Calendar` in the ARP log). `promo_calendar.py` reads it from
+the page each visit already loads. Collecting a day needs the site's CAPTCHA
+check, so it is never claimed by this code: the reporter sends one Telegram
+message per claimable day with the link, and one reminder in the last four hours
+of the UTC day. Old pages never trigger an alert. Reports also link the daily
+quests that need hand play.
+
 Optional private `reward-actions.json` enables the owner's one-time upgrade and
 current-season exchange policy. It binds the account, owned Scion instance ID,
 pass path, store label and opening time. `upgradeScion` uses at most two fragments

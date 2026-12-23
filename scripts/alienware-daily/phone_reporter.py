@@ -11,7 +11,8 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 from datetime import datetime, timezone
 
-from worker import private_json
+import promo_calendar
+from worker import ORIGIN, private_json
 
 HOUR = 3600
 # The guard sets this; the same code runs on the main device and the fail-safe.
@@ -57,6 +58,10 @@ def report_fingerprint(snapshot):
     inventory = snapshot.get('opportunities', {})
     value['opportunities'] = {'status': inventory.get('status'), 'items': sorted(
         (item.get('id', ''), item.get('status', ''), item.get('rewardArp')) for item in inventory.get('items', []))}
+    # Days only: a normal recheck must stay quiet.
+    promo = snapshot.get('promoCalendar', {})
+    if promo.get('status') not in (None, 'not_running', 'unavailable'):
+        value['promo'] = [promo.get('id'), [(d['day'], d['state']) for d in promo.get('days', [])]]
     steam = snapshot.get('steamAutomation', {})
     value['steam'] = {k:steam.get(k) for k in ('status', 'steamID', 'phase', 'lastError', 'verifiedArp')}
     value['steam']['items'] = [(i.get('path'), i.get('status'), i.get('verifiedArp')) for i in steam.get('items', [])]
@@ -109,6 +114,12 @@ def report(snapshot, recovered=False):
         lines.append("Daily login reward credit is not fully verified.")
     if pending:
         lines.append("Needs attention: " + "; ".join(f"{q['title']} ({q['status']})" for q in pending))
+        lines.extend(f"Play by hand: {ORIGIN}/quests/{q['id']}" for q in pending[:5]
+                     if q.get("status") == "needs_interaction" and str(q.get("id", "")).isdigit()
+                     and str(q.get("href", "")).endswith(f"/quests/{q['id']}"))
+    calendar = promo_calendar.summary(snapshot.get("promoCalendar"))
+    if calendar:
+        lines.append(calendar)
     steam = snapshot.get('steamAutomation', {})
     if steam and steam.get('status') != 'disabled':
         lines.append(f"Steam: {steam.get('phase', steam.get('status'))}; verified ARP: {steam.get('verifiedArp', 0)}")
@@ -262,6 +273,9 @@ def main():
                 except Exception:
                     playback = None
                 tick(state, snapshot, args.account, lambda text: send_telegram(config, text), playback=playback)
+                if snapshot.get("account") == args.account:
+                    promo_calendar.alerts(state, snapshot.get("promoCalendar"), args.account,
+                                          lambda text: send_telegram(config, text), time.time())
                 health_path = directory / "phone-health.json"
                 if health_path.exists():
                     import phone_health
