@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#111418">
+  <title>WizNims Studio · Arcade Circuit</title>
+  <link rel="stylesheet" href="./guest.css">
+  <script defer src="./guest.js"></script>
+</head>
+<body>
+  <header><div class="shell mast"><span class="brand"><b aria-hidden="true">AC</b>Arcade Circuit</span>
+    <button type="button" id="logout" disabled>Sign out</button></div></header>
+  <main class="shell">
+    <div class="page-heading"><h1>WizNims Studio</h1>
+      <a href="https://www.twitch.tv/wiznims" target="_blank" rel="noopener noreferrer">Open Twitch channel ↗</a></div>
+    <div class="dashboard">
+      <section class="panel">
+        <div class="heading"><h2>Program monitor</h2><span id="badge" class="badge">Connecting…</span></div>
+        <div class="screen"><img src="./images/standby.webp" alt="" id="standby">
+          <p id="screen-label">Connecting…</p><img id="frame" alt="WizNims encoder preview" hidden></div>
+        <div class="monitor-foot"><b id="format">720p</b><span id="round">Encoder preview</span></div>
+        <div class="status-line"><span id="broadcast-status">Checking broadcast…</span><b id="ends"></b></div>
+      </section>
+      <section class="panel">
+        <div class="heading"><h2>Stream controls</h2></div>
+        <form id="start-form" autocomplete="off">
+          <fieldset id="options" disabled>
+            <legend class="sr-only">Broadcast settings</legend>
+            <div class="fields">
+              <label>Mode<select id="mode"><option value="live">Public live</option><option value="test">Private test</option></select></label>
+              <label>Duration<select id="duration"><option value="60">1 minute</option><option value="300">5 minutes</option>
+                <option value="1800">30 minutes</option><option value="3600">1 hour</option><option value="7200">2 hours</option>
+                <option value="10800">3 hours</option><option value="14400">4 hours</option><option value="18000" selected>5 hours</option></select></label>
+              <label>Frame rate<select id="fps"><option value="30" selected>30 fps</option><option value="60">60 fps</option></select></label>
+              <label>Volume <output for="volume" id="volume-label">70%</output><input id="volume" type="range" min="0" max="100" value="70"></label>
+            </div>
+            <label class="code-label" for="code">Go-live confirmation code</label>
+            <input class="studio-secret masked-code" id="code" type="text" autocomplete="off" inputmode="numeric" pattern="[0-9]{3}" maxlength="3"
+              placeholder="3 digits" spellcheck="false" data-1p-ignore data-lpignore="true" data-bwignore="true" required disabled hidden>
+          </fieldset>
+          <p id="current-settings" hidden></p>
+          <p id="action-note">Checking encoder…</p>
+          <button type="submit" id="start" class="primary" disabled>Go live</button>
+          <button type="button" id="stop" class="stop" hidden>End broadcast</button>
+        </form>
+        <p id="feedback" role="status" aria-live="polite" hidden></p>
+      </section>
+    </div>
+    <section id="activity"><div class="section-title"><h2>Channel activity</h2><span id="activity-period"></span></div>
+      <div class="metrics" id="metrics"></div>
+      <section class="panel leaderboard"><div class="heading"><h3>All-time leaderboard</h3></div><ol id="scores"></ol></section>
+    </section>
+    <section><div class="section-title"><h2>Game rotation</h2><span>60-second rounds</span></div><div id="games"></div></section>
+  </main>
+</body>
+</html>

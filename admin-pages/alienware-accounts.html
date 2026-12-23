@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Alienware accounts · RedeemHub</title>
+  <link rel="stylesheet" href="/alienware-accounts.css">
+  <script src="/admin-nav.js" defer></script><script src="/alienware-accounts.js" defer></script>
+</head>
+<body>
+  <aside class="nav"><a class="brand" href="/">RedeemHub<span>Workspace</span></a><div class="links"></div><div id="meRole" class="role"></div></aside>
+  <main>
+    <header><div><div class="eyebrow">ACCOUNT LIBRARY</div><h1>Alienware accounts</h1><p>Phone automation, account progress and saved giveaway codes.</p></div><button id="refresh" class="button secondary">Refresh</button></header>
+    <div id="notice" role="status" class="notice" hidden></div>
+    <section class="totals" aria-label="Overview">
+      <article><span>Redeemable ARP</span><strong id="totalArp">—</strong><small>Across separate account balances</small></article>
+      <article><span>Saved giveaway codes</span><strong id="totalKeys">—</strong><small>Encrypted on the server</small></article>
+      <article><span>Phone connection</span><strong id="phoneStatus">Waiting</strong><small id="lastSync">No phone snapshot received</small></article>
+    </section>
+    <div class="section-heading"><h2>Accounts</h2><span class="quiet">Earning and account access run on the phone</span></div>
+    <section id="accounts" class="accounts"><div class="empty">Waiting for the first phone sync.</div></section>
+    <section class="library sales" aria-labelledby="salesHeading">
+      <div class="library-heading">
+        <div><h2 id="salesHeading">Code listings</h2><p id="shopStatus" role="status">Checking the code shop…</p></div>
+        <button class="button" id="toggleListing" disabled>Auto-list</button>
+      </div>
+      <div class="offers" id="offers"></div>
+      <footer>Reviewed packs are listed automatically on Eldorado. Pausing stops new listings and imports. Existing offers and deliveries stay active.</footer>
+    </section>
+    <section class="library" id="library">
+      <div class="library-heading"><div><h2>Saved codes</h2><p>Revealing or copying a free key holds it out of sale. Allocated and sold keys stay locked.</p></div><span id="keyCount" class="badge">0 codes</span></div>
+      <div class="filters"><label>Search<input id="search" type="search" placeholder="Find a game, DLC or playtest…" autocomplete="off"></label><label>Account<select id="accountFilter"><option value="">All accounts</option></select></label><label>Sale status<select id="saleFilter"><option value="">All statuses</option></select></label></div>
+      <div class="table-wrap"><table><thead><tr><th>Giveaway</th><th>Account</th><th>Assigned</th><th>Sale status</th><th>Code</th><th>Actions</th></tr></thead><tbody id="keys"></tbody></table></div>
+      <div id="emptyKeys" class="empty" hidden>No saved codes match this filter.</div>
+      <footer>Assignments do not confirm redemption. New campaigns wait for a review of eligibility, content and dates. No points are spent here.</footer>
+    </section>
+  </main>
+  <dialog id="review">
+    <form id="reviewForm">
+      <h2>Review campaign</h2>
+      <p id="reviewTitle"></p>
+      <div id="campaignFields">
+        <label>Game name<input name="game" maxlength="45" required></label>
+        <label>Reward name<input name="label" maxlength="60" required></label>
+        <label>Exact contents<input name="details" maxlength="600" required></label>
+        <label>Account, region and platform restrictions<input name="eligibility" maxlength="300" required></label>
+        <label>Redemption steps<input name="help" maxlength="350" required></label>
+      </div>
+      <label>Published redemption expiry<input type="date" name="deadline" required></label>
+      <p>Use the last redemption date, not the giveaway closing date. Leave the campaign on hold if it is unknown. Buyer copy must omit the source and any keys.</p>
+      <label class="verify"><input type="checkbox" name="verified" required> I verified the deadline and terms for this campaign.</label>
+      <p>Once approved, eligible keys for this campaign will be listed at $1 each when auto-list is on. This form cannot change an existing deadline.</p>
+      <p id="reviewError" role="alert"></p>
+      <div class="actions"><button type="button" class="button secondary" id="cancelReview">Cancel</button>
+        <button class="button" type="submit">Approve campaign</button></div>
+    </form>
+  </dialog>
+</body></html>

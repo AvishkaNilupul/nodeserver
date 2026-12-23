@@ -12,7 +12,7 @@
 const Renter = require("../models/Renter");
 const RenterAccount = require("../models/RenterAccount");
 const RenterDrop = require("../models/RenterDrop");
-const { fetchInventory, itemKeyFor } = require("./twitchInventory");
+const { fetchInventory, itemKeyFor, isPendingDrop } = require("./twitchInventory");
 const { cacheImage } = require("./imageCache");
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -134,7 +134,7 @@ async function scanAccount(acc) {
     return { ok: false, error: acc.lastScanError };
   }
 
-  const { twitchId, login, drops } = inv;
+  const { twitchId, login, drops, inProgress } = inv;
   const newDrops = await upsertDrops(
     acc._id,
     acc.renter,
@@ -153,12 +153,33 @@ async function scanAccount(acc) {
   // Do NOT port that block here (no farmControl / stopFarmingGame on the renter
   // path) or rented accounts would stop farming the instant they're connected.
   acc.dropCount = await RenterDrop.countDocuments({ account: acc._id });
+  // Farming-progress bookkeeping — the SAME definition of "pending" the
+  // operator scanner uses (utils/dropScanner.js): work is outstanding only
+  // while the drop still needs watch time, so required>0 and current<required.
+  // A claimed drop is already banked, an event drop that arrives with
+  // required=0 is complete on arrival, and a drop of a campaign Twitch has
+  // ended (still listed in the inventory as "EXPIRED") can never complete;
+  // counting any of them would make a finished account look permanently busy.
+  // Both scanners call the one shared rule, twitchInventory.isPendingDrop.
+  //
+  // This is the only field that separates "this rent-farm account is watching a
+  // stream right now" from "this rent-farm account is doing nothing" —
+  // dropCount cannot, because it is monotonic and claimed-only.
+  const pending = (inProgress || []).filter(isPendingDrop);
+  acc.inProgressCount = pending.length;
+  acc.inProgressGames = [...new Set(pending.map((d) => d.game).filter(Boolean))];
+  acc.farmingSnapshotAt = now;
   acc.lastScanAt = now;
   acc.lastScanStatus = "ok";
   acc.lastScanError = "";
   await acc.save();
   state.sessionNewDrops += newDrops;
-  return { ok: true, newDrops, total: acc.dropCount };
+  return {
+    ok: true,
+    newDrops,
+    total: acc.dropCount,
+    inProgress: acc.inProgressCount,
+  };
 }
 
 // Renters whose access is over (suspended, or lease end in the past): their
@@ -181,7 +202,11 @@ async function blockedRenterIds() {
 async function nextDueAccount() {
   const cutoff = new Date(Date.now() - state.perAccountMs);
   const blocked = await blockedRenterIds();
+  // A lapsed window (farmEndedAt set) is off our bots and belongs to its buyer:
+  // it leaves the rotation instead of being rescanned forever (~11 a day, so
+  // the rotation would otherwise grow without bound).
   const q = {
+    farmEndedAt: null,
     $or: [{ lastScanAt: null }, { lastScanAt: { $lte: cutoff } }],
   };
   if (blocked.length) q.renter = { $nin: blocked };
@@ -259,10 +284,11 @@ async function getProgress() {
   // operator sees matches what the rotation will actually scan.
   const blocked = await blockedRenterIds();
   const dueQ = {
+    farmEndedAt: null,
     $or: [{ lastScanAt: null }, { lastScanAt: { $lte: cutoff } }],
   };
   if (blocked.length) dueQ.renter = { $nin: blocked };
-  const [total, scannedWindow, due, paused, ok, tokenInvalid, errored, totalDrops] =
+  const [total, scannedWindow, due, paused, ok, tokenInvalid, errored, totalDrops, ended] =
     await Promise.all([
       RenterAccount.countDocuments({}),
       RenterAccount.countDocuments({ lastScanAt: { $gt: cutoff } }),
@@ -270,10 +296,11 @@ async function getProgress() {
       blocked.length
         ? RenterAccount.countDocuments({ renter: { $in: blocked } })
         : 0,
-      RenterAccount.countDocuments({ lastScanStatus: "ok" }),
-      RenterAccount.countDocuments({ lastScanStatus: "token_invalid" }),
-      RenterAccount.countDocuments({ lastScanStatus: "error" }),
+      RenterAccount.countDocuments({ lastScanStatus: "ok", farmEndedAt: null }),
+      RenterAccount.countDocuments({ lastScanStatus: "token_invalid", farmEndedAt: null }),
+      RenterAccount.countDocuments({ lastScanStatus: "error", farmEndedAt: null }),
       RenterDrop.countDocuments({}),
+      RenterAccount.countDocuments({ farmEndedAt: { $ne: null } }),
     ]);
   return {
     enabled: state.enabled,
@@ -292,6 +319,8 @@ async function getProgress() {
       tokenInvalid,
       error: errored,
       totalDrops,
+      // Windows that lapsed: kept for the roster, no longer scanned.
+      ended,
     },
     session: {
       scanned: state.sessionScanned,

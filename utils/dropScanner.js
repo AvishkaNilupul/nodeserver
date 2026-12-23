@@ -36,24 +36,23 @@ const BotAccount = require("../models/BotAccount");
 const DropLog = require("../models/DropLog");
 const SaleSignal = require("../models/SaleSignal");
 const botHosts = require("./botHosts");
-const { fetchInventory, itemKeyFor } = require("./twitchInventory");
+const { fetchInventory, itemKeyFor, isPendingDrop } = require("./twitchInventory");
 const { cacheImage } = require("./imageCache");
 const accountState = require("./twitchAccountState");
 const suspendedAccounts = require("./suspendedAccounts");
+const { logEvent } = require("./systemLog");
+const { sendTelegram } = require("./telegram");
 const { stopFarmingGame } = require("./farmControl");
+const skinAccountFarm = require("./skinAccountFarm");
 
 // Marketplace claim tags: a DropLog reserved with one of these is merely
 // LISTED for sale, not sold to a buyer yet. Any other soldToUsername value
 // (a shop username, "manual", a bulk-order tag, an operator name) means the
 // game actually SOLD. Farming must stop on sold/connected games, but a
 // listed-but-unsold game must keep farming so its stock keeps stacking.
-const MARKET_CLAIM_TAGS = [
-  "gameflip",
-  "ggsel",
-  "digiseller",
-  "funpay",
-  "zeusx",
-];
+// Reservation tags written by the marketplace fulfillers (one shared list —
+// see utils/marketClaimTags.js for why this must not be copy-pasted).
+const { MARKET_CLAIM_TAGS } = require("./marketClaimTags");
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 // How long a worker whose host just went unreachable waits before re-probing.
@@ -308,7 +307,7 @@ async function claimNext() {
 // pool account's `accountModel` is "AvailableAccount" so it never gets
 // counted as deployed/sellable stock by the drops-archive aggregates, but it
 // still shows up there as a distinct, clearly-labelled "in pool" entry.
-async function upsertDrops(accountId, accountModel, login, drops) {
+async function upsertDrops(accountId, accountModel, login, drops, skinPolicy = null) {
   const now = new Date();
   // Snapshot prior connection states so we can detect drops flipping to
   // connected in THIS scan. A flip means someone linked the game account —
@@ -356,11 +355,12 @@ async function upsertDrops(accountId, accountModel, login, drops) {
     if (imageLocal) set.imageLocal = imageLocal;
     const r = await DropLog.updateOne(
       { account: accountId, benefitId: d.benefitId },
-      { $set: set, $setOnInsert: { firstSeenAt: now } },
+      { $set: set, $setOnInsert: { firstSeenAt: now, ...(skinPolicy?.holdFields || {}) } },
       { upsert: true },
     );
     // Connection flip: was known and not connected, now connected.
     if (
+      !skinPolicy?.suppressSaleSignal &&
       d.connected &&
       prior.has(d.benefitId) &&
       !prior.get(d.benefitId) &&
@@ -398,13 +398,132 @@ async function upsertDrops(accountId, accountModel, login, drops) {
 // leaves it due and backs the worker off. Every other outcome, including a real
 // Twitch rejection, is recorded on the row exactly as the single-machine path
 // always did.
+
+// Audit only MEANINGFUL account-health transitions (ban / bad-token / recovery),
+// never routine scans or transient "error" flaps. Best-effort, fire-and-forget.
+function logStatusChange(acc, prev, worker) {
+  try {
+    const next = acc.lastScanStatus;
+    if (next === prev) return;
+    let action = null;
+    let severity = "warn";
+    if (next === "suspended" && prev !== "suspended") action = "suspended";
+    else if (
+      next === "token_invalid" &&
+      prev !== "token_invalid" &&
+      prev !== "suspended"
+    )
+      action = "token_invalid";
+    else if (
+      next === "ok" &&
+      (prev === "token_invalid" || prev === "suspended")
+    ) {
+      action = "recovered";
+      severity = "info";
+    }
+    if (!action) return;
+    logEvent({
+      category: "accounts",
+      action,
+      actor: (worker && worker.auditActor) || "scanner",
+      severity,
+      subject: acc.login || "",
+      subjectId: acc._id,
+      host: worker && worker.host ? worker.host.id || "" : "",
+      container: acc.container || "",
+      detail: (prev || "?") + " → " + next,
+    });
+  } catch {
+    /* never break a scan on its audit */
+  }
+}
+
+// New bans found by the scanner, told to the operator in ONE Telegram per batch.
+// The scanner is where a ban is usually noticed first (the next scan's token is
+// rejected and the existence probe says gone), yet until 2026-09-25 it told
+// nobody: the only "🚫 confirmed gone" Telegram came from the tick's suspension
+// sweep, and that one was mostly re-announcing old bans. The two lists mean
+// different things and are kept apart: an account that was scanning fine and is
+// now gone is a real ban; one that was already gone the very first time this
+// system read it (e.g. a config imported from another host) has an unknown ban
+// date — 44 of those surfaced at once in the 2026-09-20 pi→contabo move.
+const BAN_NEWS_FLUSH_MS = 10 * 60 * 1000;
+const banNews = { banned: [], deadOnArrival: [], timer: null };
+
+function noteNewBan(acc, prevStatus) {
+  const login = acc.login || String(acc._id);
+  const firstRead = !prevStatus || prevStatus === "pending";
+  (firstRead ? banNews.deadOnArrival : banNews.banned).push(login);
+  if (!banNews.timer) {
+    banNews.timer = setTimeout(() => {
+      flushBanNews().catch(() => {});
+    }, BAN_NEWS_FLUSH_MS);
+    if (banNews.timer.unref) banNews.timer.unref();
+  }
+}
+
+function listLogins(list, max = 15) {
+  return (
+    list.slice(0, max).join(", ") +
+    (list.length > max ? " (+" + (list.length - max) + " more)" : "")
+  );
+}
+
+async function flushBanNews() {
+  const banned = banNews.banned.splice(0);
+  const doa = banNews.deadOnArrival.splice(0);
+  if (banNews.timer) clearTimeout(banNews.timer);
+  banNews.timer = null;
+  const parts = [];
+  if (banned.length) {
+    parts.push(
+      "🚫 Twitch banned " +
+        banned.length +
+        " account(s) that were working until now: " +
+        listLogins(banned) +
+        ".",
+    );
+  }
+  if (doa.length) {
+    parts.push(
+      doa.length +
+        " account(s) were already gone the first time they were scanned (ban date unknown): " +
+        listLogins(doa) +
+        ".",
+    );
+  }
+  if (!parts.length) return;
+  await sendTelegram("Drop scanner: " + parts.join(" ")).catch(() => {});
+}
+
+const SUSPENDED_ERROR =
+  "Account no longer exists on Twitch (suspended or deleted)";
+
 async function scanAccount(acc, worker) {
   const host = worker.host.transport === "local" ? null : worker.host;
   const now = new Date();
+  const prevStatus = acc.lastScanStatus;
+  const prevSuspendedAt = acc.suspendedAt || null;
+  // Resolve ownership before inserting anything. If the registry cannot be
+  // read, no new reward may briefly enter ordinary marketplace stock.
+  let skinPolicy;
+  try {
+    skinPolicy = await skinAccountFarm.policyForAccount(acc);
+  } catch (error) {
+    // These tags identify this feature's existing whole-account holds even
+    // when its database lookup failed. Leave every unrelated account alone.
+    if (/^(skin-account:|owner:rl-epic-link-test:)/.test(String(acc.soldToUsername || ""))) {
+      await stopFarmingGame(acc, "Rocket League").catch(() => {});
+    }
+    throw error;
+  }
   let inv;
   try {
     inv = await fetchInventory(acc.clientSecret, { host });
   } catch (e) {
+    if (skinPolicy.enrolled) {
+      await skinAccountFarm.stopFarm(skinPolicy.skin, "Twitch inventory could not be verified").catch(() => {});
+    }
     if (e.transportFailed) throw e; // leave account untouched; worker backs off
     acc.lastScanAt = now;
     acc.lastScanStatus = e.code === "token_invalid" ? "token_invalid" : "error";
@@ -414,42 +533,105 @@ async function scanAccount(acc, worker) {
     // does not exist any more". One extra token-less query settles it, and only a
     // definite `gone` upgrades the verdict — an UNKNOWN (rate limit, 5xx) leaves
     // token_invalid standing, exactly as before.
+    //
+    // Except for an account ALREADY known to be gone: there, only a definite
+    // "exists" (it came back) may demote the verdict. An inconclusive probe or a
+    // plain scan error proves nothing, and demoting on one sent the row back to
+    // token_invalid, where the tick's sweep re-probed it, stamped a fresh
+    // suspendedAt and announced it as a brand-new ban — every day.
+    let seen = null;
     if (acc.lastScanStatus === "token_invalid" && (acc.login || "")) {
-      const seen = await accountState.probeAccount(acc.login);
-      if (seen === accountState.GONE) {
-        acc.lastScanStatus = "suspended";
-        acc.suspendedAt = acc.suspendedAt || now;
-        acc.lastScanError =
-          "Account no longer exists on Twitch (suspended or deleted)";
-        // The same Twitch account often exists twice: here as a deployed
-        // BotAccount and again as the AvailableAccount pool row it came from.
-        // Marking only this side leaves the twin looking alive until the pool's
-        // own once-a-day probe happens to reach it, and the suspension sweep
-        // then reports that stale twin as a BRAND NEW ban — measured on prod,
-        // 50 of the 67 "newly banned" accounts in the 2026-08-18 Telegram alert
-        // were re-discoveries of bans already announced on 08-05/06/10/11.
-        // Propagating immediately is what keeps one ban to one notification.
-        await suspendedAccounts
-          .propagateSuspensionToPool([acc.login])
-          .catch(() => {});
-      }
+      seen = await accountState.probeAccount(acc.login);
+    }
+    if (prevStatus === "suspended" && seen !== accountState.EXISTS) {
+      acc.lastScanStatus = "suspended";
+      acc.lastScanError = SUSPENDED_ERROR;
+    } else if (seen === accountState.GONE) {
+      acc.lastScanStatus = "suspended";
+      acc.suspendedAt = acc.suspendedAt || now;
+      acc.lastScanError = SUSPENDED_ERROR;
+      if (!prevSuspendedAt) noteNewBan(acc, prevStatus);
+      // The same Twitch account often exists twice: here as a deployed
+      // BotAccount and again as the AvailableAccount pool row it came from.
+      // Marking only this side leaves the twin looking alive until the pool's
+      // own once-a-day probe happens to reach it, and the suspension sweep
+      // then reports that stale twin as a BRAND NEW ban — measured on prod,
+      // 50 of the 67 "newly banned" accounts in the 2026-08-18 Telegram alert
+      // were re-discoveries of bans already announced on 08-05/06/10/11.
+      // Propagating immediately is what keeps one ban to one notification.
+      await suspendedAccounts
+        .propagateSuspensionToPool([acc.login])
+        .catch(() => {});
     }
     await acc.save();
+    logStatusChange(acc, prevStatus, worker);
     worker.errors++;
     state.sessionErrors++;
     state.lastError = acc.lastScanError;
     return { ok: false, error: acc.lastScanError };
   }
 
+  // A sale may have arrived while Twitch was answering. Held new drops remain
+  // held in either state, but a former owner must not keep a farm exemption.
+  if (skinPolicy.enrolled) {
+    try {
+      const currentPolicy = await skinAccountFarm.policyForAccount(acc);
+      if (!currentPolicy.enrolled) throw new Error("The skin-account reservation disappeared during the scan");
+      skinPolicy = currentPolicy;
+    }
+    catch (error) {
+      await skinAccountFarm.stopFarm(skinPolicy.skin, "Ownership could not be rechecked").catch(() => {});
+      throw error;
+    }
+  }
   const { twitchId, login, drops, inProgress } = inv;
+  if (skinPolicy.enrolled && twitchId && String(twitchId) !== String(skinPolicy.skin.twitchId)) {
+    const error = "Twitch inventory identity does not match the reserved account";
+    await skinAccountFarm.stopFarm(skinPolicy.skin, error).catch(() => {});
+    acc.lastScanAt = now;
+    acc.lastScanStatus = "error";
+    acc.lastScanError = error;
+    await acc.save();
+    worker.errors++;
+    state.sessionErrors++;
+    state.lastError = error;
+    return { ok: false, error };
+  }
   const newDrops = await upsertDrops(
     acc._id,
     "BotAccount",
     login || acc.login || "",
     drops,
+    skinPolicy,
   );
+  if (skinPolicy.enrolled && !skinPolicy.allowed) {
+    await skinAccountFarm.stopFarm(skinPolicy.skin, skinPolicy.reason).catch((error) =>
+      console.error("dropScanner: skin-account stop needs retry: " + error.message),
+    );
+  }
   if (twitchId) acc.twitchId = twitchId;
   if (login && !acc.login) acc.login = login;
+  // An account sold WHOLE for its unclaimed drops (utils/autofarmStock — its
+  // bot record carries the "unclaimed-sale:…" tag) belongs to its buyer, and so
+  // does every drop it shows from now on: the ones its bot claimed in the hours
+  // before the sale that no scan had logged yet, and whatever the buyer claims
+  // later. Logged as free stock they would put a sold login back on the shelf
+  // of every claimed-bundle seller (they pick by drop, never by account). So
+  // whatever this scan just logged, or left unsold, is stamped sold with it.
+  if (acc.soldAt && /^unclaimed-sale(:|$)/.test(String(acc.soldToUsername || ""))) {
+    await DropLog.updateMany(
+      { account: acc._id, soldAt: null },
+      {
+        $set: {
+          soldAt: acc.soldAt,
+          soldToUsername: acc.soldToUsername,
+          soldSetId: String(acc.soldSetId || ""),
+        },
+      },
+    ).catch((e) =>
+      console.error("dropScanner: sold-account stamp failed for " + maskedLogin(acc) + ": " + e.message),
+    );
+  }
   // Once a game on this account is SOLD to a buyer or CONNECTED (buyer took
   // delivery), farming it again is wasted and could interfere with the buyer,
   // so remove just that game from the account's bot-config FavouriteGames
@@ -483,6 +665,9 @@ async function scanAccount(acc, worker) {
     }
     const stopGames = [...new Set([...connectedGames, ...realSoldGames])];
     for (const game of stopGames) {
+      // A linked game is expected for an explicitly owned skin product. The
+      // exception expires with ownership/sale checks and covers one game only.
+      if (skinPolicy.allowed && String(game).trim().toLowerCase() === skinPolicy.allowedGame) continue;
       try {
         const r = await stopFarmingGame(acc, game);
         if (r.changed) {
@@ -500,11 +685,18 @@ async function scanAccount(acc, worker) {
     }
   }
   acc.dropCount = await DropLog.countDocuments({ account: acc._id });
-  // Farming-progress bookkeeping (see BotAccount.inProgressCount). Only
-  // UNCLAIMED entries count as work left: a claimed drop is already in the
-  // account's inventory and needs no further watch time. Recorded, not acted
-  // on — read the caveat on the schema fields before anything stops a bot.
-  const pending = (inProgress || []).filter((d) => !d.claimed);
+  // Farming-progress bookkeeping (see BotAccount.inProgressCount). "Pending" =
+  // work still left, which means unclaimed AND not yet complete. A claimed drop
+  // is already in inventory; a drop at 100% but UNCLAIMED is also done farming —
+  // no-claim games (Overwatch/R6) never claim, and esports/event drops arrive
+  // with requiredMinutes=0 so they land complete instantly. Counting those kept
+  // finished no-claim bots looking permanently "working", so they never parked
+  // (this is exactly why twitchbotx20 read as farming when it was done). A drop
+  // is pending only while it still needs watch time: required>0 and current<required
+  // — and only while its campaign is live: Twitch keeps ENDED campaigns in the
+  // inventory (status "EXPIRED"), and one half-watched drop of one kept a bot
+  // awake for days farming nothing (twitchInventory.isPendingDrop, 2026-10-25).
+  const pending = (inProgress || []).filter(isPendingDrop);
   acc.inProgressCount = pending.length;
   acc.inProgressGames = [
     ...new Set(pending.map((d) => d.game).filter(Boolean)),
@@ -541,6 +733,7 @@ async function scanAccount(acc, worker) {
   acc.lastScanStatus = "ok";
   acc.lastScanError = "";
   await acc.save();
+  logStatusChange(acc, prevStatus, worker);
   worker.newDrops += newDrops;
   state.sessionNewDrops += newDrops;
   return { ok: true, newDrops, total: acc.dropCount };
@@ -550,7 +743,7 @@ async function scanAccount(acc, worker) {
 // server. Runs on a dedicated ephemeral server lane so it neither blocks nor is
 // blocked by the rotation lanes; the in-flight set is what actually stops it
 // racing a background scan of the same account.
-async function scanAccountNow(id) {
+async function scanAccountNow(id, options = {}) {
   const sid = String(id);
   if (inFlight.has(sid)) {
     return { ok: false, error: "This account is already being scanned" };
@@ -559,6 +752,7 @@ async function scanAccountNow(id) {
   if (!acc) return { ok: false, error: "Account not found" };
   inFlight.add(sid);
   const w = makeWorker(LOCAL_HOST);
+  if (options.actor) w.auditActor = options.actor;
   w.scanning = true;
   w.currentLogin = maskedLogin(acc);
   try {
@@ -864,4 +1058,5 @@ module.exports = {
   setIntervalMs,
   backfillItemKeys,
   upsertDrops,
+  __test: { scanAccount, flushBanNews, banNews },
 };

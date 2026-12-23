@@ -25,17 +25,20 @@ const {
   invalidateExclusions,
 } = require("../utils/archiveExclusions");
 const archiveSnapshot = require("../utils/archiveSnapshot");
+const unclaimedAutoList = require("../utils/unclaimedAutoList");
+const {
+  lookupAccountByUsername,
+  suggestUsernames,
+  // Re-picks the most authoritative token AFTER the Epic rows are filtered out.
+  pickPrimary,
+} = require("../utils/accountLookup");
+const { logEvent, actorFromReq } = require("../utils/systemLog");
 
 // Reservation tags written by the marketplace fulfillers into
 // DropLog.soldToUsername. A drop carrying one is attached to a live
 // listing, not sold to anyone yet.
-const MARKET_CLAIM_TAGS = [
-  "gameflip",
-  "ggsel",
-  "digiseller",
-  "funpay",
-  "zeusx",
-];
+const { MARKET_CLAIM_TAGS } = require("../utils/marketClaimTags");
+const { chooseHome } = require("../utils/botAccountMirror");
 
 const router = express.Router();
 
@@ -349,6 +352,161 @@ router.get("/drops-archive/accounts", requireSuperadmin, async (req, res) => {
 });
 
 // ------------------------------------------------------------------
+// Username -> client token (for the Twitch inventory checker)
+// ------------------------------------------------------------------
+// twitch-inventory.html can only ask Twitch anything with an account's live
+// ClientSecret, which until now had to be pasted by hand or arrive through the
+// Bots page's "Check drops" link. This resolves a LOGIN to that token out of
+// whichever collection the account currently lives in — bot, pool, unclaimed,
+// supplied stock or renter inventory — so the operator can type a username
+// instead of first hunting down its token.
+//
+// Superadmin + session gated: it hands back a live Twitch token, the same
+// secret /twitch-inventory.html already receives in its URL hash today. It asks
+// accountLookup for NO credentials, so no password or email is ever decrypted
+// on this path, and Epic rows are dropped — their token is an Epic refresh
+// token, which Twitch's GQL would only reject.
+//
+// A miss returns 404 plus prefix suggestions, so a half-remembered login is
+// recoverable without a second endpoint.
+const TOKEN_LOOKUP_SOURCE_LABEL = {
+  bot: "Drops Archive bot",
+  pool: "Account pool",
+  unclaimed: "No-claim farm",
+  supplied: "Supplied stock",
+  renter: "Renter inventory",
+};
+
+// One short human line per match, so the operator can tell two rows for the
+// same login apart (which bot it sits on, what the pool thinks of it).
+function tokenSourceDetail(s) {
+  const m = s.meta || {};
+  const bits = [];
+  if (s.source === "bot") {
+    if (m.host) bits.push(m.host + (m.container ? " / " + m.container : ""));
+    if (m.configFile) bits.push(m.configFile);
+    if (m.enabled === false) bits.push("disabled");
+    if (m.soldAt) bits.push("sold");
+  } else if (s.source === "pool") {
+    if (m.status) bits.push(m.status);
+    if (Array.isArray(m.soldGames) && m.soldGames.length) {
+      bits.push("sold: " + m.soldGames.join(", "));
+    }
+  } else if (s.source === "unclaimed") {
+    if (m.game) bits.push(m.game);
+    if (m.status) bits.push(m.status);
+    if (m.soldAt) bits.push("sold");
+  } else if (s.source === "supplied") {
+    if (m.market) bits.push(m.market);
+    if (m.status) bits.push(m.status);
+  } else if (s.source === "renter") {
+    if (m.host) bits.push(m.host);
+    if (m.enabled === false) bits.push("disabled");
+  }
+  return bits.join(" · ");
+}
+
+router.get(
+  "/drops-archive/account-token",
+  requireSuperadmin,
+  async (req, res) => {
+    const username = String(req.query.username || "").trim();
+    if (!username) {
+      return res
+        .status(400)
+        .json({ success: false, message: "Username required" });
+    }
+
+    let result;
+    try {
+      result = await lookupAccountByUsername(username, {
+        includeCredentials: false,
+      });
+    } catch (err) {
+      console.error("drops-archive account-token error:", err.message);
+      return res.status(500).json({ success: false, message: "Server error" });
+    }
+
+    // Twitch tokens only — an Epic refresh token is not something this page can
+    // use, and offering it would only produce a confusing Twitch error.
+    const sources = (result.sources || []).filter(
+      (s) => s.tokenType === "twitch_client_secret",
+    );
+    const withToken = sources.filter((s) => s.clientToken);
+    const { clientToken, primarySource } = pickPrimary(withToken);
+
+    // The same login can carry DIFFERENT tokens in different collections (a
+    // pool row whose secret has since been rotated on the bot, say). Offer each
+    // distinct token so the operator can try the other one when the first is
+    // dead, instead of going back to hunting by hand.
+    const byToken = new Map();
+    for (const s of withToken) {
+      const opt = byToken.get(s.clientToken) || {
+        clientToken: s.clientToken,
+        login: s.login || username,
+        sources: [],
+      };
+      opt.sources.push(s.source);
+      byToken.set(s.clientToken, opt);
+    }
+
+    logEvent({
+      category: "accounts",
+      action: "ui_token_lookup",
+      actor: actorFromReq(req),
+      severity: "info",
+      subject: username,
+      detail: result.found
+        ? "inventory-checker token lookup hit (" + sources.length + " source(s))"
+        : "inventory-checker token lookup miss",
+      meta: {
+        found: result.found,
+        twitchSources: sources.length,
+        withToken: withToken.length,
+        primarySource,
+      },
+    });
+
+    if (!sources.length) {
+      let suggestions = [];
+      try {
+        suggestions = await suggestUsernames(username);
+      } catch {
+        /* suggestions are a nicety; a miss is still a clean 404 */
+      }
+      return res.status(404).json({
+        success: false,
+        code: "not_found",
+        username,
+        found: false,
+        suggestions,
+        message: "No account with that username.",
+      });
+    }
+
+    // Found, but possibly tokenless (a bot row whose secret was never stored,
+    // an unclaimed row with no pool parent). That is a real answer, not an
+    // error — the page says so instead of pretending the login doesn't exist.
+    return res.json({
+      success: true,
+      found: true,
+      username,
+      login: (withToken[0] || sources[0]).login || username,
+      clientToken,
+      primarySource,
+      sources: sources.map((s) => ({
+        source: s.source,
+        label: TOKEN_LOOKUP_SOURCE_LABEL[s.source] || s.source,
+        login: s.login || "",
+        hasToken: !!s.clientToken,
+        detail: tokenSourceDetail(s),
+      })),
+      options: [...byToken.values()],
+    });
+  },
+);
+
+// ------------------------------------------------------------------
 // Bad-token accounts (dead accounts) — their own tab + bulk removal
 // ------------------------------------------------------------------
 // List every account with a dead token. This is the "one spot" they live in;
@@ -633,7 +791,7 @@ router.post(
       const acc = await BotAccount.findByIdAndUpdate(
         req.params.id,
         { $inc: { copiedCount: 1 }, $set: { lastCopiedAt: new Date() } },
-        { new: true },
+        { returnDocument: "after" },
       ).lean();
       if (!acc) {
         return res
@@ -688,6 +846,8 @@ router.get(
                     $and: [
                       { $ne: ["$connected", true] },
                       { $eq: [{ $ifNull: ["$soldAt", null] }, null] },
+                      // expired on Twitch = not available (dropReservation)
+                      require("../utils/dropReservation").notExpiredExpr(),
                     ],
                   },
                   1,
@@ -847,7 +1007,12 @@ router.post(
       const idRe = new RegExp("(^|,\\s*)" + String(acc._id) + "(\\s*,|$)");
       const listings = await MarketplaceListing.find({
         status: "active",
-        accountId: idRe,
+        $or: [
+          { accountId: idRe },
+          // Bulk packs keep their accounts in units[] (docs/bulk-packs/CONTRACT.md);
+          // detachAccountFromListing hands those rows to the bulk system.
+          { bulkOfferId: { $ne: null }, "units.accountId": String(acc._id) },
+        ],
       }).lean();
       for (const row of listings) {
         if (!(await listingSellsGame(row, gameLabel))) continue;
@@ -860,6 +1025,39 @@ router.post(
         warnings.push(...r.warnings);
       }
 
+      // Cross-mark into the Unclaimed farm. Handing this account to a buyer
+      // spends the WHOLE account, so any unclaimed-farm listing it still backs
+      // must come down too — not just the sold game. Flag the matching pool row
+      // manualSold=true and delist it from every unclaimed row it still backs
+      // right now (the same reactive path the no-claim / web-token consoles'
+      // manual-sold tick uses); the auto-list pass's own sweep stays as the
+      // backstop. Matched by the account's canonical clientSecret; a no-op when
+      // the account isn't pooled.
+      let unclaimedFlagged = 0;
+      let unclaimedDelisted = 0;
+      if (acc.clientSecret) {
+        const pooled = await AvailableAccount.findOne(
+          { clientSecret: acc.clientSecret },
+          { _id: 1, manualSold: 1 },
+        ).lean();
+        if (pooled) {
+          if (!pooled.manualSold) {
+            const r = await AvailableAccount.updateOne(
+              { _id: pooled._id },
+              { $set: { manualSold: true } },
+            ).catch(() => null);
+            unclaimedFlagged = (r && r.modifiedCount) || 0;
+          }
+          const removal = await unclaimedAutoList
+            .removeManualSoldOwner({
+              poolAccountId: String(pooled._id),
+              actor: "drops-archive mark-sold",
+            })
+            .catch(() => null);
+          unclaimedDelisted = (removal && removal.removed) || 0;
+        }
+      }
+
       bustDropCache();
       res.json({
         success: true,
@@ -869,10 +1067,15 @@ router.post(
           " " +
           gameLabel +
           " drop(s) sold on " +
-          (acc.login || String(acc._id)),
+          (acc.login || String(acc._id)) +
+          (unclaimedFlagged || unclaimedDelisted
+            ? " (also removed from the Unclaimed farm)"
+            : ""),
         reserved: upd.modifiedCount,
         detached,
         warnings,
+        unclaimedFlagged,
+        unclaimedDelisted,
       });
     } catch (err) {
       console.error("drops-archive mark-sold error:", err.message);
@@ -954,6 +1157,38 @@ let lastDuplicates = null;
 // the deploy paste (botConfigRoutes) and the pool import mirror too, not just
 // this manual sync.
 
+// Which config entry a synced BotAccount row should name, for one token, given
+// every copy the walk found. Pure; the rules are utils/botAccountMirror's
+// chooseHome (scripts/reconcile-host-ledger.js uses the same one):
+//   * the ENABLED copy wins. The walk used to upsert file by file, so the last
+//     file read won — a token retired (disabled) in config_44 and live in
+//     config_42 was recorded as disabled in config_44, and the retro-reaper,
+//     which keeps an account claimed only while BotAccount says enabled, could
+//     then hand a running account back to the pool.
+//   * two enabled copies are a conflict: reported as a duplicate, not written.
+//   * a renter stack is never an operator home. Renting REQUIRES the operator
+//     placement to be empty (dedupeAccounts blocks on a non-empty configFile and
+//     the renter pool picker reads it as "deployed"), so the walk writing renter
+//     configs into BotAccount broke re-adding those accounts. An existing row
+//     is cleared instead, as scripts/reconcile-host-ledger.js does; none is
+//     created.
+//   * this walk does not read the no-claim fleet, so a DISABLED operator copy
+//     never overwrites a row that names a no-claim bot: fleetIntegrity switches
+//     off a no-claim account that lands in a regular config, and that disabled
+//     copy says nothing about the no-claim bot it really farms in.
+// Returns { write: entry }, { clear: true } or { skip: "conflict" | "noclaim" }.
+function syncPlacement(hits, existingContainer) {
+  const pick = chooseHome(hits);
+  if (pick.conflict) return { skip: "conflict" };
+  const home = pick.home;
+  if (!home) return { skip: "conflict" };
+  if (home.renter) return { clear: true };
+  if (!home.enabled && /^noclaim-bot-/i.test(String(existingContainer || ""))) {
+    return { skip: "noclaim" };
+  }
+  return { write: home };
+}
+
 async function runSync() {
   let found = 0;
   let inserted = 0;
@@ -962,6 +1197,17 @@ async function runSync() {
   const offlineHosts = [];
   // clientSecret -> every (host, file) it was seen in during this walk.
   const occurrences = new Map();
+  // clientSecret -> every config entry it was seen in, with what a placement
+  // write needs. Written once per token after the walk (syncPlacement).
+  const copies = new Map();
+  const skipped = { conflict: 0, noclaim: 0 };
+  let renterCleared = 0;
+  const RenterBotStack = require("../models/RenterBotStack");
+  const renterFiles = new Set(
+    (await RenterBotStack.find({}, { host: 1, file: 1 }).lean()).map(
+      (s) => s.host + "/" + s.file,
+    ),
+  );
 
   // Sync across every managed host (the local server plus any remote hosts),
   // so accounts running on a Raspberry Pi etc. are tracked too. A host that's
@@ -1000,8 +1246,7 @@ async function runSync() {
       filesRead++;
       const users =
         (data.TwitchSettings && data.TwitchSettings.TwitchUsers) || [];
-      // One bulk upsert per config file instead of a round trip per account.
-      const ops = [];
+      const renter = renterFiles.has(host.id + "/" + file);
       for (const u of users) {
         const token =
           typeof u.ClientSecret === "string" ? u.ClientSecret.trim() : "";
@@ -1014,30 +1259,73 @@ async function runSync() {
           login: u.Login || "",
           enabled: u.Enabled !== false,
         });
-        ops.push({
-          updateOne: {
-            filter: { clientSecret: token },
-            update: {
-              $set: {
-                login: u.Login || "",
-                twitchId: u.Id == null ? "" : String(u.Id),
-                uniqueId: u.UniqueId || "",
-                configFile: file,
-                container: containerForFile(file),
-                host: host.id,
-                enabled: u.Enabled !== false,
-              },
-            },
-            upsert: true,
-          },
+        if (!copies.has(token)) copies.set(token, []);
+        copies.get(token).push({
+          host: host.id,
+          file,
+          renter,
+          enabled: u.Enabled !== false,
+          login: u.Login || "",
+          twitchId: u.Id == null ? "" : String(u.Id),
+          uniqueId: u.UniqueId || "",
         });
       }
-      if (ops.length) {
-        const r = await BotAccount.bulkWrite(ops, { ordered: false });
-        inserted += r.upsertedCount || 0;
-        updated += r.modifiedCount || 0;
-      }
     }
+  }
+
+  // One placement per token, chosen from every copy the walk saw.
+  const tokens = [...copies.keys()];
+  const existing = new Map();
+  for (let i = 0; i < tokens.length; i += 1000) {
+    const rows = await BotAccount.find(
+      { clientSecret: { $in: tokens.slice(i, i + 1000) } },
+      { clientSecret: 1, container: 1 },
+    ).lean();
+    for (const r of rows) existing.set(r.clientSecret, r.container || "");
+  }
+  const ops = [];
+  for (const [token, hits] of copies) {
+    const placement = syncPlacement(hits, existing.get(token));
+    if (placement.clear) {
+      if (!existing.has(token)) continue;
+      renterCleared++;
+      ops.push({
+        updateOne: {
+          filter: { clientSecret: token },
+          update: { $set: { configFile: "", container: "", enabled: false } },
+        },
+      });
+      continue;
+    }
+    if (placement.skip) {
+      skipped[placement.skip]++;
+      continue;
+    }
+    const home = placement.write;
+    ops.push({
+      updateOne: {
+        filter: { clientSecret: token },
+        update: {
+          $set: {
+            login: home.login,
+            twitchId: home.twitchId,
+            uniqueId: home.uniqueId,
+            configFile: home.file,
+            container: containerForFile(home.file),
+            host: home.host,
+            enabled: home.enabled,
+          },
+        },
+        upsert: true,
+      },
+    });
+  }
+  for (let i = 0; i < ops.length; i += 1000) {
+    const r = await BotAccount.bulkWrite(ops.slice(i, i + 1000), {
+      ordered: false,
+    });
+    inserted += r.upsertedCount || 0;
+    updated += r.modifiedCount || 0;
   }
 
   // Any account recorded against a host we successfully read this pass, but
@@ -1089,6 +1377,10 @@ async function runSync() {
     poolClaimed,
     offlineHosts,
     duplicateAccounts: lastDuplicates.length,
+    // Tokens whose row was left as it is, and rows of accounts a renter stack
+    // holds whose operator placement was cleared (see syncPlacement).
+    leftAlone: skipped,
+    renterCleared,
   };
 }
 
@@ -1762,6 +2054,8 @@ router.get(
                           $and: [
                             { $eq: [{ $ifNull: ["$soldAt", null] }, null] },
                             { $ne: ["$connected", true] },
+                            // expired on Twitch = not open (dropReservation)
+                            require("../utils/dropReservation").notExpiredExpr(),
                           ],
                         },
                         1,
@@ -1913,6 +2207,9 @@ function publicSet(s) {
       ? s.accountScopeLogins
       : [],
     sourceType: s.sourceType || "",
+    // "noclaim" = stocked by the no-claim farm, not this archive
+    // (docs/NOCLAIM-SHOP-LISTINGS-CONTRACT.md).
+    stockSource: s.stockSource || "",
     sourceEventKey: s.sourceEventKey || "",
     sourceEventName: s.sourceEventName || "",
     sourceCampaignIds: Array.isArray(s.sourceCampaignIds)
@@ -1962,6 +2259,7 @@ router.get("/drops-archive/sets", requireSuperadmin, async (req, res) => {
               coverStyle: 1,
               coverGame: 1,
               sourceType: 1,
+              stockSource: 1,
               sourceEventName: 1,
               sourceCampaignIds: 1,
               updatedAt: 1,
@@ -1972,7 +2270,7 @@ router.get("/drops-archive/sets", requireSuperadmin, async (req, res) => {
                 $map: {
                   input: { $slice: [{ $ifNull: ["$items", []] }, 4] },
                   as: "i",
-                  in: { $ifNull: ["$i.image", ""] },
+                  in: { $ifNull: ["$$i.image", ""] },
                 },
               },
             },
@@ -1993,6 +2291,7 @@ router.get("/drops-archive/sets", requireSuperadmin, async (req, res) => {
             coverStyle: s.coverStyle || "grid",
             coverGame: s.coverGame || "",
             sourceType: s.sourceType || "",
+            stockSource: s.stockSource || "",
             sourceEventName: s.sourceEventName || "",
             sourceCampaignIds: Array.isArray(s.sourceCampaignIds)
               ? s.sourceCampaignIds
@@ -2018,6 +2317,7 @@ router.get("/drops-archive/sets", requireSuperadmin, async (req, res) => {
           coverStyle: s.coverStyle || "grid",
           coverGame: s.coverGame || "",
           sourceType: s.sourceType || "",
+          stockSource: s.stockSource || "",
           sourceEventName: s.sourceEventName || "",
           sourceCampaignIds: Array.isArray(s.sourceCampaignIds)
             ? s.sourceCampaignIds
@@ -2311,6 +2611,29 @@ router.put("/drops-archive/sets/:id", requireSuperadmin, async (req, res) => {
       return res.status(404).json({ success: false, message: "Not found" });
     }
     const body = req.body || {};
+    // A no-claim set (docs/NOCLAIM-SHOP-LISTINGS-CONTRACT.md §6) is never a
+    // balance-Shop listing, and its items are no-claim drops chosen in the
+    // No-claim picker — the item editor below resolves keys against this
+    // archive instead. Refused before anything is changed; name, note and
+    // price still edit here.
+    const noclaim = set.stockSource === "noclaim";
+    if (noclaim && body.listed !== undefined && !!body.listed) {
+      return res.status(400).json({
+        success: false,
+        message: "A no-claim listing sells on marketplaces only — use Sell on…",
+      });
+    }
+    if (
+      noclaim &&
+      ["itemKeys", "addItemKeys", "removeItemKeys", "itemQuantities"].some(
+        (k) => body[k] !== undefined,
+      )
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Edit a no-claim listing's items from the No-claim picker",
+      });
+    }
     if (typeof body.name === "string" && body.name.trim()) {
       set.name = body.name.trim();
     }
@@ -2329,6 +2652,13 @@ router.put("/drops-archive/sets/:id", requireSuperadmin, async (req, res) => {
       set.price = Math.round(price * 100) / 100;
     }
     if (body.listed !== undefined) set.listed = !!body.listed;
+    // Keep a no-claim set's items exactly as the picker saved them: resolving
+    // them below would restyle unclaimed drops from the archive's claimed
+    // copies (and run an archive aggregation for nothing).
+    if (noclaim) {
+      await set.save();
+      return res.json({ success: true, set: publicSet(set) });
+    }
 
     let keys = set.items.map((i) => i.itemKey);
     if (Array.isArray(body.itemKeys)) keys = body.itemKeys;
@@ -2455,6 +2785,31 @@ router.get(
       if (!set) {
         return res.status(404).json({ success: false, message: "Not found" });
       }
+      // A no-claim set is stocked by the no-claim farm, which this archive
+      // never holds (docs/NOCLAIM-SHOP-LISTINGS-CONTRACT.md §6) — the DropLog
+      // aggregation below would count CLAIMED copies its buyer cannot use.
+      // Required lazily so this route loads, and every archive set answers
+      // exactly as before, even without the no-claim layer.
+      if (set.stockSource === "noclaim") {
+        const st = await require("../utils/noclaimStock").stockForSet(set);
+        return res.json({
+          success: true,
+          set: {
+            id: String(set._id),
+            name: set.name,
+            note: set.note || "",
+            price: Number(set.price) || 0,
+            listed: !!set.listed,
+          },
+          items: set.items || [],
+          accounts: [],
+          fullAccounts: st.covering,
+          bundlesAvailable: st.free,
+          bundlesHeld: st.onManual + st.onAuto,
+          bundlesMissingPassword: 0,
+          noclaim: st,
+        });
+      }
       const keys = (set.items || []).map((i) => i.itemKey);
       if (!keys.length) {
         return res.json({
@@ -2493,6 +2848,8 @@ router.get(
             itemKey: { $in: keys },
             connected: { $ne: true },
             account: accountMatch,
+            // Expired drops are not stock (utils/dropReservation.js).
+            ...require("../utils/dropReservation").notExpiredMatch(),
           },
         },
         {
@@ -2604,6 +2961,8 @@ router.get(
             itemKey: { $in: keys },
             connected: { $ne: true },
             account: accountMatch,
+            // Expired drops are not stock (utils/dropReservation.js).
+            ...require("../utils/dropReservation").notExpiredMatch(),
           },
         },
         {
@@ -2708,4 +3067,9 @@ function warmArchiveViews() {
 router.warmArchiveViews = warmArchiveViews;
 // Exported for tests only — see tests/archiveBustTargets.test.js.
 router.bustTargets = bustTargets;
+// For writers outside /drops-archive/* (routes/noclaimStockRoutes.js creates
+// and edits no-claim sets) whose change must show on the Listings page at once.
+router.bustSetsCache = () => bustDropCache(["sets:"]);
 module.exports = router;
+module.exports.syncPlacement = syncPlacement;
+module.exports.runSync = runSync;

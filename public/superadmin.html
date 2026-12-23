@@ -382,6 +382,8 @@
         margin-top: 18px;
       }
     </style>
+    <!-- Phone menu's closed drawer; keep this last in <head>. -->
+    <link rel="stylesheet" href="/admin-nav.css" />
   </head>
 
   <body>
@@ -693,6 +695,28 @@
           </label>
         </div>
         <div class="switch" style="margin-top: 10px">
+          <input type="checkbox" id="afProbeColdStart" />
+          <label
+            for="afProbeColdStart"
+            style="
+              margin: 0;
+              text-transform: none;
+              font-size: 13.5px;
+              color: var(--ink);
+            "
+          >
+            Probe new games (cold-start) &mdash; when research scores a game
+            below the demand floor ONLY because its market is untested (at most
+            &ldquo;Probe max sellers&rdquo; rival sellers, i.e. a brand-new
+            release nobody lists yet), still farm a small probe batch to test
+            it. A game that scores low WITH real sellers keeps skipping. A probe
+            that sells graduates to a normal farm on its own; one that makes no
+            sales in &ldquo;Probe give-up&rdquo; days is torn down, its accounts
+            recycled, and it isn&rsquo;t re-probed for the cooldown. &ldquo;Probe
+            max games&rdquo; caps how many run at once.
+          </label>
+        </div>
+        <div class="switch" style="margin-top: 10px">
           <input type="checkbox" id="afZeusxAuto" />
           <label
             for="afZeusxAuto"
@@ -707,6 +731,41 @@
             campaign's accounts. ZeusX has no auto-delivery API, so those units
             are handed over in ZeusX chat and marked sold from the Drop Archive.
             Turn this off to stop new ZeusX listings; existing ones stay.
+          </label>
+        </div>
+        <div class="switch" style="margin-top: 10px">
+          <input type="checkbox" id="afPlatiEnabled" />
+          <label
+            for="afPlatiEnabled"
+            style="
+              margin: 0;
+              text-transform: none;
+              font-size: 13.5px;
+              color: var(--ink);
+            "
+          >
+            Auto-list on Plati (Digiseller) &mdash; the auto-farm lister, the
+            no-claim auto-lister and the auto-feed may put new accounts on
+            Plati. Off = no new Plati product and no new account goes there;
+            listings already on Plati stay. While the Plati seller account is
+            blocked, nothing new goes there even when this is on.
+          </label>
+        </div>
+        <div class="switch" style="margin-top: 10px">
+          <input type="checkbox" id="afGgselEnabled" />
+          <label
+            for="afGgselEnabled"
+            style="
+              margin: 0;
+              text-transform: none;
+              font-size: 13.5px;
+              color: var(--ink);
+            "
+          >
+            Auto-list on GGSel &mdash; the auto-farm lister, the no-claim
+            auto-lister and the auto-feed may put new accounts on GGSel. Off =
+            no new GGSel offer and no new account goes there; offers already on
+            GGSel stay.
           </label>
         </div>
         <div class="switch" style="margin-top: 10px">
@@ -762,6 +821,22 @@
           <div class="field" style="max-width: 150px">
             <label>Probe batch size</label>
             <input type="number" id="afProbeSize" min="1" max="30" />
+          </div>
+          <div class="field" style="max-width: 150px">
+            <label>Probe max sellers</label>
+            <input type="number" id="afProbeMaxSellers" min="0" max="20" />
+          </div>
+          <div class="field" style="max-width: 150px">
+            <label>Probe max games</label>
+            <input type="number" id="afProbeMaxGames" min="0" max="50" />
+          </div>
+          <div class="field" style="max-width: 150px">
+            <label>Probe give-up (days)</label>
+            <input type="number" id="afProbeMaxDays" min="1" max="365" />
+          </div>
+          <div class="field" style="max-width: 150px">
+            <label>Probe re-try cooldown (days)</label>
+            <input type="number" id="afProbeCooldownDays" min="0" max="365" />
           </div>
           <div>
             <label>Stock per market (floor)</label>
@@ -1461,12 +1536,23 @@
           $("afAccountsPerBot").value = st.accountsPerBot;
           $("afPoolReserve").value = st.poolReserve;
           $("afProbeSize").value = st.probeSize;
+          $("afProbeColdStart").checked = !!st.probeColdStart;
+          $("afProbeMaxSellers").value =
+            st.probeMaxSellers != null ? st.probeMaxSellers : 1;
+          $("afProbeMaxGames").value =
+            st.probeMaxGames != null ? st.probeMaxGames : 8;
+          $("afProbeMaxDays").value =
+            st.probeMaxDays != null ? st.probeMaxDays : 30;
+          $("afProbeCooldownDays").value =
+            st.probeCooldownDays != null ? st.probeCooldownDays : 90;
           $("afPerMarketStock").value = st.perMarketStock || 3;
           $("afMaxAutoBots").value = st.maxAutoBots;
           $("afMinHoursLeft").value = st.minHoursLeft;
           $("afPlatiCategoryId").value = st.platiCategoryId || "";
           $("afGgselCategoryId").value = st.ggselCategoryId || "";
           $("afZeusxAuto").checked = !!st.zeusxAuto;
+          $("afPlatiEnabled").checked = st.platiEnabled !== false;
+          $("afGgselEnabled").checked = st.ggselEnabled !== false;
           $("afZeusxGames").value = Object.keys(st.zeusxGames || {}).length
             ? JSON.stringify(st.zeusxGames)
             : "";
@@ -1498,12 +1584,19 @@
             accountsPerBot: $("afAccountsPerBot").value,
             poolReserve: $("afPoolReserve").value,
             probeSize: $("afProbeSize").value,
+            probeColdStart: $("afProbeColdStart").checked,
+            probeMaxSellers: $("afProbeMaxSellers").value,
+            probeMaxGames: $("afProbeMaxGames").value,
+            probeMaxDays: $("afProbeMaxDays").value,
+            probeCooldownDays: $("afProbeCooldownDays").value,
             perMarketStock: $("afPerMarketStock").value,
             maxAutoBots: $("afMaxAutoBots").value,
             minHoursLeft: $("afMinHoursLeft").value,
             platiCategoryId: $("afPlatiCategoryId").value,
             ggselCategoryId: $("afGgselCategoryId").value,
             zeusxAuto: $("afZeusxAuto").checked,
+            platiEnabled: $("afPlatiEnabled").checked,
+            ggselEnabled: $("afGgselEnabled").checked,
             zeusxGames: $("afZeusxGames").value,
           });
           showMsg("Auto-farm settings saved.", "ok");

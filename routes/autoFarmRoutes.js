@@ -8,11 +8,16 @@ const settings = require("../utils/settings");
 const hosts = require("../utils/botHosts");
 const botFactory = require("../utils/botFactory");
 const suspendedAccounts = require("../utils/suspendedAccounts");
+const deadTokenRetire = require("../utils/deadTokenRetire");
 const AutoFarmSnapshot = require("../models/AutoFarmSnapshot");
 const AutoFarmEvent = require("../models/AutoFarmEvent");
 const BotAccount = require("../models/BotAccount");
 const autoFarmSnapshot = require("../utils/autoFarmSnapshot");
+const allocationForecast = require("../utils/allocationForecast");
 const { recordAutoFarmEvent } = require("../utils/autoFarmEventLog");
+const autoFarmBundles = require("../utils/autoFarmBundles");
+const autoLister = require("../utils/autoLister");
+const MarketResearch = require("../models/MarketResearch");
 
 const router = express.Router();
 
@@ -198,6 +203,41 @@ router.get(
   },
 );
 
+// READ-ONLY allocation forecast for the Auto farm tab: per live/upcoming event,
+// how many pool accounts the engine will pool + farm, with demand/coverage/
+// revenue context. Heavier than the other sub-endpoints (per-game aggregations
+// + a handful of live Twitch reads), so the whole payload is memoised for
+// ~60s here; the module holds a separate 6h cache for the static drop details,
+// so Twitch is hit at most once per campaign per 6h no matter the load.
+let forecastCache = { at: 0, windowDays: 0, payload: null };
+const FORECAST_TTL_MS = 60 * 1000;
+router.get(
+  "/auto-farm/watcher/forecast",
+  requireSuperadmin,
+  async (req, res) => {
+    try {
+      const windowDays = Math.max(
+        1,
+        Math.min(60, Math.floor(Number(req.query.windowDays) || 14)),
+      );
+      const fresh =
+        forecastCache.payload &&
+        forecastCache.windowDays === windowDays &&
+        Date.now() - forecastCache.at < FORECAST_TTL_MS;
+      const forecast = fresh
+        ? forecastCache.payload
+        : await allocationForecast.getAllocationForecast({ windowDays });
+      if (!fresh) {
+        forecastCache = { at: Date.now(), windowDays, payload: forecast };
+      }
+      res.set("Cache-Control", "private, no-cache");
+      res.json({ success: true, cached: fresh, forecast });
+    } catch (err) {
+      res.status(500).json({ success: false, message: err.message });
+    }
+  },
+);
+
 function taskProjectionForWatcher() {
   return {
     game: 1,
@@ -238,6 +278,9 @@ router.get("/auto-farm/status", requireSuperadmin, async (req, res) => {
       status: "available",
       clientSecret: { $gt: "" },
       lastCheckStatus: { $in: ["", "ok"] },
+      // Mirrors autoFarmer.readyPoolQuery(): a hand-sold account is not supply,
+      // so counting it here would advertise budget the engine cannot spend.
+      manualSold: { $ne: true },
     });
     const farmHost = autoFarmer.resolveFarmHost(af);
     res.json({
@@ -286,11 +329,164 @@ router.get("/auto-farm/tasks", requireSuperadmin, async (req, res) => {
   }
 });
 
+// READ-ONLY: which of a game's farmed events could be sold as ONE bundle, what
+// each would be titled and priced at, and whether stock actually backs it.
+// Publishes nothing — the stacked-bundle sweep does that
+// (docs/AUTOFARM-BUNDLES-CONTRACT.md).
+//
+// ?game= narrows to one game. ?stock=1 adds the verified-holder count, which
+// costs a DropLog aggregation per bundle and so is opt-in. ?fresh=1 bypasses
+// the cache below.
+//
+// The whole answer is cached briefly, because it is a fleet sweep behind a UI
+// panel: without it every page open re-reads every stock-bearing task. Plans
+// only change when a wave finishes farming or a bundle publishes, so a few
+// minutes stale is invisible — and the operator has a Refresh button.
+const BUNDLES_TTL_MS = 5 * 60 * 1000;
+let bundlesCache = { at: 0, key: "", payload: null };
+
+async function buildBundlesPayload({ only, withStock }) {
+  // One game is answered by the single-game path: it reuses the cached fleet
+  // catalog and reads only that game's tasks. Going through the fleet sweep
+  // just to filter it down cost a full 82-game load — 21s measured on prod —
+  // every time the panel's per-card "Check stock" button was pressed.
+  let byGame;
+  if (only) {
+    const exact = await autoFarmBundles.plansForGame(only);
+    byGame = exact.length ? new Map([[only, exact]]) : new Map();
+    // A partial name (or a different casing) still works, at the fleet cost.
+    if (!byGame.size) {
+      const all = await autoFarmBundles.plansForAllGames();
+      byGame = new Map(
+        [...all].filter(([g]) => g.toLowerCase().includes(only.toLowerCase())),
+      );
+    }
+  } else {
+    byGame = await autoFarmBundles.plansForAllGames();
+  }
+  const games = [...byGame.keys()].sort();
+
+  const allPlans = games.flatMap((g) => byGame.get(g) || []);
+  const keys = allPlans.map((p) => p.key);
+  // Two reads for every bundle's live row and sold floor, not two per bundle.
+  const [live, soldFloors] = await Promise.all([
+    autoFarmBundles.liveBundlesForEvents(keys),
+    autoFarmBundles.soldFloorsForEvents(keys),
+  ]);
+
+  // One research read for every game, not one per game.
+  const researchRows = games.length
+    ? await MarketResearch.find({ game: { $in: games } }).lean()
+    : [];
+  const researchByGame = new Map(researchRows.map((r) => [r.game, r]));
+
+  const out = [];
+  let ready = 0;
+  let liveCount = 0;
+  for (const game of games) {
+    const research = researchByGame.get(game) || null;
+    const rows = [];
+    for (const plan of byGame.get(game) || []) {
+      const soldFloorUsd = soldFloors.get(plan.key) || 0;
+      const liveRow = live.get(plan.key) || null;
+      const priced = await autoFarmBundles.priceBundle({
+        plan,
+        game,
+        marketplace: "gameflip",
+        research,
+        soldFloorUsd,
+      });
+      let readyCount = null;
+      if (withStock) {
+        try {
+          readyCount = (
+            await autoLister.pickDeliveryAccounts(
+              { assignedAccounts: plan.logins },
+              plan.logins.length,
+              plan.items,
+            )
+          ).length;
+        } catch {
+          readyCount = null;
+        }
+      }
+      if (liveRow) liveCount += 1;
+      else if (readyCount > 0) ready += 1;
+      rows.push({
+        key: plan.key,
+        event: plan.eventName,
+        full: plan.full,
+        wavesHeld: plan.wavesHeld,
+        wavesTotal: plan.wavesTotal,
+        wavesUnresolved: plan.wavesUnresolved,
+        waves: plan.labels,
+        campaignIds: plan.campaignIds,
+        items: plan.items.length,
+        totalQty: plan.totalQty,
+        assigned: plan.logins.length,
+        title: autoFarmBundles.bundleTitleFor(plan),
+        price: priced ? priced.price : null,
+        priceBasis: priced ? priced.basis : "",
+        priceClamped: priced ? priced.clamped : "",
+        soldFloorUsd,
+        ready: readyCount,
+        live: liveRow
+          ? {
+              marketplace: liveRow.marketplace,
+              externalId: liveRow.externalId,
+              price: liveRow.price,
+              title: liveRow.title,
+            }
+          : null,
+      });
+    }
+    if (rows.length) out.push({ game, bundles: rows });
+  }
+  return {
+    enabled: settings.getAutoFarm().autoFarmEventBundles !== false,
+    withStock,
+    builtAt: new Date(),
+    totals: {
+      bundles: allPlans.length,
+      games: out.length,
+      ready: withStock ? ready : null,
+      live: liveCount,
+    },
+    games: out,
+  };
+}
+
+router.get("/auto-farm/bundles", requireSuperadmin, async (req, res) => {
+  try {
+    const only = String(req.query.game || "").trim();
+    const withStock = req.query.stock === "1" || req.query.stock === "true";
+    const fresh = req.query.fresh === "1" || req.query.fresh === "true";
+    const key = only.toLowerCase() + "|" + (withStock ? "stock" : "plan");
+    if (
+      !fresh &&
+      bundlesCache.payload &&
+      bundlesCache.key === key &&
+      Date.now() - bundlesCache.at < BUNDLES_TTL_MS
+    ) {
+      return res.json({ success: true, cached: true, ...bundlesCache.payload });
+    }
+    const payload = await buildBundlesPayload({ only, withStock });
+    bundlesCache = { at: Date.now(), key, payload };
+    res.json({ success: true, cached: false, ...payload });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+});
+
 // UPDATE settings. maxPerGame is clamped to 30 — the hard business cap.
 router.post("/auto-farm/settings", requireSuperadmin, async (req, res) => {
   try {
     const b = req.body || {};
     const patch = {};
+    // Declared first: recycleCooldownDays below uses it, and a `const` read
+    // before its line throws (every POST carrying that key answered 500).
+    const clamp = (v, lo, hi) =>
+      Math.max(lo, Math.min(hi, Math.floor(Number(v))));
     if ("enabled" in b) patch.enabled = !!b.enabled;
     if ("dryRun" in b) patch.dryRun = !!b.dryRun;
     if ("consolidate" in b) patch.consolidate = !!b.consolidate;
@@ -311,8 +507,6 @@ router.post("/auto-farm/settings", requireSuperadmin, async (req, res) => {
       }
       patch.hostId = id;
     }
-    const clamp = (v, lo, hi) =>
-      Math.max(lo, Math.min(hi, Math.floor(Number(v))));
     if ("maxPerGame" in b) patch.maxPerGame = clamp(b.maxPerGame, 1, 30);
     // Accounts per container. The ceiling is high on purpose: a container costs
     // a fixed ~130 MB of .NET baseline and only ~1.2 MB per account, so packing
@@ -324,8 +518,21 @@ router.post("/auto-farm/settings", requireSuperadmin, async (req, res) => {
       patch.accountsPerBot = clamp(b.accountsPerBot, 1, 200);
     if ("poolReserve" in b) patch.poolReserve = clamp(b.poolReserve, 0, 500);
     if ("probeSize" in b) patch.probeSize = clamp(b.probeSize, 1, 30);
+    // Cold-start probing (probe games research scores low ONLY because their
+    // market is untested — ≈0 rival sellers) + its 30-day stop-loss. Ships OFF.
+    if ("probeColdStart" in b) patch.probeColdStart = !!b.probeColdStart;
+    if ("probeMaxSellers" in b)
+      patch.probeMaxSellers = clamp(b.probeMaxSellers, 0, 20);
+    if ("probeMaxGames" in b) patch.probeMaxGames = clamp(b.probeMaxGames, 0, 50);
+    if ("probeMaxDays" in b) patch.probeMaxDays = clamp(b.probeMaxDays, 1, 365);
+    if ("probeCooldownDays" in b)
+      patch.probeCooldownDays = clamp(b.probeCooldownDays, 0, 365);
     if ("perMarketStock" in b)
       patch.perMarketStock = clamp(b.perMarketStock, 1, 10);
+    // Event bundles (docs/AUTOFARM-BUNDLES-CONTRACT.md). Off = the older
+    // cross-event stack, exactly as before.
+    if ("autoFarmEventBundles" in b)
+      patch.autoFarmEventBundles = !!b.autoFarmEventBundles;
     if ("maxAutoBots" in b) patch.maxAutoBots = clamp(b.maxAutoBots, 1, 50);
     if ("minHoursLeft" in b) patch.minHoursLeft = clamp(b.minHoursLeft, 0, 168);
     // Permanently delete accounts Twitch has deleted. Irreversible, so it is an
@@ -333,12 +540,21 @@ router.post("/auto-farm/settings", requireSuperadmin, async (req, res) => {
     if ("purgeSuspended" in b) patch.purgeSuspended = !!b.purgeSuspended;
     if ("suspendCheckLimit" in b)
       patch.suspendCheckLimit = clamp(b.suspendCheckLimit, 0, 100000);
+    // Retire sold accounts whose token died (utils/deadTokenRetire.js). Opt-in.
+    if ("retireSoldDeadTokens" in b)
+      patch.retireSoldDeadTokens = !!b.retireSoldDeadTokens;
+    if ("deadTokenRetireHours" in b)
+      patch.deadTokenRetireHours = clamp(b.deadTokenRetireHours, 24, 720);
     // Multi-market category ids: numeric strings, empty = unset/auto.
     if ("platiCategoryId" in b)
       patch.platiCategoryId = String(b.platiCategoryId || "").replace(
         /[^0-9]/g,
         "",
       );
+    // Plati / GGSel on/off for every automatic lister (utils/settings.js
+    // platiEnabled, ggselEnabled).
+    if ("platiEnabled" in b) patch.platiEnabled = !!b.platiEnabled;
+    if ("ggselEnabled" in b) patch.ggselEnabled = !!b.ggselEnabled;
     if ("ggselCategoryId" in b)
       patch.ggselCategoryId = String(b.ggselCategoryId || "").replace(
         /[^0-9]/g,
@@ -641,6 +857,25 @@ router.post("/auto-farm/rescan", requireSuperadmin, async (req, res) => {
     res.status(500).json({ error: err.message });
   }
 });
+
+// READ-ONLY: which sold dead-token accounts a retirement pass would take out of
+// their bots right now, which unsold ones it leaves for re-auth, and why the
+// rest are skipped (utils/deadTokenRetire.js). Changes nothing, switch or not.
+router.get(
+  "/auto-farm/dead-token-retire/plan",
+  requireSuperadmin,
+  async (req, res) => {
+    try {
+      const af = settings.getAutoFarm();
+      const report = await deadTokenRetire.plan({
+        hours: Number(req.query.hours) || af.deadTokenRetireHours,
+      });
+      res.json({ ok: true, enabled: af.retireSoldDeadTokens === true, ...report });
+    } catch (err) {
+      res.status(500).json({ error: err.message });
+    }
+  },
+);
 
 // Run the suspended-account sweep on demand, without waiting for a tick.
 // `dryRun` reports what a purge WOULD delete and touches nothing; `purge` is the

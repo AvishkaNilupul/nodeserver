@@ -1,0 +1,1451 @@
+<!DOCTYPE html>
+<html>
+
+<head>
+<script>(function(){try{if(localStorage.getItem('theme')==='dark')document.documentElement.setAttribute('data-theme','dark');}catch(e){}})();</script>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Unclaimed farms</title>
+<style>
+  :root{--bg:#f6f7fb;--surface:#ffffff;--surface-2:#f8fafc;--line:#e7eaf0;--ink:#0f172a;--muted:#6b7280;--accent:#4f46e5;--accent2:#6366f1;--green:#059669;--red:#dc2626;--yellow:#b45309;}
+  html[data-theme="dark"]{--bg:#0e1014;--surface:#161a22;--surface-2:#1e232e;--line:#2a3140;--ink:#e8ebf2;--muted:#9aa3b4;--green:#34d399;--red:#f87171;--yellow:#fbbf24;color-scheme:dark;}
+  html[data-theme="dark"] .nav .links a.active{background:rgba(99,102,241,0.20);}
+  html[data-theme="dark"] .chip.on{background:rgba(52,211,153,.14);}
+  html[data-theme="dark"] .chip.off{background:rgba(248,113,113,.14);}
+  html[data-theme="dark"] .chip.warn{background:rgba(251,191,36,.14);}
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { font-family: "Inter", "Segoe UI", Tahoma, sans-serif; background: var(--bg); color: var(--ink); height: 100vh; display: flex; overflow: hidden; }
+  .nav { width: 236px; background: var(--surface); border-right: 1px solid var(--line); display: flex; flex-direction: column; flex-shrink: 0; }
+  .nav .brand { display: flex; align-items: center; gap: 10px; padding: 18px 20px; border-bottom: 1px solid var(--line); }
+  .nav .brand .mark { width: 34px; height: 34px; border-radius: 10px; background: linear-gradient(135deg, var(--accent2), var(--accent)); display: grid; place-items: center; box-shadow: 0 6px 14px rgba(79,70,229,0.32); }
+  .nav .brand b { font-size: 15px; font-weight: 700; line-height: 1.15; }
+  .nav .brand b span { display: block; font-size: 10.5px; color: var(--muted); font-weight: 500; }
+  .nav .links { padding: 12px; flex: 1; display: flex; flex-direction: column; gap: 4px; overflow-y:auto; }
+  .nav .links a { display: flex; align-items: center; gap: 11px; padding: 11px 13px; border-radius: 10px; color: var(--muted); text-decoration: none; font-size: 14px; font-weight: 500; }
+  .nav .links a:hover { background: var(--surface-2); }
+  .nav .links a.active { background: #eef2ff; color: var(--accent); font-weight: 600; }
+  .nav .me { border-top: 1px solid var(--line); padding: 14px; display: flex; align-items: center; gap: 10px; }
+  .nav .me .av { width: 36px; height: 36px; border-radius: 10px; background: linear-gradient(135deg,#34d399,#10b981); display: grid; place-items: center; color: #fff; font-weight: 700; font-size: 13px; }
+  .nav .me .who b { font-size: 13.5px; display: block; } .nav .me .who span { font-size: 11px; color: var(--muted); }
+  .nav .me .logout { margin-left: auto; width: 32px; height: 32px; border-radius: 9px; border: 1px solid var(--line); background: var(--surface); color: var(--muted); display: grid; place-items: center; cursor: pointer; }
+  .nav .me .logout + .logout { margin-left: 8px; }
+
+  .page { flex: 1; overflow-y: auto; padding: 24px 28px; min-width: 0; display:flex; flex-direction:column; }
+  .page h1 { font-size: 22px; font-weight: 800; }
+  .sub { color: var(--muted); font-size: 13.5px; margin-top: 4px; }
+  .banner { margin: 14px 0; padding: 11px 14px; border-radius: 12px; border:1px solid var(--line); background: var(--surface-2); font-size: 12.5px; color: var(--muted); line-height: 1.5; }
+  .banner b { color: var(--ink); }
+
+  .tabs { display:flex; gap:6px; margin: 14px 0 12px; flex-wrap:wrap; }
+  .tab { font-size:13px; padding:8px 16px; border-radius:10px; border:1px solid var(--line); background:var(--surface); color:var(--muted); cursor:pointer; font-weight:600; }
+  .tab.active { background:var(--accent); color:#fff; border-color:transparent; }
+
+  .stats { display:flex; gap:10px; flex-wrap:wrap; margin: 0 0 14px; }
+  .stat { background: var(--surface); border:1px solid var(--line); border-radius: 12px; padding: 9px 15px; }
+  .stat b { font-size: 18px; display:block; } .stat span { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing:.04em; }
+
+  .panel { background: var(--surface); border: 1px solid var(--line); border-radius: 14px; margin-bottom: 16px; }
+  .panel .hd { padding: 12px 16px; border-bottom: 1px solid var(--line); display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
+  .panel .hd b { font-size: 14.5px; } .panel .bd { padding: 14px 16px; }
+
+  table { width:100%; border-collapse:collapse; font-size:12.5px; }
+  th,td { text-align:left; padding:6px 9px; border-bottom:1px solid var(--line); }
+  th { font-size:10.5px; text-transform:uppercase; color:var(--muted); }
+  .mono { font-family: ui-monospace, Menlo, monospace; font-size:11.5px; }
+  .muted { color:var(--muted); font-size:12.5px; }
+  .chip { font-size: 11px; font-weight: 600; padding: 3px 9px; border-radius: 999px; border:1px solid var(--line); color: var(--muted); background: var(--surface-2); display:inline-block; }
+  .chip.on { color: var(--green); border-color: rgba(5,150,105,.35); }
+  .chip.off { color: var(--red); border-color: rgba(220,38,38,.35); }
+  .chip.warn { color: var(--yellow); border-color: rgba(180,83,9,.35); }
+
+  .btn { border:none; border-radius: 10px; padding: 9px 15px; font-size: 13px; font-weight: 600; cursor: pointer; font-family:inherit; }
+  .btn.primary { background: var(--accent); color: #fff; } .btn.primary:hover{filter:brightness(1.06);}
+  .btn.ghost { background: var(--surface); color: var(--ink); border:1px solid var(--line); } .btn.ghost:hover{background:var(--surface-2);}
+  .btn.danger { background: var(--surface); color: var(--red); border:1px solid var(--line); } .btn.danger:hover{background:#fef2f2;border-color:#fecaca;}
+  .btn.sm { padding: 6px 10px; font-size: 11.5px; }
+  .btn:disabled { opacity:.5; cursor:not-allowed; }
+
+  .sec { flex:1; min-height:0; }
+  .sec.hidden { display:none; }
+  .sec iframe { width:100%; height:100%; min-height:560px; border:1px solid var(--line); border-radius:12px; background:var(--surface); }
+  .pager { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-top:10px; }
+  code { background: var(--surface-2); padding:1px 6px; border-radius:6px; font-size:12px; }
+
+  .arc-bar { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+  .arc-bar .tabs { margin:0; }
+  .arc-bar input[type="search"], .arc-bar select {
+    padding:8px 11px; border-radius:10px; border:1.5px solid var(--line);
+    background:var(--surface-2); color:var(--ink); font-size:13px; outline:none;
+  }
+  .arc-bar input[type="search"] { flex:1; min-width:200px; }
+  tr.clickable { cursor:pointer; }
+  tr.clickable:hover td { background: var(--surface-2); }
+  .arc-chips { white-space:nowrap; }
+  .arc-chips .chip { margin-right:4px; }
+  .arc-game-chip a { text-decoration:none; color:inherit; font-weight:800; }
+
+  .modal-bg { position:fixed; inset:0; background:rgba(15,23,42,.45); display:none; align-items:flex-start; justify-content:center; z-index:130; padding:48px 16px; overflow-y:auto; }
+  .modal-bg.show { display:flex; }
+  .modal { background:var(--surface); border:1px solid var(--line); border-radius:16px; width:100%; max-width:820px; box-shadow:0 20px 50px rgba(0,0,0,.3); }
+  .modal > header { display:flex; align-items:center; gap:12px; padding:16px 20px; border-bottom:1px solid var(--line); }
+  .modal > header b { font-size:16px; }
+  .modal > header .x { margin-left:auto; width:30px; height:30px; border-radius:8px; border:1px solid var(--line); background:var(--surface); color:var(--muted); display:grid; place-items:center; cursor:pointer; padding:0; }
+  .mbody { padding:18px 20px; display:flex; flex-direction:column; gap:14px; }
+
+  /* Bundles panel + reprice / pricing modals */
+  tr.bt-game td { background: var(--surface-2); font-weight:700; }
+  tr.bt-game .chip { margin-left:6px; font-weight:600; }
+  .drift-up { color: var(--green); font-weight:600; } .drift-down { color: var(--red); font-weight:600; }
+  tr.dim td { opacity:.55; }
+  .frm { display:grid; grid-template-columns: 1fr 1fr; gap:12px; }
+  .frm label { display:flex; flex-direction:column; gap:5px; font-size:12px; color:var(--muted); font-weight:600; }
+  .frm label.wide { grid-column: 1 / -1; }
+  .frm label small { font-weight:500; font-size:11px; }
+  .frm input[type="number"], .frm textarea { padding:8px 11px; border-radius:10px; border:1.5px solid var(--line); background:var(--surface-2); color:var(--ink); font-size:13px; outline:none; font-family:inherit; width:100%; }
+  .frm textarea { min-height:84px; font-family: ui-monospace, Menlo, monospace; font-size:12px; resize:vertical; }
+  .frm label.tog { flex-direction:row; align-items:center; gap:8px; color:var(--ink); font-weight:500; padding-top:22px; }
+  .frm label.tog input { width:16px; height:16px; }
+
+  /* Bundles panel header actions, per-game header row, held-creds box */
+  .hd-actions { margin-left:auto; display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+  .bt-head { display:flex; align-items:center; gap:6px; flex-wrap:wrap; }
+  tr.bt-game .bt-head .chip { margin-left:0; }
+  .bt-head .btn { margin-left:auto; }
+  .creds-box { display:none; margin-bottom:12px; padding:10px 12px; border:1px solid var(--line); border-radius:12px; background:var(--surface-2); }
+  .creds-box.show { display:block; }
+  .creds-box .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-bottom:6px; }
+  .creds-box textarea { width:100%; padding:8px 11px; border-radius:10px; border:1.5px solid var(--line); background:var(--surface); color:var(--ink); font-family: ui-monospace, Menlo, monospace; font-size:12px; resize:vertical; outline:none; }
+
+  /* Phone layout (<=720px). admin-nav.js already turns .nav into an off-canvas
+     drawer behind a fixed 54px top bar at <=768px; these rules make the page
+     itself flow on a 375px screen: document scroll instead of the
+     flex/overflow:hidden shell, a horizontally scrolling tab strip, 2-column
+     stats, stacked panels, every table scrolling inside its wrapper, the two
+     modals as full-width sheets, 16px inputs so iOS never zooms. Desktop is
+     untouched. */
+  @media (max-width: 720px) {
+    html, body { overflow-x:hidden; }
+    body { display:block; height:auto; min-height:100vh; overflow:visible; overflow-x:hidden; }
+    .page { display:block; padding:14px 12px 28px; overflow:visible; max-width:100vw; }
+    .page h1 { font-size:19px; }
+    .sub { font-size:12.5px; }
+    .banner { margin:10px 0; padding:10px 12px; font-size:12px; }
+    .tabs { flex-wrap:nowrap; overflow-x:auto; -webkit-overflow-scrolling:touch; scrollbar-width:none; margin:12px 0 10px; padding-bottom:2px; }
+    .tabs::-webkit-scrollbar { display:none; }
+    .tab { flex:0 0 auto; white-space:nowrap; padding:8px 13px; font-size:12.5px; }
+    .stats { display:grid; grid-template-columns:1fr 1fr; gap:8px; margin-bottom:12px; }
+    .stat { padding:8px 11px; min-width:0; }
+    .stat b { font-size:16px; }
+    .stat span { font-size:10px; }
+    .panel { border-radius:12px; margin-bottom:12px; }
+    .panel .hd { padding:10px 12px; gap:8px; }
+    .panel .bd { padding:10px 12px; }
+    .hd-actions { margin-left:0; width:100%; }
+    .bt-head .btn { margin-left:0; }
+    table { min-width:600px; }
+    .btn { padding:9px 13px; }
+    .btn.sm { padding:7px 10px; font-size:12px; }
+    .sec { min-height:0; }
+    .sec iframe { display:block; width:100%; height:calc(100vh - 90px); min-height:480px; border-radius:10px; }
+    .arc-bar input[type="search"] { min-width:0; flex-basis:100%; }
+    .arc-bar select { flex:1 1 auto; min-width:0; }
+    #arcGameChip { margin-left:0 !important; }
+    input, select, textarea { font-size:16px !important; }
+    .modal-bg { padding:0; align-items:stretch; z-index:250; }
+    .modal { max-width:none !important; width:100%; min-height:100%; border-radius:0; border-left:0; border-right:0; display:flex; flex-direction:column; }
+    .modal > header { position:sticky; top:0; z-index:2; background:var(--surface); padding:12px 14px; flex-wrap:wrap; }
+    .modal > header b { font-size:15px; }
+    .mbody { padding:14px 12px 24px; flex:1; }
+    .frm { grid-template-columns:1fr; gap:10px; }
+    .frm label.tog { padding-top:0; }
+  }
+</style>
+<!-- Phone menu's closed drawer; keep this last in <head>. -->
+<link rel="stylesheet" href="/admin-nav.css" />
+</head>
+
+<body>
+<aside class="nav">
+  <div class="brand">
+    <span class="mark"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 2 8.5 12 15 22 8.5 12 2"></polygon><path d="M2 8.5v7L12 22l10-6.5v-7"></path></svg></span>
+    <b>RedeemHub<span>Admin console</span></b>
+  </div>
+  <nav class="links"></nav>
+  <div class="me">
+    <span class="av" id="meAvatar">--</span>
+    <div class="who"><b id="meName">Admin</b><span id="meRole">Seller</span></div>
+    <button class="logout" onclick="toggleTheme()" title="Toggle dark mode"><svg class="t-moon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path></svg><svg class="t-sun" style="display:none" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"></circle><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M6.3 17.7l-1.4 1.4M19.1 4.9l-1.4 1.4"></path></svg></button>
+    <button class="logout" id="logoutBtn" title="Log out"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9"></path></svg></button>
+  </div>
+</aside>
+
+<main class="page">
+  <div style="display:flex;align-items:flex-start;gap:14px;flex-wrap:wrap;">
+    <div>
+      <h1>Unclaimed farms</h1>
+      <div class="sub">No-claim farm — auto-listed, auto-sold, expiry-aware.</div>
+    </div>
+  </div>
+
+  <div class="banner">
+    🛒 <b>Auto-list.</b> One listing per item (a game + its drop set), fed by accounts from both farms with 100%-unclaimed drops, on the same marketplaces as the auto-farm (Gameflip, Digiseller, GGSel — ZeusX stays manual). When a unit sells, Gameflip relists the next account and Digiseller/GGSel restock the same product — one account per buyer. A sold account is spent, never pool-returned; when <b>all</b> of an account's drops expire its unit comes off sale and the account <b>stays in its no-claim bot</b> — it is listed again once it farms new drops.
+  </div>
+
+  <div class="tabs">
+    <button class="tab active" data-sec="autolist">Auto-list</button>
+    <button class="tab" data-sec="noclaim">No-claim farm</button>
+    <button class="tab" data-sec="archive">Drop archive</button>
+  </div>
+
+  <section class="sec" id="sec-autolist">
+    <div class="stats">
+      <div class="stat"><b id="stListed">–</b><span>Listed accounts</span></div>
+      <div class="stat"><b id="stRows">–</b><span>Live listing rows</span></div>
+      <div class="stat"><b id="stSold">–</b><span>Sold</span></div>
+      <div class="stat"><b id="stExpired">–</b><span>Expired</span></div>
+      <div class="stat"><b id="stReleased">–</b><span>Back to pool</span></div>
+      <div class="stat"><b id="stSkipped">–</b><span>Skipped</span></div>
+      <div class="stat"><b id="stRemoved">–</b><span>Manual sold</span></div>
+    </div>
+
+    <div class="panel" id="gamesPanel">
+      <div class="hd">
+        <b>Games at a glance</b>
+        <span class="muted" id="gsNote" style="margin-left:10px;"></span>
+        <button class="btn ghost sm" id="gsBtn" style="margin-left:auto;">Refresh</button>
+      </div>
+      <div class="bd">
+        <div style="overflow-x:auto;">
+          <table>
+            <thead><tr><th>Game</th><th title="accounts in no-claim bots for this game">Farming</th><th title="accounts holding sellable (100%, unclaimed) drops of this game, from the stock snapshot">Holding stock</th><th title="holding stock and on no listing, offer or sale — what could still be sold">Free (idle)</th><th>Auto-listed</th><th>Your shop offers</th><th>Sold 7d</th><th>Sold 30d</th><th title="the running drop campaign that ends first">Wave ends</th></tr></thead>
+            <tbody id="gsBody"><tr><td colspan="9" class="muted" style="padding:14px;">loading…</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <div class="panel" id="bundlesPanel">
+      <div class="hd">
+        <b>Bundles</b>
+        <span class="chip" id="bdLotsFlag" title="unclaimedGameflipLots">lots –</span>
+        <span class="chip" id="bdRepriceFlag" title="unclaimedRepriceExisting">auto-reprice –</span>
+        <span class="muted" id="bdTotal"></span>
+        <span class="hd-actions">
+          <span class="muted" id="bdMsg"></span>
+          <button class="btn ghost sm" id="bdRefreshBtn">Refresh</button>
+          <button class="btn ghost sm" id="repriceBtn">Reprice (dry-run)</button>
+          <button class="btn primary sm" id="pricingBtn">Pricing settings</button>
+        </span>
+      </div>
+      <div class="bd">
+        <div class="creds-box" id="bdCreds"></div>
+        <div style="overflow-x:auto;">
+          <table id="bundleTable">
+            <thead><tr><th>Game</th><th>Event / bundle</th><th>Waves</th><th>Items</th><th>Listed <span style="text-transform:none;font-weight:500;">(GF live/wait · DG · GG)</span></th><th>Lots</th><th>Sold</th><th>Price → Suggested</th></tr></thead>
+            <tbody id="bundleRows"><tr><td colspan="8" class="muted" style="padding:14px;">Loading…</td></tr></tbody>
+          </table>
+        </div>
+        <div id="lotsWrap" style="display:none;margin-top:12px;">
+          <div class="muted" style="margin-bottom:6px;"><b style="color:var(--ink);">Gameflip lots</b> <span id="lotsTotal"></span></div>
+          <div style="overflow-x:auto;">
+            <table>
+              <thead><tr><th>Set</th><th>Lot size</th><th>Price</th><th>Listing</th><th>Status</th></tr></thead>
+              <tbody id="lotRows"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="hd">
+        <b>Auto-list engine</b>
+        <span class="chip" id="stEngine">–</span>
+        <span class="chip" id="stIntegrity">–</span>
+        <span class="muted" id="stLastRun" style="margin-left:auto;"></span>
+      </div>
+      <div class="bd" style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
+        <button class="btn primary sm" id="scanBtn">Scan &amp; list now</button>
+        <button class="btn ghost sm" id="refreshBtn">Check expiry / sales</button>
+        <button class="btn ghost sm" id="pauseBtn">Pause auto</button>
+        <span class="muted" id="runResult"></span>
+      </div>
+    </div>
+
+    <div class="panel" id="driftPanel">
+      <div class="hd">
+        <b>Listing drift check</b>
+        <span class="muted" id="driftSummary" style="margin-left:10px;"></span>
+        <button class="btn ghost sm" id="driftBtn" style="margin-left:auto;">Check listings now</button>
+        <button class="btn primary sm" id="driftFixBtn" style="margin-left:8px;">Apply rebundle fixes</button>
+      </div>
+      <div class="bd">
+        <div class="muted" style="font-size:12px;margin-bottom:8px;">
+          Compares each live auto-lister bundle against the account(s) a buyer would actually get, from the latest inventory scan (the engine refreshes it every ~20&nbsp;min). <span class="chip warn">relist</span> = advertised drops expired off them — on Gameflip the engine takes such a unit off by itself after two short reads and lists the account again with what it holds (GGSel/Plati are paused and left as is); <span class="chip warn">rebundle</span> = the account on sale farmed <em>more</em> of the same event since listing — the automatic rebundle raises Gameflip titles only after a live read confirms it.
+        </div>
+        <div style="overflow-x:auto;">
+          <table>
+            <thead><tr><th>Listing</th><th>Verdict</th><th>Advertised → held</th><th>Fix (run by hand)</th></tr></thead>
+            <tbody id="driftRows"><tr><td colspan="4" class="muted" style="padding:14px;">Click “Check listings now”.</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="hd"><b>Accounts</b> <span class="muted" id="acctTotal" style="margin-left:auto;"></span></div>
+      <div class="bd">
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:10px;">
+          <input id="acctSearch" type="search" placeholder="Search login…" style="flex:1;min-width:200px;padding:8px 11px;border-radius:10px;border:1.5px solid var(--line);background:var(--surface-2);color:var(--ink);font-size:13px;outline:none;" />
+          <select id="acctStatus" style="padding:8px 11px;border-radius:10px;border:1.5px solid var(--line);background:var(--surface-2);color:var(--ink);font-size:13px;outline:none;">
+            <option value="">All statuses</option>
+            <option value="listed">Listed</option>
+            <option value="sold">Sold</option>
+            <option value="expired">Expired</option>
+            <option value="released">Back to pool</option>
+            <option value="skipped">Skipped</option>
+            <option value="removed">Manual sold (removed)</option>
+          </select>
+        </div>
+        <div style="overflow-x:auto;">
+          <table>
+            <thead><tr><th>Account</th><th>Source</th><th>Game</th><th>Drops</th><th>Status</th><th>Listed</th><th style="text-align:right;">Actions</th></tr></thead>
+            <tbody id="acctRows"><tr><td colspan="7" class="muted" style="padding:14px;">Loading…</td></tr></tbody>
+          </table>
+        </div>
+        <div class="pager">
+          <button class="btn ghost sm" id="acctPrev">← Prev</button>
+          <span class="muted" id="acctPage">–</span>
+          <button class="btn ghost sm" id="acctNext">Next →</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="hd"><b>Live listing rows</b> <span class="muted" id="listTotal" style="margin-left:auto;"></span></div>
+      <div class="bd">
+        <div style="overflow-x:auto;">
+          <table>
+            <thead><tr><th>Market</th><th>Title</th><th>Account</th><th>Price</th><th>Status</th><th>Updated</th></tr></thead>
+            <tbody id="listRows"><tr><td colspan="6" class="muted" style="padding:14px;">Loading…</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="sec hidden" id="sec-noclaim"></section>
+
+  <section class="sec hidden" id="sec-archive">
+    <div class="panel">
+      <div class="hd arc-bar">
+        <div class="tabs" id="arcTabs">
+          <button class="tab active" data-asec="item">By item</button>
+          <button class="tab" data-asec="game">By game</button>
+          <button class="tab" data-asec="accounts">Accounts</button>
+        </div>
+        <span id="arcGameChip" style="display:none;margin-left:auto;"></span>
+        <select id="arcStatus">
+          <option value="held">Held (listed + skipped)</option>
+          <option value="listed">Listed</option>
+          <option value="sold">Sold</option>
+          <option value="all">All</option>
+          <option value="expired">Expired</option>
+          <option value="released">Back to pool</option>
+          <option value="skipped">Skipped</option>
+          <option value="removed">Manual sold</option>
+        </select>
+        <select id="arcSource" title="Filter by farm">
+          <option value="">All farms</option>
+          <option value="noclaim">No-claim farm</option>
+        </select>
+        <input id="arcSearch" type="search" placeholder="Search items, games, logins…" />
+        <span class="muted" id="arcResult"></span>
+      </div>
+    </div>
+
+    <div class="panel" id="arcView-item">
+      <div class="hd"><b>By item</b> <span class="muted" id="arcItemTotal" style="margin-left:auto;"></span></div>
+      <div class="bd" style="overflow-x:auto;">
+        <table>
+          <thead><tr><th>Item</th><th>Game</th><th>Accounts</th><th>Farms</th><th>Units</th><th>Status</th></tr></thead>
+          <tbody id="arcItemRows"><tr><td colspan="6" class="muted" style="padding:14px;">Loading…</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="panel" id="arcView-game" style="display:none;">
+      <div class="hd"><b>By game</b> <span class="muted" id="arcGameTotal" style="margin-left:auto;"></span></div>
+      <div class="bd" style="overflow-x:auto;">
+        <table>
+          <thead><tr><th>Game</th><th>Accounts</th><th>Farms</th><th>Items</th><th>Status</th></tr></thead>
+          <tbody id="arcGameRows"><tr><td colspan="5" class="muted" style="padding:14px;">Loading…</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="panel" id="arcView-accounts" style="display:none;">
+      <div class="hd"><b>Accounts</b> <span class="muted" id="arcAcctTotal" style="margin-left:auto;"></span></div>
+      <div class="bd">
+        <div style="overflow-x:auto;">
+          <table>
+            <thead><tr><th>Account</th><th>Source</th><th>Game</th><th>Drops</th><th>Status</th><th>Listed</th><th style="text-align:right;">Actions</th></tr></thead>
+            <tbody id="arcAcctRows"><tr><td colspan="7" class="muted" style="padding:14px;">Loading…</td></tr></tbody>
+          </table>
+        </div>
+        <div class="pager">
+          <button class="btn ghost sm" id="arcAcctPrev">← Prev</button>
+          <span class="muted" id="arcAcctPage">–</span>
+          <button class="btn ghost sm" id="arcAcctNext">Next →</button>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<!-- Item -> accounts modal (mirrors the Drop Archive's delivery picker) -->
+<div class="modal-bg" id="arcItemBg">
+  <div class="modal">
+    <header>
+      <b id="arcItemTitle">Item</b>
+      <button class="x" id="arcItemClose">&times;</button>
+    </header>
+    <div class="mbody" id="arcItemBody"></div>
+  </div>
+</div>
+
+<!-- Reprice plan modal (dry-run first; Apply patches rows whose drift >= unclaimedRepriceDriftPct) -->
+<div class="modal-bg" id="repriceBg">
+  <div class="modal" style="max-width:980px;">
+    <header>
+      <b>Reprice plan</b>
+      <span class="chip" id="repriceMode">dry-run</span>
+      <span class="muted" id="repriceSummary"></span>
+      <button class="x" id="repriceClose">&times;</button>
+    </header>
+    <div class="mbody">
+      <div style="overflow-x:auto;">
+        <table>
+          <thead><tr><th>Market</th><th>Title</th><th>Listing</th><th>Current</th><th>Target</th><th>Drift</th><th>Result</th></tr></thead>
+          <tbody id="repriceRows"><tr><td colspan="7" class="muted" style="padding:14px;">Loading…</td></tr></tbody>
+        </table>
+      </div>
+      <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
+        <span class="muted" id="repriceNote"></span>
+        <button class="btn ghost sm" id="repriceRerun" style="margin-left:auto;">Re-run dry-run</button>
+        <button class="btn primary sm" id="repriceApply" disabled>Apply</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Pricing settings modal (unclaimed* keys only) -->
+<div class="modal-bg" id="pricingBg">
+  <div class="modal" style="max-width:680px;">
+    <header>
+      <b>Unclaimed pricing settings</b>
+      <span class="muted" id="pricingMsg" style="margin-left:auto;"></span>
+      <button class="x" id="pricingClose">&times;</button>
+    </header>
+    <div class="mbody">
+      <form id="pricingForm" class="frm" autocomplete="off">
+        <label>Price floor (USD)<small>unclaimedPriceFloorUsd — absolute floor for any unclaimed row</small>
+          <input type="number" id="prFloor" min="0" step="0.25" required /></label>
+        <label>Item step %<small>unclaimedItemStepPct — +% per extra item (qty counts)</small>
+          <input type="number" id="prStep" min="0" step="1" required /></label>
+        <label>Item cap ×<small>unclaimedItemCapMult — per-item scaling never exceeds this × anchor</small>
+          <input type="number" id="prCap" min="1" step="0.1" required /></label>
+        <label>Full-event bonus %<small>unclaimedFullEventBonusPct — complete-event bundle bonus</small>
+          <input type="number" id="prBonus" min="0" step="1" required /></label>
+        <label class="wide">Per-game floors<small>unclaimedGameFloors — one <code>game=price</code> per line, e.g. <code>overwatch=1.5</code> (substring match like noClaimGames)</small>
+          <textarea id="prGameFloors" placeholder="overwatch=1.5&#10;rainbow six=2"></textarea></label>
+        <label class="wide">Per-game markets<small>unclaimedGameMarkets — one <code>game=market,market</code> per line (gameflip, digiseller, ggsel), e.g. <code>overwatch=gameflip</code>; the other accounts stay unlisted for manual bulk sale. Blank = every enabled market.</small>
+          <textarea id="prGameMarkets" placeholder="overwatch=gameflip&#10;rainbow six=gameflip,ggsel"></textarea></label>
+        <label class="wide">Per-game caps<small>unclaimedGameCaps — one <code>game=N</code> per line, e.g. <code>overwatch=25</code>; accounts above the cap stay unlisted (held for bulk). Blank = engine default.</small>
+          <textarea id="prGameCaps" placeholder="overwatch=25&#10;rainbow six=40"></textarea></label>
+        <label class="tog"><input type="checkbox" id="prRepriceExisting" /> Reprice existing rows periodically <small class="muted">(unclaimedRepriceExisting)</small></label>
+        <label>Reprice drift %<small>unclaimedRepriceDriftPct — only rows drifting at least this much are patched</small>
+          <input type="number" id="prDriftPct" min="1" step="1" required /></label>
+        <label class="tog"><input type="checkbox" id="prLots" /> Publish Gameflip lots <small class="muted">(unclaimedGameflipLots)</small></label>
+        <label>Lot size<small>unclaimedLotSize — accounts per Gameflip lot</small>
+          <input type="number" id="prLotSize" min="2" step="1" required /></label>
+        <label>Lot discount %<small>unclaimedLotDiscountPct</small>
+          <input type="number" id="prLotDiscount" min="0" max="90" step="1" required /></label>
+        <label>Expiry confirm passes<small>unclaimedExpiryConfirmPasses — consecutive empty reads before expiry</small>
+          <input type="number" id="prExpiryPasses" min="1" step="1" required /></label>
+        <div class="wide" style="grid-column:1 / -1;display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
+          <span class="muted">Manual listings (origin manual/auto) are never repriced; lots and repricing stay OFF until you turn them on here.</span>
+          <button type="submit" class="btn primary sm" id="pricingSave" style="margin-left:auto;">Save</button>
+        </div>
+      </form>
+    </div>
+  </div>
+</div>
+
+<script src="/theme.js"></script>
+<script src="/admin-nav.js"></script>
+<script>
+function $(id){return document.getElementById(id);}
+function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');}
+async function api(path,opts){var r=await fetch(path,Object.assign({headers:{'Content-Type':'application/json'}},opts||{}));var j=await r.json().catch(function(){return {};});if(!r.ok||j.success===false)throw new Error(j.message||('HTTP '+r.status));return j;}
+function fmt(d){if(!d)return '–';try{return new Date(d).toLocaleString();}catch(e){return '–';}}
+function chipFor(status){
+  var m={listed:['on','listed'],sold:['off','sold'],expired:['warn','expired'],released:['','back to pool'],skipped:['warn','skipped'],removed:['off','manual sold']}[status]||['','?'+status];
+  return '<span class="chip '+m[0]+'">'+m[1]+'</span>';
+}
+
+var acctPage=1, acctPages=1, acctQuery='', acctStatus='', acctSearchT=null;
+var secLoaded={};
+var arcSub='item', arcStatus='held', arcSource='', arcQuery='', arcSearchT=null;
+var arcPage=1, arcPages=1, arcGame='';
+var arcItemLoadedKey='', arcGameLoadedKey='';
+
+function switchSec(sec){
+  document.querySelectorAll('.tab').forEach(function(b){b.classList.toggle('active',b.dataset.sec===sec);});
+  ['autolist','noclaim','archive'].forEach(function(s){
+    var el=$('sec-'+s); if(!el) return;
+    el.classList.toggle('hidden', s!==sec);
+  });
+  if(sec==='autolist'){ loadState(); loadGamesSummary(); loadBundles(); loadAccounts(); loadListings(); loadDrift(); }
+  if(sec==='noclaim' && !secLoaded.noclaim){ secLoaded.noclaim=true; $('sec-noclaim').innerHTML='<iframe src="/noclaim-farm.html?embed=1" title="No-claim farm"></iframe>'; }
+  if(sec==='archive'){ secLoaded.archive=true; switchArcSub(arcSub); }
+}
+
+async function loadState(){
+  try{
+    var j=await api('/api/unclaimed-auto/state');
+    var c=j.counts||{}, st=j.state||{};
+    $('stListed').textContent=c.listed||0;
+    $('stRows').textContent=c.activeRows||0;
+    $('stSold').textContent=c.sold||0;
+    $('stExpired').textContent=c.expired||0;
+    $('stReleased').textContent=c.released||0;
+    $('stSkipped').textContent=c.skipped||0;
+    $('stRemoved').textContent=c.removed||0;
+    $('stEngine').textContent=(st.paused?'paused':(st.enabled?'auto on':'off'));
+    $('stEngine').className='chip '+(st.paused?'warn':(st.enabled?'on':'off'));
+    var int=j.integrity||{};
+    $('stIntegrity').textContent=(int.ok?'integrity ok':('integrity '+((int.count)||0)+' issue'+(int.count===1?'':'s')));
+    $('stIntegrity').className='chip '+(int.ok?'on':'off');
+    var lr=st.lastRun;
+    $('stLastRun').textContent=lr
+      ? ('last run '+(lr.tookMs!=null?Math.round(lr.tookMs/1000)+'s':'')+
+         (lr.scan?' · listed '+((lr.scan.listed)||0):'')+
+         (lr.scan&&lr.scan.notOwned?' · skipped '+lr.scan.notOwned+' owned by another system':'')+
+         (lr.scan&&lr.scan.retire&&lr.scan.retire.retired?' · '+lr.scan.retire.retired+' sold account(s) taken out of their bots → recycler':'')+
+         (lr.check?' · sold '+((lr.check.sold)||0)+', expired '+((lr.check.expired)||0)+', released '+((lr.check.released)||0)+', removed '+((lr.check.manualSoldRemoved)||0):'')+
+         (lr.check&&lr.check.shrunk?' · '+lr.check.shrunk+' lost part of their bundle → off their listing, re-listing with what they hold':'')+
+         (lr.check&&lr.check.shortStrikes?' · '+lr.check.shortStrikes+' short of their listing (confirming)':'')+
+         (lr.check&&lr.check.shortHeld?' · '+lr.check.shortHeld+' short on a paused market (left as is)':''))
+      : 'never run';
+    $('pauseBtn').textContent=st.paused?'Resume auto':'Pause auto';
+  }catch(e){ $('stEngine').textContent='state error'; }
+}
+
+function acctParams(){
+  var p=new URLSearchParams();
+  p.set('page',acctPage); p.set('pageSize',50);
+  if(acctStatus) p.set('status',acctStatus);
+  if(acctQuery) p.set('q',acctQuery);
+  return p.toString();
+}
+
+async function loadAccounts(){
+  try{
+    var j=await api('/api/unclaimed-auto/accounts?'+acctParams());
+    var total=j.total||0, pages=j.pages||1;
+    if(acctPage>pages && pages>0){ acctPage=pages; return loadAccounts(); }
+    acctPages=pages;
+    $('acctTotal').textContent=total+' account'+(total===1?'':'s');
+    $('acctPage').textContent='page '+acctPage+' of '+pages;
+    $('acctPrev').disabled=acctPage<=1;
+    $('acctNext').disabled=acctPage>=pages;
+    var rows=$('acctRows');
+    if(!j.accounts.length){ rows.innerHTML='<tr><td colspan="7" class="muted" style="padding:14px;">'+(acctQuery||acctStatus?'No matching accounts.':'Nothing listed yet — run “Scan &amp; list now”.')+'</td></tr>'; return; }
+    rows.innerHTML=j.accounts.map(function(a){
+      var note=a.note?'<div class="muted" style="font-size:11px;">'+esc(a.note)+'</div>':'';
+      var acts='<button class="btn danger sm" data-sell="'+a.id+'">Sell</button> <button class="btn ghost sm" data-delist="'+a.id+'">Delist</button>';
+      if(a.status!=='listed') acts='–';
+      return '<tr>'+
+        '<td><b>'+esc(a.login||'(no login)')+'</b>'+note+'</td>'+
+        '<td><span class="chip">'+esc(a.source)+'</span></td>'+
+        '<td>'+esc(a.game||'–')+'</td>'+
+        '<td>'+(a.drops&&a.drops.length?esc(a.drops.length)+' drops':'–')+'</td>'+
+        '<td>'+chipFor(a.status)+'</td>'+
+        '<td class="muted">'+fmt(a.listedAt||a.updatedAt)+'</td>'+
+        '<td style="text-align:right;white-space:nowrap;">'+acts+'</td>'+
+      '</tr>';
+    }).join('');
+  }catch(e){ $('acctRows').innerHTML='<tr><td colspan="7" class="muted" style="padding:14px;">'+esc(e.message)+'</td></tr>'; }
+}
+
+async function loadListings(){
+  try{
+    var j=await api('/api/unclaimed-auto/listings');
+    var rows=j.rows||[];
+    $('listTotal').textContent=rows.length+' row'+(rows.length===1?'':'s');
+    var el=$('listRows');
+    if(!rows.length){ el.innerHTML='<tr><td colspan="6" class="muted" style="padding:14px;">No unclaimed listing rows.</td></tr>'; return; }
+    el.innerHTML=rows.map(function(r){
+      var chip=r.status==='active'?'<span class="chip on">active</span>':(r.status==='sold'?'<span class="chip off">sold</span>':'<span class="chip warn">'+esc(r.status)+'</span>');
+      return '<tr>'+
+        '<td><span class="chip">'+esc(r.marketplace)+'</span> <span class="mono">'+esc(r.externalId)+'</span></td>'+
+        '<td>'+esc(r.title||'')+'</td>'+
+        '<td>'+esc(r.accountLogin||'–')+'</td>'+
+        '<td>$'+esc(Number(r.price||0).toFixed(2))+'</td>'+
+        '<td>'+chip+'</td>'+
+        '<td class="muted">'+fmt(r.updatedAt)+'</td>'+
+      '</tr>';
+    }).join('');
+  }catch(e){ $('listRows').innerHTML='<tr><td colspan="6" class="muted" style="padding:14px;">'+esc(e.message)+'</td></tr>'; }
+}
+
+// ---- Listing drift check (report only) ------------------------------------
+function driftBadge(v){
+  var m={relist:['warn','relist'],rebundle:['warn','rebundle'],ok:['on','ok'],'no-stock':['off','no stock'],unknown:['','no item list']}[v]||['','?'];
+  return '<span class="chip '+m[0]+'">'+esc(m[1])+'</span>';
+}
+function driftItems(arr){
+  return (arr||[]).map(function(i){ return typeof i==='string'?i:(Number(i.qty)>1?(i.name+' ×'+i.qty):i.name); }).join(', ');
+}
+function driftFix(r){
+  // Report only: the operator runs one of these by hand. --shop --apply takes
+  // stale rows down and frees their accounts so the scan relists them; --retitle
+  // rewrites one row up to the fuller bundle its stock now holds.
+  if(r.verdict==='relist') return 'node scripts/unclaimed-listing-audit.js --shop --apply';
+  if(r.verdict==='rebundle') return 'node scripts/unclaimed-listing-audit.js --listing '+r.id+' --retitle --apply';
+  return '';
+}
+async function loadDrift(){
+  var btn=$('driftBtn'); var old=btn?btn.textContent:''; if(btn){btn.disabled=true;btn.textContent='Checking…';}
+  try{
+    var j=await api('/api/unclaimed-auto/listing-health');
+    var rows=j.rows||[]; var c=j.counts||{};
+    var parts=[];
+    if(c.relist) parts.push(c.relist+' relist');
+    if(c.rebundle) parts.push(c.rebundle+' rebundle');
+    if(c['no-stock']) parts.push(c['no-stock']+' no stock');
+    parts.push((c.ok||0)+' ok');
+    $('driftSummary').textContent=rows.length?parts.join(' · '):'';
+    var el=$('driftRows');
+    if(!rows.length){ el.innerHTML='<tr><td colspan="4" class="muted" style="padding:14px;">No active auto-lister bundle rows.</td></tr>'; return; }
+    var flagged=rows.filter(function(r){return r.verdict==='relist'||r.verdict==='rebundle';});
+    var show=flagged.length?flagged:rows;
+    el.innerHTML=show.map(function(r){
+      var adv=driftItems(r.advertised)||'–';
+      var held=driftItems(r.held);
+      var cmd=driftFix(r);
+      var extra='';
+      if(r.added&&r.added.length) extra+='<div class="muted" style="font-size:11px;">+ '+esc(driftItems(r.added))+'</div>';
+      if(r.missing&&r.missing.length) extra+='<div class="muted" style="font-size:11px;">missing '+esc(r.missing.map(function(m){return m.name;}).join(', '))+'</div>';
+      return '<tr>'+
+        '<td><span class="chip">'+esc(r.marketplace)+'</span> '+esc((r.title||'').slice(0,64))+'<div class="mono muted" style="font-size:11px;">'+esc(r.externalId||'')+' · '+r.backing+' acct</div></td>'+
+        '<td>'+driftBadge(r.verdict)+extra+'</td>'+
+        '<td style="font-size:12px;">'+esc(adv)+(held&&held!==adv?('<div class="muted">held: '+esc(held)+' ('+r.heldCount+')</div>'):'')+'</td>'+
+        '<td>'+(cmd?('<code class="mono" style="font-size:11px;word-break:break-all;">'+esc(cmd)+'</code>'):'<span class="muted">—</span>')+'</td>'+
+      '</tr>';
+    }).join('');
+    if(flagged.length && rows.length>flagged.length){
+      el.innerHTML+='<tr><td colspan="4" class="muted" style="padding:10px 14px;font-size:12px;">+ '+(rows.length-flagged.length)+' ok / no-stock row(s) not shown.</td></tr>';
+    }
+  }catch(e){ $('driftRows').innerHTML='<tr><td colspan="4" class="muted" style="padding:14px;">'+esc(e.message)+'</td></tr>'; }
+  finally{ if(btn){btn.disabled=false;btn.textContent=old;} }
+}
+
+// ---------------------------------------------------------------------------
+// Bundles — per-game event bundles held by unclaimed accounts, what is listed
+// where, and the analytics price vs the live price. Reprice runs as a dry-run
+// first; Apply patches only rows whose |drift| >= unclaimedRepriceDriftPct.
+// Pricing settings post the unclaimed* keys only.
+// ---------------------------------------------------------------------------
+
+var pricingCache=null, bundlesCache=[], repriceLast=null;
+
+function bundleToast(msg){ var el=$('bdMsg'); if(el) el.textContent=msg||''; }
+function money(n){ n=Number(n); return isFinite(n)?'$'+n.toFixed(2):'–'; }
+
+// ---- Games at a glance -----------------------------------------------------
+function untilText(at){
+  if(!at) return '—';
+  var ms=new Date(at).getTime()-Date.now();
+  if(!isFinite(ms)) return '—';
+  if(ms<=0) return 'ended';
+  var h=Math.round(ms/3600000);
+  return h<48?('in '+h+' h'):('in '+Math.round(h/24)+' d');
+}
+async function loadGamesSummary(refresh){
+  var body=$('gsBody'); if(!body) return;
+  if(refresh===true) $('gsNote').textContent='refreshing… (a full rebuild can take ~30 s)';
+  try{
+    var j=await api('/api/unclaimed-auto/games-summary'+(refresh===true?'?refresh=1':''));
+    var rows=(j.games||[]).filter(function(g){ return g.farming||g.holdingStock||g.sold30.n||g.autoListed.gameflipLive||g.shopOffers.length; });
+    body.innerHTML=rows.length?rows.map(function(g){
+      var al=g.autoListed||{};
+      var auto='Gameflip '+(al.gameflipLive||0)+' live'+(al.gameflipWaiting?' + '+al.gameflipWaiting+' queued':'')+(al.other?' · other '+al.other:'');
+      var shop=(g.shopOffers||[]).map(function(o){ return esc(o.market)+(o.paused?' (paused)':'')+' — stock '+o.stock+', '+o.delivered7+' sold 7d'; }).join('<br>')||'—';
+      if(g.onShopListings) shop+='<div class="muted" style="font-size:12px;">'+g.onShopListings+' account(s) committed</div>';
+      return '<tr><td><b>'+esc(g.game)+'</b></td><td>'+g.farming+'</td><td>'+g.holdingStock+'</td>'+
+        '<td>'+g.free+(g.freshFree!==g.free?' <span class="muted" title="read recently enough to sell now">('+g.freshFree+' fresh)</span>':'')+'</td>'+
+        '<td>'+auto+'</td><td style="font-size:12px;">'+shop+'</td>'+
+        '<td>'+g.sold7.n+' <span class="muted">'+money(g.sold7.usd)+'</span></td>'+
+        '<td>'+g.sold30.n+' <span class="muted">'+money(g.sold30.usd)+'</span></td>'+
+        '<td title="'+esc(g.waveName||'')+'">'+untilText(g.waveEndsAt)+'</td></tr>';
+    }).join(''):'<tr><td colspan="9" class="muted" style="padding:14px;">No no-claim game has accounts or sales yet.</td></tr>';
+    var sn=j.snapshot;
+    $('gsNote').textContent=(j.cachedAt?'as of '+new Date(j.cachedAt).toLocaleTimeString()+' · ':'')+(sn?('stock snapshot: '+sn.fresh+' of '+sn.accounts+' accounts read recently'):'');
+  }catch(e){ body.innerHTML='<tr><td colspan="9" class="muted" style="padding:14px;">'+esc(e.message)+'</td></tr>'; }
+}
+function pctTxt(n){ n=Number(n); if(!isFinite(n)) return ''; return (n>0?'+':'')+Math.round(n)+'%'; }
+function driftCell(n){
+  n=Number(n);
+  if(!isFinite(n)||Math.abs(n)<0.5) return '<span class="muted">0%</span>';
+  return '<span class="'+(n>0?'drift-up':'drift-down')+'">'+pctTxt(n)+'</span>';
+}
+function driftThreshold(){
+  var p=pricingCache||{};
+  var t=Number(p.repriceDriftPct);
+  return isFinite(t)&&t>=0?t:20;
+}
+
+// GET /pricing returns getUnclaimedPricing(); accept either the bare object
+// or a {success, pricing} envelope.
+async function loadPricing(force){
+  if(pricingCache && !force) return pricingCache;
+  var j=await api('/api/unclaimed-auto/pricing');
+  pricingCache=(j&&j.pricing)?j.pricing:j;
+  renderPricingFlags();
+  return pricingCache;
+}
+function renderPricingFlags(){
+  var p=pricingCache||{};
+  var lf=$('bdLotsFlag'); if(lf){ lf.textContent='lots '+(p.lots?'on':'off'); lf.className='chip '+(p.lots?'on':''); }
+  var rf=$('bdRepriceFlag'); if(rf){ rf.textContent='auto-reprice '+(p.repriceExisting?'on':'off'); rf.className='chip '+(p.repriceExisting?'on':''); }
+}
+
+function itemsCell(items){
+  items=items||[];
+  var qty=items.reduce(function(s,it){ return s+(Number(it.qty)||1); },0);
+  var names=items.map(function(it){ return ((Number(it.qty)||1)>1?(it.qty+'× '):'')+(it.name||''); });
+  return '<span title="'+esc(names.join(', '))+'">'+qty+' item'+(qty===1?'':'s')+'</span>'+
+    (items.length&&items.length!==qty?'<div class="muted" style="font-size:11px;">'+items.length+' distinct</div>':'');
+}
+function wavesCell(ev){
+  if(!ev||!ev.waves||!ev.waves.length) return '<span class="muted">–</span>';
+  var ended=ev.waves.filter(function(w){ return w.ended; }).length;
+  var labels=ev.waves.map(function(w){ return (w.waveLabel||'single')+(w.ended?' (ended)':''); });
+  return '<span title="'+esc(labels.join(' · '))+'">'+ev.waves.length+' wave'+(ev.waves.length===1?'':'s')+'</span>'+
+    (ended?'<div class="muted" style="font-size:11px;">'+ended+' ended</div>':'');
+}
+function listedCell(l){
+  l=l||{}; var gf=l.gameflip||{};
+  return '<span class="mono">GF '+(gf.live||0)+'/'+(gf.waiting||0)+' · DG '+(l.digiseller||0)+' · GG '+(l.ggsel||0)+'</span>';
+}
+function bundleChip(s){
+  if(s.full) return '<span class="chip on">full</span>';
+  if(s.eventKey||s.bundleLabel) return '<span class="chip warn">partial</span>';
+  return '<span class="chip">no event</span>';
+}
+function researchChips(r, noClaim){
+  r=r||{};
+  var out=[];
+  if(noClaim) out.push('<span class="chip">no-claim</span>');
+  if(r.demandScore!=null) out.push('<span class="chip" title="demand score">demand '+esc(Math.round(Number(r.demandScore)||0))+'</span>');
+  if(r.avgSoldPrice) out.push('<span class="chip" title="Gameflip avg sold price">avg sold '+money(r.avgSoldPrice)+'</span>');
+  if(r.lowestOther) out.push('<span class="chip" title="lowest live Gameflip price that is not ours">others from '+money(r.lowestOther)+'</span>');
+  if(r.ownSales!=null) out.push('<span class="chip" title="own sales recorded">own sales '+esc(r.ownSales)+'</span>');
+  return out.join('');
+}
+
+function renderGameRows(g){
+  var sets=g.sets||[], events=g.events||[];
+  var byKey={}; events.forEach(function(ev){ if(ev&&ev.key) byKey[ev.key]=ev; });
+  // held = accounts holding drops but on NO listing (manual bulk-sale stock);
+  // cap = per-game auto-list cap; markets = allowed markets or null (= all).
+  var held=Number(g.held)||0, cap=Number(g.cap)||0;
+  var mk=Array.isArray(g.markets)&&g.markets.length?g.markets.join(', '):'all';
+  var head='<tr class="bt-game"><td colspan="8"><div class="bt-head"><span>'+esc(g.game||'(no game)')+'</span>'+researchChips(g.research, g.noClaim)+
+    '<span class="chip '+(held?'warn':'')+'" title="accounts holding drops but on no listing — manual bulk-sale stock">held '+held+' for bulk</span>'+
+    '<span class="chip" title="per-game auto-list cap (unclaimedGameCaps)">cap '+(cap?esc(cap):'default')+'</span>'+
+    '<span class="chip" title="allowed marketplaces (unclaimedGameMarkets)">markets: '+esc(mk)+'</span>'+
+    '<span class="muted" style="font-weight:500;">'+events.length+' event'+(events.length===1?'':'s')+' · '+sets.length+' bundle'+(sets.length===1?'':'s')+'</span>'+
+    '<button type="button" class="btn ghost sm" data-exportheld="'+esc(g.game||'')+'"'+(held&&g.game?'':' disabled')+' title="Sell held (unlisted) accounts of this game by hand: you choose how many; they are marked SOLD before their login:password lines are shown, so no listing can sell them again, and they leave their bots on the next run — audited">Sell held by hand</button>'+
+    '</div></td></tr>';
+  if(!sets.length) return head+'<tr><td></td><td colspan="7" class="muted">No bundles listed for this game yet.</td></tr>';
+  return head+sets.map(function(s){
+    var ev=s.eventKey?byKey[s.eventKey]:null;
+    var sug=s.suggested||{};
+    var label=s.bundleLabel||s.title||'–';
+    var sub=s.bundleLabel&&s.title&&s.bundleLabel!==s.title?'<div class="muted" style="font-size:11px;">'+esc(s.title)+'</div>':'';
+    var drift=s.driftPct!=null?s.driftPct:(Number(s.price)>0&&sug.price!=null?((Number(sug.price)-Number(s.price))/Number(s.price))*100:null);
+    var priceCell=money(s.price)+' <span class="muted">→</span> '+money(sug.price)+
+      (drift!=null?' '+driftCell(drift):'')+
+      '<div class="muted" style="font-size:11px;">'+(sug.anchorSource?'anchor '+esc(sug.anchorSource):'')+(sug.floor!=null?(sug.anchorSource?' · ':'')+'floor '+money(sug.floor):'')+'</div>';
+    return '<tr data-setid="'+esc(s.setId||'')+'">'+
+      '<td class="muted">'+esc(g.game||'')+'</td>'+
+      '<td><b>'+esc(label)+'</b> '+bundleChip(s)+sub+'</td>'+
+      '<td>'+wavesCell(ev)+'</td>'+
+      '<td>'+itemsCell(s.items)+'</td>'+
+      '<td>'+listedCell(s.listed)+'</td>'+
+      '<td>'+(s.lots||0)+'</td>'+
+      '<td>'+(s.sold||0)+'</td>'+
+      '<td style="white-space:nowrap;">'+priceCell+'</td>'+
+    '</tr>';
+  }).join('');
+}
+
+async function loadBundles(force){
+  var pr=loadPricing(!!force).catch(function(){ return null; });
+  try{
+    var j=await api('/api/unclaimed-auto/bundles');
+    var games=j.games||[];
+    bundlesCache=games;
+    var nSets=games.reduce(function(s,g){ return s+((g.sets||[]).length); },0);
+    $('bdTotal').textContent=nSets+' bundle'+(nSets===1?'':'s')+' · '+games.length+' game'+(games.length===1?'':'s');
+    var rows=$('bundleRows');
+    if(!games.length){ rows.innerHTML='<tr><td colspan="8" class="muted" style="padding:14px;">No unclaimed bundles yet — run “Scan &amp; list now”.</td></tr>'; }
+    else rows.innerHTML=games.map(renderGameRows).join('');
+  }catch(e){ $('bundleRows').innerHTML='<tr><td colspan="8" class="muted" style="padding:14px;">'+esc(e.message)+'</td></tr>'; }
+  await pr;
+  loadLots();
+}
+
+// GET /lots → lotsSummary() + flag state. Key names for the flag are not
+// frozen, so accept enabled / lotsEnabled / flag / pricing.lots and fall back
+// to the cached pricing.
+async function loadLots(){
+  var wrap=$('lotsWrap'); if(!wrap) return;
+  try{
+    var j=await api('/api/unclaimed-auto/lots');
+    var lots=j.lots||j.rows||j.summary||[];
+    var enabled=j.enabled!=null?j.enabled:(j.lotsEnabled!=null?j.lotsEnabled:(j.flag!=null?j.flag:(j.pricing&&j.pricing.lots!=null?j.pricing.lots:(pricingCache&&pricingCache.lots))));
+    if(!lots.length && !enabled){ wrap.style.display='none'; return; }
+    wrap.style.display='';
+    $('lotsTotal').textContent=lots.length+' lot'+(lots.length===1?'':'s')+(enabled?'':' · publishing off');
+    $('lotRows').innerHTML=lots.length?lots.map(function(l){
+      var st=l.status||'–';
+      var chip=st==='active'?'<span class="chip on">active</span>':(st==='sold'?'<span class="chip off">sold</span>':'<span class="chip warn">'+esc(st)+'</span>');
+      return '<tr>'+
+        '<td>'+esc(l.title||l.setId||'–')+'</td>'+
+        '<td>'+esc(l.lotSize||'–')+'</td>'+
+        '<td>'+money(l.price)+'</td>'+
+        '<td><span class="chip">gameflip</span> <span class="mono">'+esc(l.externalId||'–')+'</span></td>'+
+        '<td>'+chip+'</td>'+
+      '</tr>';
+    }).join(''):'<tr><td colspan="5" class="muted" style="padding:10px;">Lots are on but none published yet — a lot needs '+esc((pricingCache&&pricingCache.lotSize)||'N')+' waiting Gameflip accounts on one set.</td></tr>';
+  }catch(e){
+    // Lots are flagged OFF by default; a missing/failed endpoint should not
+    // break the bundles panel.
+    wrap.style.display='none';
+  }
+}
+
+// ---- Sell held by hand (manual bulk sale) ------------------------------------
+// POST /export-creds {game, dryRun:true} answers how many held accounts are free;
+// {game, count} MARKS that many SOLD and answers their text/plain login:password
+// lines (header X-Exported-Count), so the sale bypasses the JSON helper:
+// readonly textarea + Copy + Download .txt.
+
+async function exportHeldCreds(game, btn){
+  game=String(game||'').trim();
+  if(!game) return;
+  if(btn) btn.disabled=true;
+  try{
+    var probe=await api('/api/unclaimed-auto/export-creds',{method:'POST',body:JSON.stringify({game:game,dryRun:true})});
+    var free=Number(probe&&probe.free)||0;
+    if(!free){ bundleToast('No free held '+game+' accounts to sell right now.'); return; }
+    var ans=prompt(free+' held '+game+' account'+(free===1?'':'s')+' can be sold by hand.\n\nHow many are you selling? They are marked SOLD now (no listing can sell them again) and leave their bots on the next run.', String(Math.min(10,free)));
+    if(ans==null) return;
+    var n=parseInt(ans,10);
+    if(!(n>=1)){ bundleToast('Enter how many accounts (1–'+Math.min(free,Number(probe.max)||200)+').'); return; }
+    n=Math.min(n,free,Number(probe.max)||200);
+    if(!confirm('Mark '+n+' '+game+' account'+(n===1?'':'s')+' SOLD and show their logins?\n\nThis is a sale: they come off every listing and leave their bots on the next run (recycler).')) return;
+    bundleToast('selling '+n+' held '+game+' account'+(n===1?'':'s')+' by hand…');
+    var r=await fetch('/api/unclaimed-auto/export-creds',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({game:game,count:n})});
+    if(!r.ok){ var msg='HTTP '+r.status; try{ var ej=await r.json(); if(ej&&ej.message) msg=ej.message; }catch(e){} throw new Error(msg); }
+    var text=await r.text();
+    var got=parseInt(r.headers.get('X-Exported-Count'),10);
+    if(!isFinite(got)) got=text.split(/\r?\n/).filter(Boolean).length;
+    var skipped=parseInt(r.headers.get('X-Skipped-No-Password'),10);
+    var lost=parseInt(r.headers.get('X-Taken-Meanwhile'),10);
+    showBundleCreds(game, text, got, isFinite(skipped)?skipped:0);
+    bundleToast('sold '+got+' by hand for '+game+(isFinite(lost)&&lost?' ('+lost+' taken by another channel meanwhile)':''));
+  }catch(e){ bundleToast('Hand sale failed: '+e.message); }
+  finally{ if(btn) btn.disabled=false; }
+}
+
+function showBundleCreds(game, text, count, skipped){
+  var box=$('bdCreds'); if(!box) return;
+  box.classList.add('show');
+  box.innerHTML='<div class="row"><b style="font-size:13px;">Sold by hand — '+esc(game)+'</b>'+
+    '<span class="muted">'+count+' line'+(count===1?'':'s')+' · login:password · marked SOLD — they leave their bots on the next run'+(skipped?' · '+skipped+' without password skipped':'')+' · audited</span>'+
+    '<button type="button" class="btn ghost sm" id="bdCredsCopyBtn" style="margin-left:auto;">Copy</button>'+
+    '<button type="button" class="btn ghost sm" id="bdCredsDlBtn">Download .txt</button>'+
+    '<button type="button" class="btn ghost sm" id="bdCredsCloseBtn">Close</button></div>'+
+    '<textarea id="bdCredsText" rows="'+Math.min(12,Math.max(3,count))+'" readonly spellcheck="false"></textarea>';
+  $('bdCredsText').value=count?text:'(no exportable credentials — held accounts without a stored password are skipped)';
+  $('bdCredsCopyBtn').disabled=!count;
+  $('bdCredsDlBtn').disabled=!count;
+  $('bdCredsCopyBtn').onclick=function(){
+    copyText(text).then(
+      function(){ bundleToast('copied '+count+' line'+(count===1?'':'s')); },
+      function(){ var ta=$('bdCredsText'); ta.focus(); ta.select(); bundleToast('copy blocked — text selected, press Ctrl/Cmd+C'); });
+  };
+  $('bdCredsDlBtn').onclick=function(){
+    var slug=String(game).toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/^-+|-+$/g,'')||'game';
+    var u=URL.createObjectURL(new Blob([text],{type:'text/plain'}));
+    var a=document.createElement('a'); a.href=u; a.download='unclaimed-held-'+slug+'-'+new Date().toISOString().slice(0,10)+'.txt';
+    document.body.appendChild(a); a.click(); a.remove(); setTimeout(function(){ URL.revokeObjectURL(u); },1000);
+  };
+  $('bdCredsCloseBtn').onclick=function(){ box.classList.remove('show'); box.innerHTML=''; };
+  try{ box.scrollIntoView({block:'nearest',behavior:'smooth'}); }catch(e){}
+}
+
+// ---- Reprice (dry-run → Apply) --------------------------------------------
+
+// POST /reprice returns engine.repriceUnclaimedRows output. The envelope is
+// not frozen (plan may be top-level, under .plan, or under .result), so
+// normalise before rendering.
+function normalizePlan(r){
+  var res=(r&&r.result!=null)?r.result:r;
+  var plan=Array.isArray(res)?res:((res&&(res.plan||res.rows||res.items))||[]);
+  var applied=null;
+  if(res&&!Array.isArray(res)){
+    if(res.applied!=null) applied=res.applied;
+    else if(res.patched!=null) applied=res.patched;
+    else if(res.updated!=null) applied=res.updated;
+  }
+  return { plan:plan, applied:applied, raw:res };
+}
+
+function renderReprice(out, applied){
+  var plan=out.plan||[], thr=driftThreshold();
+  var eligible=plan.filter(function(p){ return Math.abs(Number(p.driftPct)||0)>=thr; });
+  $('repriceMode').textContent=applied?'applied':'dry-run';
+  $('repriceMode').className='chip '+(applied?'on':'warn');
+  $('repriceSummary').textContent=plan.length+' row'+(plan.length===1?'':'s')+' · '+eligible.length+' at ≥'+thr+'% drift'+
+    (applied&&typeof out.applied==='number'?' · '+out.applied+' patched':'');
+  var rows=$('repriceRows');
+  if(!plan.length){ rows.innerHTML='<tr><td colspan="7" class="muted" style="padding:14px;">No active unclaimed rows to reprice.</td></tr>'; }
+  else rows.innerHTML=plan.map(function(p){
+    var d=Number(p.driftPct)||0, hit=Math.abs(d)>=thr;
+    var result='';
+    if(p.error) result='<span class="chip off">'+esc(p.error)+'</span>';
+    else if(p.note) result='<span class="muted">'+esc(p.note)+'</span>';
+    else if(applied) result=hit?'<span class="chip on">'+(p.applied===false?'skipped':'patched')+'</span>':'<span class="muted">below threshold</span>';
+    else result=hit?'<span class="chip warn">will patch</span>':'<span class="muted">below threshold</span>';
+    return '<tr class="'+(hit?'':'dim')+'">'+
+      '<td><span class="chip">'+esc(p.marketplace||'–')+'</span></td>'+
+      '<td>'+esc(p.title||'')+'</td>'+
+      '<td class="mono">'+esc(p.externalId||p.rowId||'–')+'</td>'+
+      '<td>'+money(p.current)+'</td>'+
+      '<td>'+money(p.target)+'</td>'+
+      '<td>'+driftCell(d)+'</td>'+
+      '<td>'+result+'</td>'+
+    '</tr>';
+  }).join('');
+  $('repriceNote').textContent=applied
+    ? 'Rows patched on the marketplaces; DropSet prices updated. Manual listings untouched.'
+    : (eligible.length?'Apply patches the '+eligible.length+' highlighted row'+(eligible.length===1?'':'s')+' (Gameflip / Digiseller / GGSel). Nothing is changed until you click Apply.':'Nothing to apply — every row is within the drift threshold.');
+  $('repriceApply').disabled=applied||!eligible.length;
+}
+
+async function runReprice(apply){
+  $('repriceRows').innerHTML='<tr><td colspan="7" class="muted" style="padding:14px;">'+(apply?'Applying…':'Computing plan…')+'</td></tr>';
+  $('repriceSummary').textContent='';
+  $('repriceNote').textContent='';
+  $('repriceApply').disabled=true;
+  $('repriceRerun').disabled=true;
+  try{
+    await loadPricing(false).catch(function(){ return null; });
+    var r=await api('/api/unclaimed-auto/reprice',{method:'POST',body:JSON.stringify({apply:!!apply})});
+    repriceLast=normalizePlan(r);
+    renderReprice(repriceLast, !!apply);
+    if(apply){ bundleToast('reprice applied'); loadBundles(); loadListings(); loadState(); }
+  }catch(e){
+    $('repriceRows').innerHTML='<tr><td colspan="7" class="muted" style="padding:14px;">'+esc(e.message)+'</td></tr>';
+    $('repriceApply').disabled=true;
+  }finally{ $('repriceRerun').disabled=false; }
+}
+
+function openReprice(){
+  $('repriceBg').classList.add('show');
+  runReprice(false);
+}
+
+// ---- Pricing settings form --------------------------------------------------
+
+function gameFloorsToLines(o){
+  o=o||{};
+  return Object.keys(o).map(function(k){ return k+'='+o[k]; }).join('\n');
+}
+// "game=price" lines → { game: price }. Keys are lowercased substrings, like
+// noClaimGames; blank lines ignored; anything else is a validation error.
+function parseGameFloors(txt){
+  var out={};
+  String(txt||'').split(/\r?\n/).forEach(function(line,i){
+    var s=line.trim(); if(!s) return;
+    var m=s.match(/^(.+?)\s*[=:]\s*\$?(\d+(?:\.\d+)?)\s*$/);
+    if(!m) throw new Error('Per-game floors line '+(i+1)+' must be game=price (got "'+s+'")');
+    var k=m[1].trim().toLowerCase(), v=Number(m[2]);
+    if(!k||!isFinite(v)||v<0) throw new Error('Per-game floors line '+(i+1)+': bad price');
+    out[k]=v;
+  });
+  return out;
+}
+// "game=market,market" lines → { game: [markets] } (unclaimedGameMarkets).
+// Markets are validated client-side against the three unclaimed markets;
+// blank lines ignored; anything else is a validation error.
+var UNCLAIMED_MARKETS=['gameflip','digiseller','ggsel'];
+function gameMarketsToLines(o){
+  o=o||{};
+  return Object.keys(o).map(function(k){ var v=o[k]; return k+'='+(Array.isArray(v)?v.join(','):String(v||'')); }).join('\n');
+}
+function parseGameMarkets(txt){
+  var out={};
+  String(txt||'').split(/\r?\n/).forEach(function(line,i){
+    var s=line.trim(); if(!s) return;
+    var m=s.match(/^(.+?)\s*[=:]\s*(.+)$/);
+    if(!m) throw new Error('Per-game markets line '+(i+1)+' must be game=market,market (got "'+s+'")');
+    var k=m[1].trim().toLowerCase();
+    var list=[]; m[2].split(/[,\s]+/).forEach(function(x){ x=x.trim().toLowerCase(); if(x&&list.indexOf(x)<0) list.push(x); });
+    if(!k) throw new Error('Per-game markets line '+(i+1)+': missing game');
+    if(!list.length) throw new Error('Per-game markets line '+(i+1)+': no markets given');
+    var bad=list.filter(function(x){ return UNCLAIMED_MARKETS.indexOf(x)<0; });
+    if(bad.length) throw new Error('Per-game markets line '+(i+1)+': unknown market '+bad.join(', ')+' (use '+UNCLAIMED_MARKETS.join(', ')+')');
+    out[k]=list;
+  });
+  return out;
+}
+// "game=N" lines → { game: N } (unclaimedGameCaps); N a whole number ≥ 1.
+function gameCapsToLines(o){
+  o=o||{};
+  return Object.keys(o).map(function(k){ return k+'='+o[k]; }).join('\n');
+}
+function parseGameCaps(txt){
+  var out={};
+  String(txt||'').split(/\r?\n/).forEach(function(line,i){
+    var s=line.trim(); if(!s) return;
+    var m=s.match(/^(.+?)\s*[=:]\s*(\d+)\s*$/);
+    if(!m) throw new Error('Per-game caps line '+(i+1)+' must be game=N (got "'+s+'")');
+    var k=m[1].trim().toLowerCase(), v=parseInt(m[2],10);
+    if(!k) throw new Error('Per-game caps line '+(i+1)+': missing game');
+    if(!isFinite(v)||v<1) throw new Error('Per-game caps line '+(i+1)+': cap must be a whole number ≥ 1');
+    out[k]=v;
+  });
+  return out;
+}
+function numField(id, label, opts){
+  opts=opts||{};
+  var v=Number($(id).value);
+  if(!isFinite(v)) throw new Error(label+' must be a number');
+  if(opts.min!=null&&v<opts.min) throw new Error(label+' must be ≥ '+opts.min);
+  if(opts.max!=null&&v>opts.max) throw new Error(label+' must be ≤ '+opts.max);
+  if(opts.int&&Math.floor(v)!==v) throw new Error(label+' must be a whole number');
+  return v;
+}
+
+async function openPricing(){
+  $('pricingMsg').textContent='Loading…';
+  $('pricingBg').classList.add('show');
+  try{
+    var p=await loadPricing(true);
+    $('prFloor').value=p.floorUsd!=null?p.floorUsd:0.75;
+    $('prStep').value=p.itemStepPct!=null?p.itemStepPct:15;
+    $('prCap').value=p.itemCapMult!=null?p.itemCapMult:2.5;
+    $('prBonus').value=p.fullEventBonusPct!=null?p.fullEventBonusPct:25;
+    $('prGameFloors').value=gameFloorsToLines(p.gameFloors);
+    $('prGameMarkets').value=gameMarketsToLines(p.gameMarkets);
+    $('prGameCaps').value=gameCapsToLines(p.gameCaps);
+    $('prRepriceExisting').checked=!!p.repriceExisting;
+    $('prDriftPct').value=p.repriceDriftPct!=null?p.repriceDriftPct:20;
+    $('prLots').checked=!!p.lots;
+    $('prLotSize').value=p.lotSize!=null?p.lotSize:5;
+    $('prLotDiscount').value=p.lotDiscountPct!=null?p.lotDiscountPct:10;
+    $('prExpiryPasses').value=p.expiryConfirmPasses!=null?p.expiryConfirmPasses:2;
+    $('pricingMsg').textContent='';
+  }catch(e){ $('pricingMsg').textContent='Error: '+e.message; }
+}
+
+async function savePricing(){
+  var btn=$('pricingSave');
+  btn.disabled=true;
+  $('pricingMsg').textContent='';
+  try{
+    var body={
+      unclaimedPriceFloorUsd: numField('prFloor','Price floor',{min:0}),
+      unclaimedGameFloors: parseGameFloors($('prGameFloors').value),
+      unclaimedGameMarkets: parseGameMarkets($('prGameMarkets').value),
+      unclaimedGameCaps: parseGameCaps($('prGameCaps').value),
+      unclaimedItemStepPct: numField('prStep','Item step %',{min:0}),
+      unclaimedItemCapMult: numField('prCap','Item cap ×',{min:1}),
+      unclaimedFullEventBonusPct: numField('prBonus','Full-event bonus %',{min:0}),
+      unclaimedRepriceExisting: !!$('prRepriceExisting').checked,
+      unclaimedRepriceDriftPct: numField('prDriftPct','Reprice drift %',{min:1}),
+      unclaimedGameflipLots: !!$('prLots').checked,
+      unclaimedLotSize: numField('prLotSize','Lot size',{min:2,int:true}),
+      unclaimedLotDiscountPct: numField('prLotDiscount','Lot discount %',{min:0,max:90}),
+      unclaimedExpiryConfirmPasses: numField('prExpiryPasses','Expiry confirm passes',{min:1,int:true})
+    };
+    await api('/api/unclaimed-auto/pricing',{method:'POST',body:JSON.stringify(body)});
+    pricingCache=null;
+    await loadPricing(true).catch(function(){ return null; });
+    $('pricingBg').classList.remove('show');
+    bundleToast('pricing saved');
+    loadBundles();
+  }catch(e){ $('pricingMsg').textContent='Error: '+e.message; }
+  finally{ btn.disabled=false; }
+}
+
+// ---------------------------------------------------------------------------
+// Drop archive — read-only browsing over UnclaimedAccount (no-claim rows that
+// never appear in the real Drop Archive). By item / By game /
+// Accounts share one status filter + search box; credentials are fetched per
+// account on click only.
+// ---------------------------------------------------------------------------
+
+function arcToast(msg){ var el=$('arcResult'); if(el) el.textContent=msg; }
+
+function switchArcSub(sub){
+  arcSub=sub;
+  document.querySelectorAll('#arcTabs .tab').forEach(function(b){ b.classList.toggle('active', b.dataset.asec===sub); });
+  ['item','game','accounts'].forEach(function(s){
+    var el=$('arcView-'+s);
+    if(el) el.style.display=(s===sub?'':'none');
+  });
+  renderArcGameChip();
+  loadArchiveView();
+}
+
+function loadArchiveView(){
+  if(arcSub==='item') loadArcItems();
+  else if(arcSub==='game') loadArcGames();
+  else loadArcAccounts();
+}
+
+function statusChips(byStatus){
+  if(!byStatus) return '';
+  return Object.keys(byStatus).filter(function(k){ return byStatus[k]>0; }).map(function(k){
+    var cls=k==='listed'?'on':(k==='sold'||k==='removed'?'off':'warn');
+    return '<span class="chip '+cls+'">'+esc(k)+' '+byStatus[k]+'</span>';
+  }).join(' ');
+}
+// Per-farm split for a rollup row.
+function srcCell(bs){
+  if(!bs) return '<span class="muted">–</span>';
+  var parts=[];
+  if(bs.noclaim) parts.push('<span class="chip">no-claim '+bs.noclaim+'</span>');
+  return parts.length?parts.join(' '):'<span class="muted">–</span>';
+}
+
+async function loadArcItems(){
+  try{
+    var key=arcStatus+'\u0000'+arcQuery;
+    if(arcItemLoadedKey===key) return;
+    arcItemLoadedKey=key;
+    var p=new URLSearchParams(); p.set('status',arcStatus);
+    if(arcSource) p.set('source',arcSource);
+    var j=await api('/api/unclaimed-auto/archive/by-item?'+p.toString());
+    var items=(j.items||[]).filter(function(it){
+      if(!arcQuery) return true;
+      var q=arcQuery.toLowerCase();
+      return (it.name||'').toLowerCase().indexOf(q)>=0 || (it.game||'').toLowerCase().indexOf(q)>=0;
+    });
+    $('arcItemTotal').textContent=items.length+' item'+(items.length===1?'':'s');
+    var rows=$('arcItemRows');
+    if(!items.length){
+      rows.innerHTML='<tr><td colspan="6" class="muted" style="padding:14px;">'+(arcQuery?'No matching items.':'No unclaimed drops logged yet — run “Scan &amp; list now”.')+'</td></tr>';
+      return;
+    }
+    rows.innerHTML=items.map(function(it){
+      return '<tr class="clickable" data-itemkey="'+esc(it.itemKey)+'" data-itemname="'+esc(it.name||'')+'">'+
+        '<td><b>'+esc(it.name||'–')+'</b></td>'+
+        '<td>'+esc(it.game||'–')+'</td>'+
+        '<td>'+it.accounts+'</td>'+
+        '<td class="arc-chips">'+srcCell(it.bySource)+'</td>'+
+        '<td>'+it.units+'</td>'+
+        '<td class="arc-chips">'+(it.byStatus?statusChips(it.byStatus):'<span class="chip">'+esc(arcStatus)+'</span>')+'</td>'+
+      '</tr>';
+    }).join('');
+  }catch(e){ $('arcItemRows').innerHTML='<tr><td colspan="6" class="muted" style="padding:14px;">'+esc(e.message)+'</td></tr>'; }
+}
+
+async function loadArcGames(){
+  try{
+    var key=arcStatus+'\u0000'+arcQuery;
+    if(arcGameLoadedKey===key) return;
+    arcGameLoadedKey=key;
+    var p=new URLSearchParams(); p.set('status',arcStatus);
+    if(arcSource) p.set('source',arcSource);
+    var j=await api('/api/unclaimed-auto/archive/by-game?'+p.toString());
+    var games=(j.games||[]).filter(function(g){
+      if(!arcQuery) return true;
+      return (g.game||'').toLowerCase().indexOf(arcQuery.toLowerCase())>=0;
+    });
+    $('arcGameTotal').textContent=games.length+' game'+(games.length===1?'':'s');
+    var rows=$('arcGameRows');
+    if(!games.length){
+      rows.innerHTML='<tr><td colspan="5" class="muted" style="padding:14px;">'+(arcQuery?'No matching games.':'No games yet.')+'</td></tr>';
+      return;
+    }
+    rows.innerHTML=games.map(function(g){
+      return '<tr class="clickable" data-game="'+esc(g.game)+'">'+
+        '<td><b>'+esc(g.game||'(no game)')+'</b></td>'+
+        '<td>'+g.accounts+'</td>'+
+        '<td class="arc-chips">'+srcCell(g.bySource)+'</td>'+
+        '<td>'+g.items+'</td>'+
+        '<td class="arc-chips">'+(g.byStatus?statusChips(g.byStatus):'<span class="chip">'+esc(arcStatus)+'</span>')+'</td>'+
+      '</tr>';
+    }).join('');
+  }catch(e){ $('arcGameRows').innerHTML='<tr><td colspan="5" class="muted" style="padding:14px;">'+esc(e.message)+'</td></tr>'; }
+}
+
+function renderArcGameChip(){
+  var el=$('arcGameChip');
+  if(!el) return;
+  // The game filter only applies to the Accounts view, so only surface the
+  // chip there — on By item / By game it would look active but do nothing.
+  if(arcGame && arcSub==='accounts'){
+    el.style.display='';
+    el.innerHTML='<span class="chip arc-game-chip">game: '+esc(arcGame)+' <a href="javascript:;" data-cleargame title="Clear game filter">&times;</a></span>';
+  }else{
+    el.style.display='none';
+  }
+}
+
+async function loadArcAccounts(){
+  try{
+    var p=new URLSearchParams();
+    p.set('page',arcPage); p.set('pageSize',50);
+    p.set('status',arcStatus);
+    if(arcSource) p.set('source',arcSource);
+    if(arcQuery) p.set('q',arcQuery);
+    if(arcGame) p.set('game',arcGame);
+    var j=await api('/api/unclaimed-auto/accounts?'+p.toString());
+    var total=j.total||0, pages=j.pages||1;
+    if(arcPage>pages && pages>0){ arcPage=pages; return loadArcAccounts(); }
+    arcPages=pages;
+    $('arcAcctTotal').textContent=total+' account'+(total===1?'':'s');
+    $('arcAcctPage').textContent='page '+arcPage+' of '+pages;
+    $('arcAcctPrev').disabled=arcPage<=1;
+    $('arcAcctNext').disabled=arcPage>=pages;
+    var rows=$('arcAcctRows');
+    if(!j.accounts.length){
+      rows.innerHTML='<tr><td colspan="7" class="muted" style="padding:14px;">'+(arcQuery||arcGame?'No matching accounts.':'No accounts yet.')+'</td></tr>';
+      return;
+    }
+    rows.innerHTML=j.accounts.map(function(a){
+      var note=a.note?'<div class="muted" style="font-size:11px;">'+esc(a.note)+'</div>':'';
+      var acts='<button class="btn ghost sm" data-copypw="'+a.id+'" data-login="'+esc(a.login||'')+'">Copy password</button>';
+      return '<tr>'+
+        '<td><b>'+esc(a.login||'(no login)')+'</b>'+note+'</td>'+
+        '<td><span class="chip">'+esc(a.source)+'</span></td>'+
+        '<td>'+esc(a.game||'–')+'</td>'+
+        '<td>'+(a.drops&&a.drops.length?esc(a.drops.length)+' drops':'–')+'</td>'+
+        '<td>'+chipFor(a.status)+'</td>'+
+        '<td class="muted">'+fmt(a.listedAt||a.updatedAt)+'</td>'+
+        '<td style="text-align:right;white-space:nowrap;">'+acts+'</td>'+
+      '</tr>';
+    }).join('');
+  }catch(e){ $('arcAcctRows').innerHTML='<tr><td colspan="7" class="muted" style="padding:14px;">'+esc(e.message)+'</td></tr>'; }
+}
+
+async function openArcItem(itemKey, itemName){
+  $('arcItemTitle').textContent=(itemName||itemKey);
+  $('arcItemBody').innerHTML='<div class="muted" style="padding:14px;">Loading…</div>';
+  $('arcItemBg').classList.add('show');
+  var d;
+  try{
+    var p=new URLSearchParams(); p.set('itemKey',itemKey); p.set('status',arcStatus);
+    d=await api('/api/unclaimed-auto/archive/item-accounts?'+p.toString());
+  }catch(e){
+    $('arcItemBody').innerHTML='<div class="muted" style="padding:14px;">'+esc(e.message)+'</div>';
+    return;
+  }
+  var accts=d.accounts||[];
+  var total=accts.reduce(function(s,a){ return s+(a.drops?a.drops.length:0); },0);
+  $('arcItemBody').innerHTML=
+    '<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:4px;">'+
+      '<span class="chip on">'+accts.length+' account'+(accts.length===1?'':'s')+'</span>'+
+      '<span class="chip">'+total+' drops</span>'+
+      '<span class="muted">'+esc(arcStatus==='all'?'all statuses':arcStatus)+'</span>'+
+    '</div>'+
+    '<div style="overflow-x:auto;"><table>'+
+      '<thead><tr><th>Login</th><th>Source</th><th>Game</th><th>Drops</th><th>Status</th><th>Market</th><th>Listed</th><th style="text-align:right;">Actions</th></tr></thead><tbody>'+
+      (accts.length?accts.map(function(a){
+        var dropTxt=a.drops&&a.drops.length
+          ? '<span title="'+esc(a.drops.slice(0,20).join(', '))+'">'+a.drops.length+'</span>'
+          : '–';
+        var acts='<button class="btn ghost sm" data-copylogin="'+a.id+'" data-login="'+esc(a.login||'')+'">Copy login</button> <button class="btn ghost sm" data-copypw="'+a.id+'" data-login="'+esc(a.login||'')+'">Copy password</button>';
+        return '<tr>'+
+          '<td><b>'+esc(a.login||'(no login)')+'</b></td>'+
+          '<td><span class="chip">'+esc(a.source)+'</span></td>'+
+          '<td>'+esc(a.game||'–')+'</td>'+
+          '<td>'+dropTxt+'</td>'+
+          '<td>'+chipFor(a.status)+'</td>'+
+          '<td>'+esc(a.market||'–')+'</td>'+
+          '<td class="muted">'+fmt(a.listedAt)+'</td>'+
+          '<td style="text-align:right;white-space:nowrap;">'+acts+'</td>'+
+        '</tr>';
+      }).join(''):'<tr><td colspan="8" class="muted" style="padding:14px;">No accounts hold this item.</td></tr>')+
+      '</tbody></table></div>';
+}
+
+// Async clipboard with a hidden-textarea fallback for mobile/blocked contexts.
+async function copyText(text){
+  try{
+    await navigator.clipboard.writeText(text);
+    return true;
+  }catch(e){
+    var ta=document.createElement('textarea');
+    ta.value=text;
+    ta.style.position='fixed'; ta.style.opacity='0';
+    document.body.appendChild(ta);
+    ta.select();
+    var ok=document.execCommand('copy');
+    document.body.removeChild(ta);
+    if(!ok) throw new Error('copy blocked');
+    return true;
+  }
+}
+
+async function busy(btn, fn){
+  if(btn) btn.disabled=true;
+  try{ var msg=await fn(); if(msg) $('runResult').textContent=msg; }
+  catch(e){ $('runResult').textContent='Error: '+e.message; }
+  finally{ if(btn) btn.disabled=false; }
+}
+
+document.querySelectorAll('.tab').forEach(function(b){
+  b.addEventListener('click',function(){
+    if(b.dataset.asec) switchArcSub(b.dataset.asec);
+    else switchSec(b.dataset.sec);
+  });
+});
+
+$('scanBtn').addEventListener('click',function(){
+  busy(this, async function(){
+    var r=await api('/api/unclaimed-auto/scan',{method:'POST',body:'{}'});
+    loadState(); loadBundles(); loadAccounts(); loadListings();
+    return 'scan done — listed '+(r.result&&r.result.scan&&r.result.scan.listed||0)+' new';
+  });
+});
+$('refreshBtn').addEventListener('click',function(){
+  busy(this, async function(){
+    var r=await api('/api/unclaimed-auto/refresh',{method:'POST',body:'{}'});
+    loadState(); loadBundles(); loadAccounts(); loadListings();
+    var c=r.result&&r.result.check||{};
+    return 'check done — sold '+((c.sold)||0)+', expired '+((c.expired)||0)+', released '+((c.released)||0)+', removed '+((c.manualSoldRemoved)||0);
+  });
+});
+$('pauseBtn').addEventListener('click',function(){
+  var paused=$('pauseBtn').textContent.indexOf('Pause')===0;
+  busy(this, async function(){
+    await api('/api/unclaimed-auto/pause',{method:'POST',body:JSON.stringify({paused:paused})});
+    loadState();
+    return paused?'auto paused':'auto resumed';
+  });
+});
+$('acctPrev').addEventListener('click',function(){ if(acctPage>1){acctPage--;loadAccounts();} });
+$('acctNext').addEventListener('click',function(){ if(acctPage<acctPages){acctPage++;loadAccounts();} });
+$('acctSearch').addEventListener('input',function(){
+  clearTimeout(acctSearchT);
+  acctSearchT=setTimeout(function(){ acctQuery=$('acctSearch').value.trim(); acctPage=1; loadAccounts(); },300);
+});
+$('acctStatus').addEventListener('change',function(){ acctStatus=this.value; acctPage=1; loadAccounts(); });
+
+$('arcSearch').addEventListener('input',function(){
+  clearTimeout(arcSearchT);
+  arcSearchT=setTimeout(function(){ arcQuery=$('arcSearch').value.trim(); arcPage=1; loadArchiveView(); },300);
+});
+$('arcStatus').addEventListener('change',function(){ arcStatus=this.value; arcPage=1; loadArchiveView(); });
+$('arcSource').addEventListener('change',function(){ arcSource=this.value; arcPage=1; arcItemLoadedKey=''; arcGameLoadedKey=''; loadArchiveView(); });
+$('arcAcctPrev').addEventListener('click',function(){ if(arcPage>1){arcPage--;loadArcAccounts();} });
+$('arcAcctNext').addEventListener('click',function(){ if(arcPage<arcPages){arcPage++;loadArcAccounts();} });
+$('arcItemClose').addEventListener('click',function(){ $('arcItemBg').classList.remove('show'); });
+$('arcItemBg').addEventListener('click',function(e){ if(e.target===this) this.classList.remove('show'); });
+
+// Bundles panel: refresh, reprice modal, pricing form.
+$('bdRefreshBtn').addEventListener('click',function(){ bundleToast(''); loadBundles(true); });
+$('driftBtn').addEventListener('click',loadDrift);
+$('gsBtn').addEventListener('click',function(){ loadGamesSummary(true); });
+async function applyRebundleFixes(){
+  var btn=$('driftFixBtn'); var old=btn.textContent; btn.disabled=true; btn.textContent='Planning…';
+  try{
+    var plan=await api('/api/unclaimed-auto/rebundle',{method:'POST',body:JSON.stringify({apply:false})});
+    var willApply=(plan.report||[]).filter(function(r){return r.action==='retitle-in-place';});
+    var needRepub=(plan.report||[]).filter(function(r){return r.action==='needs-republish'||r.action==='needs-attention';});
+    if(!willApply.length){ alert('No in-place rebundle fixes to apply right now.'+(needRepub.length?(' '+needRepub.length+' digiseller listing(s) would need delist+republish — handled separately.'):'')); return; }
+    var msg=willApply.length+' listing(s) will be retitled to the fuller set they now hold, at the SAME price (gameflip/ggsel, edited in place, reversible).'+(needRepub.length?('\n\n'+needRepub.length+' digiseller listing(s) need delist+republish (new id, irreversible) — NOT included here.'):'')+'\n\nApply now?';
+    if(!confirm(msg)) return;
+    btn.textContent='Applying…';
+    var res=await api('/api/unclaimed-auto/rebundle',{method:'POST',body:JSON.stringify({apply:true})});
+    var applied=(res.report||[]).filter(function(r){return r.applied;}).length;
+    var errs=(res.report||[]).filter(function(r){return r.action==='error';});
+    alert('Applied '+applied+' rebundle fix(es) at the same price.'+(errs.length?('\n'+errs.length+' error(s): '+errs.map(function(e){return e.marketplace+' — '+(e.note||'');}).join('; ')):''));
+    loadDrift();
+  }catch(e){ alert('Rebundle failed: '+e.message); }
+  finally{ btn.disabled=false; btn.textContent=old; }
+}
+$('driftFixBtn').addEventListener('click',applyRebundleFixes);
+$('repriceBtn').addEventListener('click',openReprice);
+$('repriceClose').addEventListener('click',function(){ $('repriceBg').classList.remove('show'); });
+$('repriceBg').addEventListener('click',function(e){ if(e.target===this) this.classList.remove('show'); });
+$('repriceRerun').addEventListener('click',function(){ runReprice(false); });
+$('repriceApply').addEventListener('click',function(){
+  var n=repriceLast?repriceLast.plan.filter(function(p){ return Math.abs(Number(p.driftPct)||0)>=driftThreshold(); }).length:0;
+  if(!confirm('Apply the reprice plan? '+n+' live unclaimed row'+(n===1?'':'s')+' will be repriced on Gameflip / Digiseller / GGSel. Manual listings are untouched.')) return;
+  runReprice(true);
+});
+$('pricingBtn').addEventListener('click',openPricing);
+$('pricingClose').addEventListener('click',function(){ $('pricingBg').classList.remove('show'); });
+$('pricingBg').addEventListener('click',function(e){ if(e.target===this) this.classList.remove('show'); });
+$('pricingForm').addEventListener('submit',function(e){ e.preventDefault(); savePricing(); });
+
+document.addEventListener('click',function(e){
+  var t=e.target;
+  if(t.dataset&&t.dataset.sell){
+    if(!confirm('Mark this account SOLD? It stops farming and is never returned to the pool.')) return;
+    busy(null, async function(){
+      await api('/api/unclaimed-auto/sell/'+t.dataset.sell,{method:'POST',body:'{}'});
+      loadAccounts(); loadListings(); loadState();
+      return 'marked sold';
+    });
+  }
+  if(t.dataset&&t.dataset.delist){
+    if(!confirm('Take this account off sale? It stays in its no-claim bot and keeps farming (it is not returned to the pool). If it still holds drops, a later scan may list it again. If you sold it by hand, use Sell instead.')) return;
+    busy(null, async function(){
+      await api('/api/unclaimed-auto/delist/'+t.dataset.delist,{method:'POST',body:'{}'});
+      loadAccounts(); loadListings(); loadState();
+      return 'delisted';
+    });
+  }
+  if(t.dataset&&t.dataset.exportheld!=null){ exportHeldCreds(t.dataset.exportheld, t); return; }
+  var itemRow=t.closest?t.closest('tr[data-itemkey]'):null;
+  if(itemRow){ openArcItem(itemRow.dataset.itemkey, itemRow.dataset.itemname); return; }
+  var gameRow=t.closest?t.closest('tr[data-game]'):null;
+  if(gameRow){ arcGame=gameRow.dataset.game; arcPage=1; renderArcGameChip(); switchArcSub('accounts'); return; }
+  if(t.dataset&&t.dataset.cleargame){ arcGame=''; arcPage=1; renderArcGameChip(); loadArcAccounts(); return; }
+  if(t.dataset&&t.dataset.copylogin){
+    copyText(t.dataset.login||'').then(function(){ arcToast('copied login'); },function(){ arcToast('copy failed'); });
+    return;
+  }
+  if(t.dataset&&t.dataset.copypw){
+    var btn=t;
+    btn.disabled=true;
+    (async function(){
+      try{
+        var d=await api('/api/unclaimed-auto/archive/account/'+btn.dataset.copypw+'/credential');
+        if(!d.password) throw new Error('no stored password for this account');
+        await copyText(d.password);
+        arcToast('copied password'+(d.login?' for '+d.login:''));
+      }catch(err){ arcToast('Error: '+err.message); }
+      finally{ btn.disabled=false; }
+    })();
+    return;
+  }
+});
+
+switchSec('autolist');
+</script>
+</body>
+</html>

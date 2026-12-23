@@ -1,0 +1,31 @@
+const mongoose = require("mongoose");
+const schema = new mongoose.Schema(
+  {
+    _id: { type: String, default: "primary" },
+    tokenHash: { type: String, select: false },
+    paused: { type: Boolean, default: true },
+    currentJobId: mongoose.Schema.Types.ObjectId,
+    lastSeenAt: Date,
+    version: String,
+    status: String,
+    lastExitHash: { type: String, select: false },
+    exitChanged: Boolean,
+    lastCaptureAt: Date,
+    vpnMode: { type: String, enum: ["manual", "automatic"], default: "manual" },
+    vpnCountries: { type: [String], default: ["JP", "US"] },
+    vpnReady: Boolean,
+    vpnCountry: String,
+    vpnVerifiedCountry: String,
+    vpnVerifiedExitHash: { type: String, select: false },
+    rotationId: String,
+    rotationCountry: String,
+    rotationState: String,
+    rotationRequestedAt: Date,
+    rotationStartedAt: Date,
+    rotationFinishedAt: Date,
+    rotationReason: String,
+    rotationExitHash: { type: String, select: false },
+  },
+  { timestamps: true },
+);
+module.exports = mongoose.model("TwitchCaptureDevice", schema);

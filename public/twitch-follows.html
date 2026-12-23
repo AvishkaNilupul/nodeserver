@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
 <script>(function(){try{if(localStorage.getItem('theme')==='dark')document.documentElement.setAttribute('data-theme','dark');}catch(e){}})();</script>
 <meta charset="utf-8" />
@@ -13,7 +13,7 @@
   html[data-theme="dark"] .chip.warn{background:rgba(251,191,36,.14);}
   html[data-theme="dark"] .chip.off{background:rgba(248,113,113,.14);}
   * { margin: 0; padding: 0; box-sizing: border-box; }
-  body { font-family: "Inter", "Segoe UI", Tahoma, sans-serif; background: var(--bg); color: var(--ink); height: 100vh; display: flex; overflow: hidden; }
+  body { font-family: "Inter", "Segoe UI", Tahoma, sans-serif; background: var(--bg); color: var(--ink); height: 100vh; height: 100dvh; display: flex; overflow: hidden; }
 
   .nav { width: 236px; background: var(--surface); border-right: 1px solid var(--line); display: flex; flex-direction: column; flex-shrink: 0; }
   .nav .brand { display: flex; align-items: center; gap: 10px; padding: 18px 20px; border-bottom: 1px solid var(--line); }
@@ -50,7 +50,7 @@
   input[type=text]:focus, input[type=number]:focus { border-color: var(--accent); box-shadow: 0 0 0 4px rgba(79,70,229,.12); }
 
   .row { display: flex; gap: 10px; align-items: center; }
-  .row > * { flex: 1; }
+  .row > * { flex: 1; min-width: 0; }
   .row > button { flex: 0 0 auto; }
 
   .btn { padding: 10px 16px; border-radius: 10px; border: none; background: var(--accent); color: #fff; font-weight: 600; font-size: 14px; cursor: pointer; font-family: inherit; }
@@ -69,7 +69,7 @@
 
   .toggle { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; user-select: none; }
   .toggle input { display: none; }
-  .toggle .knob { width: 34px; height: 20px; background: var(--surface-2); border: 1px solid var(--line); border-radius: 999px; position: relative; transition: background .15s; }
+  .toggle .knob { width: 34px; height: 20px; flex-shrink: 0; background: var(--surface-2); border: 1px solid var(--line); border-radius: 999px; position: relative; transition: background .15s; }
   .toggle .knob::after { content: ""; position: absolute; top: 2px; left: 2px; width: 14px; height: 14px; background: #fff; border-radius: 50%; transition: transform .15s; box-shadow: 0 1px 3px rgba(0,0,0,.2); }
   .toggle input:checked + .knob { background: var(--accent); border-color: var(--accent); }
   .toggle input:checked + .knob::after { transform: translateX(14px); }
@@ -82,17 +82,19 @@
 
   .job { border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; margin-bottom: 10px; background: var(--surface); }
   .job.active { border-color: #c7d2fe; box-shadow: 0 4px 12px rgba(79,70,229,.08); }
-  .job .top { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }
+  .job .top { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 8px; }
   .job .name { font-weight: 700; font-size: 14px; }
   .job .sub { font-size: 12px; color: var(--muted); }
   .job .bar { height: 8px; background: var(--surface-2); border-radius: 999px; overflow: hidden; margin: 8px 0; }
   .job .bar span { display: block; height: 100%; background: linear-gradient(90deg, var(--accent), var(--accent2)); }
   .job .meta { display: flex; gap: 10px; font-size: 11.5px; color: var(--muted); flex-wrap: wrap; }
   .job .meta b { color: var(--ink); font-weight: 600; }
-  .job .actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 8px; }
+  .job .actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; margin-top: 8px; }
   .job .err { font-size: 12px; color: var(--red); margin-top: 6px; }
 
   .empty { text-align: center; color: var(--muted); padding: 30px 10px; font-size: 13px; }
+  .refresh-status { color: var(--muted); font-size: 12px; margin-top: 8px; overflow-wrap: anywhere; }
+  .refresh-status.error { color: var(--red); }
 
   .fleet { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 18px; }
   .fleet .tile { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 10px 14px; min-width: 130px; }
@@ -107,10 +109,12 @@
 
   .modal { position: fixed; inset: 0; background: rgba(15,23,42,.55); display: none; align-items: center; justify-content: center; z-index: 100; padding: 20px; }
   .modal.open { display: flex; }
-  .modal .box { background: var(--surface); border: 1px solid var(--line); border-radius: 14px; padding: 20px; max-width: 780px; width: 100%; max-height: 88vh; overflow-y: auto; }
+  .modal .box { background: var(--surface); border: 1px solid var(--line); border-radius: 14px; padding: 20px; max-width: 780px; width: 100%; max-height: 88vh; max-height: 88dvh; overflow-y: auto; }
   .modal .box h3 { margin-bottom: 6px; }
   .modal .close { float: right; cursor: pointer; color: var(--muted); background: none; border: none; font-size: 20px; }
   .log { width: 100%; border-collapse: collapse; margin-top: 12px; font-size: 12.5px; }
+  .log-scroll { max-width: 100%; overflow-x: auto; overscroll-behavior-x: contain; }
+  .log-scroll:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
   .log th, .log td { padding: 7px 10px; text-align: left; border-bottom: 1px solid var(--line); }
   .log th { color: var(--muted); font-weight: 600; font-size: 11px; text-transform: uppercase; letter-spacing: .04em; }
   .log td.status-ok { color: var(--green); font-weight: 600; }
@@ -124,7 +128,39 @@
   .status-pill.done { background: #ecfdf5; color: var(--green); }
   .status-pill.cancelled { background: #fef3c7; color: var(--yellow); }
   .status-pill.failed { background: #fee2e2; color: var(--red); }
+  html[data-theme="dark"] .status-pill.running { background: rgba(99,102,241,.18); color: #a5b4fc; }
+  html[data-theme="dark"] .status-pill.done { background: rgba(52,211,153,.14); }
+  html[data-theme="dark"] .status-pill.cancelled { background: rgba(251,191,36,.14); }
+  html[data-theme="dark"] .status-pill.failed { background: rgba(248,113,113,.14); }
+
+  .card, .job, .fleet .tile { min-width: 0; }
+  .sub, .preview, .job .name, .job .err, #detailBody { overflow-wrap: anywhere; }
+  .log { min-width: 720px; table-layout: fixed; }
+  .log th:nth-child(1) { width: 90px; }
+  .log th:nth-child(2) { width: 150px; }
+  .log th:nth-child(3) { width: 110px; }
+  .log th:nth-child(4) { width: 130px; }
+  .log th, .log td { vertical-align: top; }
+  .log th, .log td:not(:last-child) { white-space: nowrap; }
+  .log td:last-child { overflow-wrap: anywhere; }
+  html[data-theme="dark"] .fleet .tile.hero b { color: #a5b4fc; }
+  @media (max-width: 768px) {
+    .page { padding: 20px 16px max(24px, env(safe-area-inset-bottom)); }
+    .page h1 { font-size: 24px; }
+    .sub { line-height: 1.5; }
+    .layout { gap: 16px; margin-top: 18px; }
+    .card { padding: 16px; }
+    .fleet { gap: 8px; }
+    .fleet .tile { flex: 1 1 120px; }
+    .fleet .tile.hostbox { flex-basis: 100%; min-width: 0; }
+    .job { padding: 12px; }
+    .job .actions .btn { min-height: 44px; }
+    .modal { padding: 12px; }
+    .modal .box { padding: 16px; }
+    input[type=text], input[type=number] { font-size: 16px; }
+  }
 </style>
+<link rel="stylesheet" href="/admin-nav.css" />
 </head>
 <body>
 
@@ -151,11 +187,12 @@
 
 <main class="page">
   <h1>Twitch follows</h1>
-  <div class="sub">Route the farming fleet at a channel to add followers. The runner spreads follows over hours with jittered pacing so the traffic doesn't look like a synchronised bot burst, and every account it uses is logged — so re-running the same channel later will only draw from accounts that haven't already followed.</div>
+  <div class="sub">View follow job history, fleet summaries, and recorded account results.</div>
 
   <div class="fleet" id="fleetBar">
     <div class="tile"><b>…</b><span>loading</span></div>
   </div>
+  <div id="fleetRefresh" class="refresh-status" role="status">Loading fleet summary…</div>
 
   <div class="layout">
     <div class="card">
@@ -237,6 +274,7 @@
 
     <div class="card">
       <h2>Active + recent jobs</h2>
+      <div id="jobsRefresh" class="refresh-status" role="status">Loading job history…</div>
       <div id="jobs"><div class="empty">Loading…</div></div>
     </div>
   </div>
@@ -244,7 +282,7 @@
 
 <div class="modal" id="detailModal">
   <div class="box">
-    <button class="close" onclick="closeDetail()">×</button>
+    <button class="close" onclick="closeDetail()" aria-label="Close job details">×</button>
     <h3 id="detailTitle">Job</h3>
     <div id="detailBody"></div>
   </div>
@@ -290,13 +328,35 @@
     return data;
   }
 
+  // Bound dashboard reads only; action requests retain their existing semantics.
+  async function dashboardApi(path) {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 15000);
+    try {
+      return await api(path, { signal: controller.signal });
+    } catch (err) {
+      if (controller.signal.aborted) throw new Error('Dashboard request timed out. Please try again.');
+      throw err;
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
+  function markRefresh(id, err) {
+    const el = document.getElementById(id);
+    el.className = 'refresh-status' + (err ? ' error' : '');
+    el.textContent = err
+      ? 'Refresh unavailable: ' + err.message
+      : 'Updated ' + new Date().toLocaleTimeString();
+  }
+
   async function loadHosts() {
     try {
-      const { hosts } = await api('/admin/twitch-follow/hosts');
+      const { hosts } = await dashboardApi('/admin/twitch-follow/hosts');
       state.hosts = hosts || [];
       renderHostChips();
     } catch (err) {
-      document.getElementById('hostChips').innerHTML = '<span class="chip off">' + err.message + '</span>';
+      document.getElementById('hostChips').innerHTML = '<span class="chip off">' + escapeHtml(err.message) + '</span>';
     }
   }
 
@@ -371,9 +431,18 @@
     }
   }
 
-  async function loadJobs() {
+  let jobsRequest = null;
+  function loadJobs() {
+    if (jobsRequest) return jobsRequest;
+    jobsRequest = refreshJobs().finally(() => { jobsRequest = null; });
+    return jobsRequest;
+  }
+
+  async function refreshJobs() {
     try {
-      const { jobs } = await api('/admin/twitch-follow/jobs?limit=30');
+      const { jobs } = await dashboardApi('/admin/twitch-follow/jobs?limit=30');
+      if (!Array.isArray(jobs)) throw new Error('Invalid job history response');
+      markRefresh('jobsRefresh');
       const el = document.getElementById('jobs');
       if (!jobs.length) { el.innerHTML = '<div class="empty">No jobs yet — create one on the left.</div>'; return; }
       el.innerHTML = jobs.map(renderJob).join('');
@@ -381,7 +450,8 @@
       el.querySelectorAll('[data-detail]').forEach(b => b.onclick = () => openDetail(b.dataset.detail));
       el.querySelectorAll('[data-verify]').forEach(b => b.onclick = () => verifyJob(b.dataset.verify, b));
     } catch (err) {
-      document.getElementById('jobs').innerHTML = '<div class="empty" style="color:var(--red);">' + err.message + '</div>';
+      markRefresh('jobsRefresh', err);
+      document.getElementById('jobs').innerHTML = '<div class="empty" style="color:var(--red);">' + escapeHtml(err.message) + '</div>';
     }
   }
 
@@ -415,6 +485,7 @@
         (nextStr ? ' · next in ' + nextStr : '') +
       '</div>' +
       verifyLine +
+      (j.lastMessage ? '<div class="sub">' + escapeHtml(j.lastMessage) + '</div>' : '') +
       (j.lastError ? '<div class="err">' + escapeHtml(j.lastError) + '</div>' : '') +
       '<div class="actions">' +
         (canVerify ? '<button class="btn btn-ghost" data-verify="' + j._id + '">Verify follows stick</button>' : '') +
@@ -461,12 +532,15 @@
     }
   }
 
+  let detailRequestId = 0;
   async function openDetail(id) {
+    const requestId = ++detailRequestId;
     document.getElementById('detailModal').classList.add('open');
     document.getElementById('detailTitle').textContent = 'Loading…';
     document.getElementById('detailBody').innerHTML = '';
     try {
-      const { job, logs } = await api('/admin/twitch-follow/jobs/' + id);
+      const { job, logs } = await dashboardApi('/admin/twitch-follow/jobs/' + id);
+      if (requestId !== detailRequestId) return;
       document.getElementById('detailTitle').textContent = (job.channelDisplayName || job.channelLogin) + ' — ' + job.status;
       let body =
         '<div class="meta" style="font-size:13px;margin:8px 0 4px;">' +
@@ -477,7 +551,7 @@
         '</div>';
       if (job.lastError) body += '<div class="err" style="color:var(--red);margin-bottom:8px;">' + escapeHtml(job.lastError) + '</div>';
       if (job.lastMessage) body += '<div style="color:var(--muted);font-size:12.5px;margin-bottom:8px;">' + escapeHtml(job.lastMessage) + '</div>';
-      body += '<table class="log"><thead><tr><th>When</th><th>Account</th><th>Host</th><th>Status</th><th>Note</th></tr></thead><tbody>';
+      body += '<div class="log-scroll" role="region" aria-label="Account result log" tabindex="0"><table class="log"><thead><tr><th>When</th><th>Account</th><th>Host</th><th>Status</th><th>Note</th></tr></thead><tbody>';
       for (const l of logs) {
         body += '<tr>' +
           '<td>' + new Date(l.at).toLocaleTimeString() + '</td>' +
@@ -487,14 +561,17 @@
           '<td style="color:var(--muted);">' + escapeHtml(l.error || '') + '</td>' +
         '</tr>';
       }
-      body += '</tbody></table>';
+      body += '</tbody></table></div>';
       document.getElementById('detailBody').innerHTML = body;
     } catch (err) {
-      document.getElementById('detailBody').innerHTML = '<div class="err" style="color:var(--red);">' + err.message + '</div>';
+      if (requestId !== detailRequestId) return;
+      document.getElementById('detailTitle').textContent = 'Job details unavailable';
+      document.getElementById('detailBody').innerHTML = '<div class="err" style="color:var(--red);">' + escapeHtml(err.message) + '</div>';
     }
   }
 
   function closeDetail() {
+    detailRequestId += 1;
     document.getElementById('detailModal').classList.remove('open');
   }
   document.getElementById('detailModal').addEventListener('click', (e) => {
@@ -532,11 +609,25 @@
   document.getElementById('createBtn').onclick = createJob;
   document.getElementById('channelInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') resolveChannel(); });
 
-  async function loadFleet() {
+  let fleetRequest = null;
+  function loadFleet() {
+    if (fleetRequest) return fleetRequest;
+    fleetRequest = refreshFleet().finally(() => { fleetRequest = null; });
+    return fleetRequest;
+  }
+
+  async function refreshFleet() {
     try {
-      const data = await api('/admin/twitch-follow/fleet');
+      const data = await dashboardApi('/admin/twitch-follow/fleet');
+      const breakdown = data.hostBreakdown || {};
+      if (typeof breakdown !== 'object' || Array.isArray(breakdown) ||
+          [data.ready, data.pool, data.total, ...Object.values(breakdown)]
+            .some(n => !Number.isSafeInteger(n) || n < 0)) {
+        throw new Error('Invalid fleet summary response');
+      }
+      markRefresh('fleetRefresh');
       const el = document.getElementById('fleetBar');
-      const hostRows = Object.entries(data.hostBreakdown || {})
+      const hostRows = Object.entries(breakdown)
         .sort((a,b) => b[1] - a[1])
         .map(([h,n]) => '<span class="row"><b>' + n + '</b>' + escapeHtml(h) + '</span>')
         .join('');
@@ -549,6 +640,7 @@
           '<div class="sub">every BotAccount doc</div></div>' +
         (hostRows ? '<div class="tile hostbox"><span>Ready by host</span><div class="rows">' + hostRows + '</div></div>' : '');
     } catch (err) {
+      markRefresh('fleetRefresh', err);
       document.getElementById('fleetBar').innerHTML = '<div class="tile"><b style="color:var(--red);font-size:14px;">' + escapeHtml(err.message) + '</b><span>fleet stats</span></div>';
     }
   }
@@ -558,5 +650,6 @@
   loadFleet();
   setInterval(() => { loadJobs(); loadFleet(); }, 5000);
 </script>
+<script src="/admin-nav.js"></script>
 </body>
 </html>

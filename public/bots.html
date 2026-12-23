@@ -207,8 +207,10 @@
   .af-state.stalled,.af-state.degraded { background:#fffbeb; color:var(--yellow); border-color:#fde68a; }
   .af-state.down { background:#fef2f2; color:var(--red); }
   .af-state.parked,.af-state.unknown { background:var(--surface-2); color:var(--muted); }
+  .af-state.waiting_for_stream { background:#ecfeff; color:#0891b2; border-color:#a5f3fc; }
   html[data-theme="dark"] .af-state.farming{background:rgba(52,211,153,.14);}
   html[data-theme="dark"] .af-state.done_idle{background:rgba(99,102,241,.18);}
+  html[data-theme="dark"] .af-state.waiting_for_stream{background:rgba(34,211,238,.14);border-color:rgba(34,211,238,.3);}
   html[data-theme="dark"] .af-state.stalled,html[data-theme="dark"] .af-state.degraded{background:rgba(251,191,36,.12);border-color:rgba(251,191,36,.3);}
   html[data-theme="dark"] .af-state.down{background:rgba(248,113,113,.14);}
   .af-filter { padding:6px 9px; border:1px solid var(--line); border-radius:9px; background:var(--surface); color:var(--ink); font:inherit; font-size:12.5px; }
@@ -237,6 +239,8 @@
   .chkrow input { width:16px; height:16px; accent-color:var(--accent); }
   .modal > footer { display:flex; gap:10px; justify-content:flex-end; padding:14px 20px; border-top:1px solid var(--line); }
 </style>
+<!-- Phone menu's closed drawer; keep this last in <head>. -->
+<link rel="stylesheet" href="/admin-nav.css" />
 </head>
 
 <body>
@@ -351,6 +355,7 @@
   let _afWatcherBuiltAt = "";
   let _afEvents = [];
   let _afDecisions = [];
+  let _afForecast = null;
   let _afLegacy = (() => { try { return localStorage.getItem("autoFarmView") === "legacy"; } catch (e) { return false; } })();
   let _allLoading = false;     // guards overlapping All-bots refreshes
   let _rentedLoading = false;  // guards overlapping Rented refreshes
@@ -864,6 +869,8 @@
       skip_host_offline: ["SKIP · host offline", "off"],
       skip_already_covered: ["SKIP · already covered", "off"],
       skip_reuse_only: ["SKIP · reuse only", "off"],
+      skip_sub_only: ["SKIP · subscribers only", "off"],
+      skip_probe_budget: ["PROBE · queued (budget)", "off"],
     };
     const m = map[t.decision] || [t.decision, ""];
     return '<span class="chip ' + m[1] + '">' + esc(m[0]) + "</span>";
@@ -1009,7 +1016,7 @@
   function afPct(v) { return Math.max(0, Math.min(100, afNum(v))); }
   function afStateChip(state) {
     const s = String(state || "UNKNOWN").toUpperCase();
-    return '<span class="chip af-state ' + s.toLowerCase() + '">' + esc(s.replace("_", " ")) + "</span>";
+    return '<span class="chip af-state ' + s.toLowerCase() + '">' + esc(s.replace(/_/g, " ")) + "</span>";
   }
   function afTaskId(row) { return row.taskId || row._id || row.id || (row.task && (row.task._id || row.task.id)) || ""; }
   function afActionAllowed(row, name) {
@@ -1190,7 +1197,7 @@
   }
 
   function afLifecycleHtml() {
-    return '<section class="panel af-section"><div class="ph"><b>Lifecycle</b><span class="count">what the farmer turned on, off, or moved</span><span class="af-actions"><select class="af-filter" id="afEventType"><option value="">All types</option><option>parked</option><option>woken</option><option>reaped</option><option>recycled</option><option>repacked</option><option>listed</option><option>delisted</option><option>task_started</option><option>task_completed</option><option>task_failed</option></select><input class="af-filter" id="afEventGame" placeholder="Game"><button class="btn-sm btn-ghost" onclick="afLoadLifecycle()">Load</button></span></div><div class="pb" id="afLifecycleBody">' + afLifecycleRows() + "</div></section>";
+    return '<section class="panel af-section"><div class="ph"><b>Lifecycle</b><span class="count">what the farmer turned on, off, or moved</span><span class="af-actions"><select class="af-filter" id="afEventType"><option value="">All types</option><option>parked</option><option>woken</option><option>reaped</option><option>recycled</option><option>repacked</option><option>listed</option><option>delisted</option><option>task_started</option><option>task_completed</option><option>task_failed</option><option>scout_live</option><option>scout_dark</option><option>scout_error</option><option>scout_recovered</option></select><input class="af-filter" id="afEventGame" placeholder="Game"><button class="btn-sm btn-ghost" onclick="afLoadLifecycle()">Load</button></span></div><div class="pb" id="afLifecycleBody">' + afLifecycleRows() + "</div></section>";
   }
 
   function afDecisionRows() {
@@ -1211,14 +1218,200 @@
     const counts = s.byDecision || {};
     const farm = afNum(counts.farm) + afNum(counts.probe);
     const reuse = afNum(counts.reuse_existing);
-    return '<details class="panel af-section" id="afDecisionsPanel" ontoggle="if(this.open&&!this.dataset.loaded){this.dataset.loaded=\'1\';afLoadDecisions()}"><summary class="ph"><b>Decisions</b><span class="count">Today: ' + total + " decided → " + farm + " farm · " + reuse + " reuse · " + afNum(s.skipped) + ' skipped</span></summary><div class="pb"><div class="af-row" style="padding:12px 14px;border-bottom:1px solid var(--line)"><span class="muted" style="font-size:12.5px">' + esc(detail) + '</span><span class="af-actions"><input class="af-filter" id="afDecisionSearch" placeholder="Search game or campaign"><select class="af-filter" id="afDecisionType"><option value="">All decisions</option><option value="farm">Farm</option><option value="reuse_existing">Reuse</option><option value="skip_low_demand">Low demand</option><option value="skip_ends_soon">Ends soon</option><option value="skip_no_capacity">No capacity</option><option value="skip_no_accounts">No accounts</option><option value="skip_reuse_only">Reuse only</option><option value="failed">Failed</option></select><button class="btn-sm btn-ghost" onclick="afLoadDecisions()">Load</button></span></div><div id="afDecisionBody">' + afDecisionRows() + "</div></div></details>";
+    return '<details class="panel af-section" id="afDecisionsPanel" ontoggle="if(this.open&&!this.dataset.loaded){this.dataset.loaded=\'1\';afLoadDecisions()}"><summary class="ph"><b>Decisions</b><span class="count">Today: ' + total + " decided → " + farm + " farm · " + reuse + " reuse · " + afNum(s.skipped) + ' skipped</span></summary><div class="pb"><div class="af-row" style="padding:12px 14px;border-bottom:1px solid var(--line)"><span class="muted" style="font-size:12.5px">' + esc(detail) + '</span><span class="af-actions"><input class="af-filter" id="afDecisionSearch" placeholder="Search game or campaign"><select class="af-filter" id="afDecisionType"><option value="">All decisions</option><option value="farm">Farm</option><option value="reuse_existing">Reuse</option><option value="skip_low_demand">Low demand</option><option value="skip_probe_budget">Probe queued</option><option value="skip_ends_soon">Ends soon</option><option value="skip_no_capacity">No capacity</option><option value="skip_no_accounts">No accounts</option><option value="skip_reuse_only">Reuse only</option><option value="failed">Failed</option></select><button class="btn-sm btn-ghost" onclick="afLoadDecisions()">Load</button></span></div><div id="afDecisionBody">' + afDecisionRows() + "</div></div></details>";
   }
+
+  // ---- Allocation forecast (read-only): how many pool accounts each live &
+  // upcoming event will farm. Data from GET /auto-farm/watcher/forecast. ----
+  function afFcMinsUntil(d) { return d ? (new Date(d).getTime() - Date.now()) / 60000 : null; }
+  function afFcWhen(ev) {
+    if (ev.state === "SCHEDULED") { const m = afFcMinsUntil(ev.startAt); return m == null ? "start TBD" : "starts " + afFmtMins(m); }
+    const m = afFcMinsUntil(ev.endAt); return m == null ? "no end date" : "ends " + afFmtMins(m);
+  }
+  function afFcDecisionChip(ev) {
+    const map = {
+      farm: ["on", "FARM"], probe: ["", "PROBE"],
+      skip_low_demand: ["off", "LOW DEMAND"], skip_already_covered: ["", "COVERED"],
+      skip_no_accounts: ["off", "NO POOL"], skip_no_capacity: ["off", "NO SEATS"],
+      skip_ends_soon: ["", "ENDS SOON"], skip_host_offline: ["off", "HOST OFF"],
+      skip_reuse_only: ["", "REUSE ONLY"], reuse_existing: ["on", "REUSE"], pending: ["", "PENDING"],
+      skip_probe_budget: ["", "PROBE QUEUED"], skip_sub_only: ["off", "SUBS ONLY"],
+    };
+    const m = map[ev.decision] || ["", String(ev.decision || "?").toUpperCase()];
+    return '<span class="chip ' + m[0] + '">' + esc(m[1]) + "</span>";
+  }
+  function afFcMoney(v) { v = afNum(v); return v > 0 ? "$" + (Math.round(v * 100) / 100).toLocaleString() : "—"; }
+  function afForecastSummary(sm) {
+    const bn = sm.bottleneck || {};
+    const bnClass = bn.key === "healthy" ? "on" : (bn.key === "demand" ? "" : "off");
+    const notes = esc(bn.hint || "") + (sm.dryRun ? " · engine in DRY-RUN (plans not executed)" : "") + (sm.liveTokenOk ? "" : " · live Twitch lookups unavailable — ETAs from cache/DB only");
+    return '<div class="af-row" style="padding:12px 14px;border-bottom:1px solid var(--line)"><span class="chip ' + bnClass + '">' + esc(bn.label || "—") + '</span><span class="muted" style="font-size:12.5px">' + notes + "</span></div>" +
+      '<div class="af-metrics" style="padding:12px 14px">' +
+      '<div class="af-metric"><b>' + afNum(sm.spendable) + '</b><span>Spendable pool</span><div class="af-bar"><i style="width:' + afPct(sm.ready ? sm.spendable / sm.ready * 100 : 0) + '%"></i></div></div>' +
+      '<div class="af-metric"><b>' + afNum(sm.freeSeats) + " / " + afNum(sm.globalSeatCap) + '</b><span>Free seats</span></div>' +
+      '<div class="af-metric"><b>' + afNum(sm.totalProjected) + " / " + afNum(sm.totalWanted) + '</b><span>Projected / demand (live)</span></div>' +
+      '<div class="af-metric"><b>' + afFcMoney(sm.totalRevenue) + '</b><span>Est. revenue in flight</span></div>' +
+      '<div class="af-metric"><b>' + afNum(sm.liveCount) + " · " + afNum(sm.scheduledCount) + '</b><span>Live · scheduled</span></div></div>';
+  }
+  function afForecastCard(ev) {
+    const ps = ev.poolSplit || {};
+    const sales = ev.sales || {};
+    const demandBits = [];
+    if (ev.demandScore != null) demandBits.push("demand " + afNum(ev.demandScore));
+    if (sales.count) demandBits.push(sales.count + " sale" + (sales.count === 1 ? "" : "s") + (sales.revenue ? " · $" + sales.revenue : "") + (sales.avgPrice ? " · $" + sales.avgPrice + " avg" : ""));
+    const stateChip = '<span class="chip ' + (ev.state === "LIVE" ? "on" : "") + '">' + esc(ev.state) + "</span>";
+    return '<div class="af-game"><div class="af-game-h"><b>' + esc(ev.game || "—") + "</b>" + stateChip + afFcDecisionChip(ev) +
+      '<span class="muted">' + esc(ev.campaignName || ev.campaignId || "") + '</span><span class="muted" style="margin-left:auto">' + esc(afFcWhen(ev)) + "</span></div>" +
+      '<div class="af-metrics" style="padding:12px 14px">' +
+      '<div class="af-metric"><b>' + afNum(ev.projected) + " / " + afNum(ev.demandTarget) + '</b><span>' + (ev.state === "LIVE" ? "Pooled / target" : "Est. pooled / target") + "</span></div>" +
+      '<div class="af-metric"><b>' + afNum(ps.covered) + " · " + afNum(ps.farmingNow) + " · " + afNum(ps.freshToPool) + '</b><span>Covered · farming · fresh</span></div>' +
+      '<div class="af-metric"><b>' + afFcMoney(ev.estRevenue) + '</b><span>Est. revenue</span></div>' +
+      '<div class="af-metric"><b>' + (ev.dropItemCount == null ? "—" : afNum(ev.dropItemCount)) + '</b><span>Drops</span></div>' +
+      '<div class="af-metric"><b>' + (ev.requiredMinutesWatched ? afFmtMins(ev.requiredMinutesWatched) : "—") + '</b><span>Full watch</span></div></div>' +
+      (demandBits.length || ev.reason ? '<div class="af-row" style="padding:0 14px 12px"><span class="muted" style="font-size:12px">' + esc(demandBits.join(" · ")) + (demandBits.length && ev.reason ? " — " : "") + esc(ev.reason || "") + "</span></div>" : "") +
+      "</div>";
+  }
+  function afForecastRows() {
+    if (!_afForecast) return '<div class="empty" style="padding:20px">Loading…</div>';
+    const f = _afForecast; const evs = f.events || [];
+    const head = afForecastSummary(f.summary || {});
+    if (!evs.length) return head + '<div class="empty" style="padding:20px">No live or upcoming events in the window.</div>';
+    return head + '<div style="padding:6px 0">' + evs.map(afForecastCard).join("") + "</div>";
+  }
+  function afForecastHtml() {
+    return '<section class="panel af-section"><div class="ph"><b>Allocation forecast</b><span class="count">how many pool accounts each live &amp; upcoming event will farm</span><span class="af-actions"><select class="af-filter" id="afForecastWindow" onchange="afLoadForecast()"><option value="7">Next 7 days</option><option value="14" selected>Next 14 days</option><option value="30">Next 30 days</option></select><button class="btn-sm btn-ghost" onclick="afLoadForecast()">Refresh</button></span></div><div class="pb" id="afForecastBody">' + afForecastRows() + "</div></section>";
+  }
+
+  /* Event bundles: a game's farmed WAVES sold as one bundle
+     (docs/AUTOFARM-BUNDLES-CONTRACT.md). Read-only — publishing is the
+     stacked-bundle sweep's job, this panel only shows what it would do. */
+  let _afBundles = null;
+
+  function afBundleMoney(v) { return v == null ? "—" : "$" + Number(v).toFixed(2); }
+
+  // Safe payload for a single-quoted inline onclick. encodeURIComponent leaves
+  // ! \' ( ) * - . _ ~ unescaped, so a game like "Tom Clancy\'s Rainbow Six
+  // Siege" — a real game in this fleet — would close the JS string early and
+  // throw the moment the button is clicked. Escape the quote too; the handler
+  // decodeURIComponent()s it back.
+  function afAttrArg(v) { return encodeURIComponent(String(v == null ? "" : v)).replace(/'/g, "%27"); }
+
+  function afBundleStateChip(b) {
+    if (b.live) return '<span class="chip on">LIVE</span>';
+    if (b.ready == null) return '<span class="chip">not checked</span>';
+    if (b.ready > 0) return '<span class="chip on">READY ' + fmtNum(b.ready) + "</span>";
+    return '<span class="chip off">no free holder</span>';
+  }
+
+  function afBundleCard(game, b) {
+    const waves = (b.waves || []).join(" + ") || "unlabelled";
+    const priceBits = [];
+    if (b.priceBasis) priceBits.push(b.priceBasis);
+    if (b.priceClamped) priceBits.push("clamped: " + b.priceClamped);
+    if (b.soldFloorUsd) priceBits.push("sold floor " + afBundleMoney(b.soldFloorUsd));
+    const note = b.wavesUnresolved
+      ? b.wavesUnresolved + " farmed wave(s) have unknown contents — excluded, so this cannot be a complete bundle."
+      : "";
+    return '<div class="af-game"><div class="af-game-h"><b>' + esc(b.event || "—") + "</b>" +
+      '<span class="chip ' + (b.full ? "on" : "") + '">' + (b.full ? "COMPLETE" : "partial") + "</span>" +
+      '<span class="muted">' + esc(game) + "</span>" +
+      '<span style="margin-left:auto">' + afBundleStateChip(b) +
+      (b.live ? "" : ' <button class="btn-sm btn-ghost" onclick="afBundleCheckStock(\'' + afAttrArg(game) + '\', this)">Check stock</button>') +
+      "</span></div>" +
+      '<div class="af-metrics" style="padding:12px 14px">' +
+      '<div class="af-metric"><b>' + fmtNum(b.wavesHeld) + " / " + fmtNum(b.wavesTotal) + "</b><span>Waves held</span></div>" +
+      '<div class="af-metric"><b>' + fmtNum(b.items) + " (" + fmtNum(b.totalQty) + ")</b><span>Items (copies)</span></div>" +
+      '<div class="af-metric"><b>' + fmtNum(b.assigned) + "</b><span>Assigned accounts</span></div>" +
+      '<div class="af-metric"><b>' + afBundleMoney(b.price) + "</b><span>Price</span></div>" +
+      '<div class="af-metric"><b>' + (b.ready == null ? "—" : fmtNum(b.ready)) + "</b><span>Hold the bundle</span></div></div>" +
+      '<div class="af-row" style="padding:0 14px 12px;display:block">' +
+      '<div class="muted" style="font-size:12px">Waves: ' + esc(waves) +
+      (priceBits.length ? " · " + esc(priceBits.join(" · ")) : "") + "</div>" +
+      '<div class="muted" style="font-size:12px;margin-top:4px">Title: ' + esc(b.title || "") + "</div>" +
+      (b.live ? '<div class="muted" style="font-size:12px;margin-top:4px">Live on ' + esc(b.live.marketplace) + " " + esc(b.live.externalId) + " at " + afBundleMoney(b.live.price) + "</div>" : "") +
+      (note ? '<div class="muted" style="font-size:12px;margin-top:4px">' + esc(note) + "</div>" : "") +
+      "</div></div>";
+  }
+
+  function afBundleRows() {
+    if (!_afBundles) return '<div class="empty" style="padding:20px">Loading…</div>';
+    const gs = _afBundles.games || [];
+    let total = 0, ready = 0, live = 0, checked = 0;
+    for (const g of gs) for (const b of (g.bundles || [])) {
+      total++;
+      if (b.live) live++;
+      else if (b.ready != null) { checked++; if (b.ready > 0) ready++; }
+    }
+    const off = _afBundles.enabled === false
+      ? '<span class="chip off">publishing OFF</span>'
+      : '<span class="chip on">publishing ON</span>';
+    const head = '<div class="af-row" style="padding:10px 14px;gap:8px">' + off +
+      '<span class="muted" style="font-size:12px">' + fmtNum(total) + " bundle" + (total === 1 ? "" : "s") +
+      " across " + fmtNum(gs.length) + " game" + (gs.length === 1 ? "" : "s") +
+      (live ? " · " + fmtNum(live) + " live" : "") +
+      (checked ? " · " + fmtNum(ready) + " of " + fmtNum(checked) + " checked have free stock" : "") +
+      "</span></div>";
+    if (!total) return head + '<div class="empty" style="padding:20px">No game has two or more farmed waves of the same event yet.</div>';
+    return head + '<div style="padding:6px 0">' +
+      gs.map((g) => (g.bundles || []).map((b) => afBundleCard(g.game, b)).join("")).join("") + "</div>";
+  }
+
+  function afBundlesHtml() {
+    return '<section class="panel af-section"><div class="ph"><b>Event bundles</b>' +
+      '<span class="count">a game&#39;s farmed waves sold as ONE bundle</span>' +
+      '<span class="af-actions"><button class="btn-sm btn-ghost" onclick="afLoadBundles(true)">Refresh</button></span></div>' +
+      '<div class="pb" id="afBundlesBody">' + afBundleRows() + "</div></section>";
+  }
+
+  window.afLoadBundles = async function (fresh) {
+    if ($("afBundlesBody")) $("afBundlesBody").innerHTML = '<div class="empty" style="padding:20px">Loading…</div>';
+    try {
+      // Plan only by default. The holder check is a DropLog aggregation per
+      // bundle, so it is per-game and on demand (afBundleCheckStock) rather
+      // than a fleet sweep every time this panel opens.
+      const r = await api("/auto-farm/bundles" + (fresh === true ? "?fresh=1" : ""));
+      _afBundles = r;
+      if ($("afBundlesBody")) $("afBundlesBody").innerHTML = afBundleRows();
+    } catch (e) {
+      if ($("afBundlesBody")) $("afBundlesBody").innerHTML = '<div class="empty" style="padding:20px">' + esc(e.message) + "</div>";
+    }
+  };
+
+  window.afBundleCheckStock = async function (game, btn) {
+    game = decodeURIComponent(game);
+    if (btn) { btn.disabled = true; btn.textContent = "Checking…"; }
+    try {
+      const r = await api("/auto-farm/bundles?stock=1&game=" + encodeURIComponent(game));
+      if (!_afBundles) _afBundles = r;
+      else {
+        for (const fresh of (r.games || [])) {
+          const i = (_afBundles.games || []).findIndex((g) => g.game === fresh.game);
+          if (i >= 0) _afBundles.games[i] = fresh;
+          else (_afBundles.games = _afBundles.games || []).push(fresh);
+        }
+      }
+      if ($("afBundlesBody")) $("afBundlesBody").innerHTML = afBundleRows();
+    } catch (e) {
+      toast("Stock check failed: " + e.message, true);
+      if (btn) { btn.disabled = false; btn.textContent = "Check stock"; }
+    }
+  };
 
   function renderAutoFarmWatcher(snap) {
     snap = snap || {};
-    $("bots").innerHTML = '<div id="afWatcherRoot">' + afRenderHeader(snap) + afAttentionHtml(snap) + afFarmingHtml(snap) + afLifecycleHtml() + afDecisionsHtml(snap) + "</div>";
-    setTimeout(function () { if (CURRENT_HOST === AUTOFARM_TAB && !_afLegacy) afLoadLifecycle(); }, 0);
+    $("bots").innerHTML = '<div id="afWatcherRoot">' + afRenderHeader(snap) + afAttentionHtml(snap) + afFarmingHtml(snap) + afForecastHtml(snap) + afBundlesHtml() + afLifecycleHtml() + afDecisionsHtml(snap) + "</div>";
+    setTimeout(function () { if (CURRENT_HOST === AUTOFARM_TAB && !_afLegacy) { afLoadLifecycle(); afLoadForecast(); afLoadBundles(); } }, 0);
   }
+
+  window.afLoadForecast = async function () {
+    const win = $("afForecastWindow") ? $("afForecastWindow").value : "14";
+    if ($("afForecastBody")) $("afForecastBody").innerHTML = '<div class="empty" style="padding:20px">Loading…</div>';
+    try {
+      const r = await api("/auto-farm/watcher/forecast?windowDays=" + encodeURIComponent(win));
+      _afForecast = r.forecast || r;
+      if ($("afForecastBody")) $("afForecastBody").innerHTML = afForecastRows();
+    } catch (e) { if ($("afForecastBody")) $("afForecastBody").innerHTML = '<div class="empty" style="padding:20px">' + esc(e.message) + "</div>"; }
+  };
 
   window.afLoadLifecycle = async function () {
     const type = $("afEventType") ? $("afEventType").value : "";
