@@ -659,6 +659,12 @@ def run_once(directory, account):
     with (directory / "history.jsonl").open("a") as history:
         os.chmod(directory / "history.jsonl", 0o600)
         history.write(json.dumps(state) + "\n")
+    try:
+        import history_file
+        history_file.trim(directory / "history.jsonl")
+    except Exception:
+        # The visit itself is saved; a long history is only a housekeeping problem.
+        print("history_trim_failed", flush=True)
     print(json.dumps(state), flush=True)
     return state
 

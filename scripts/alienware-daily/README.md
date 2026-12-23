@@ -67,6 +67,8 @@ tracking baseline, login ARP and quest/game ARP recorded for that UTC day. Net
 balance changes can include spending; lifetime changes measure earned ARP.
 The site's ARP-log upper date bound is exclusive, so queries use the following
 day as their upper bound and then select entries matching the current day.
+Above 8 MB it is trimmed: the last 14 days stay complete (fewer when they are
+very large) and each older day keeps its last good visit.
 
 Simple daily quests run during the visit. A quest is eligible only when Control
 Center explicitly advertises `data-award-on-click="true"` (the same GET used by
