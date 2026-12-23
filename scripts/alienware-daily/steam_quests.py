@@ -120,13 +120,74 @@ def parse_source(html, path):
             'live': 'This event is LIVE!' in text}
 
 
-def credit_rows(rows, event=False):
+CREDIT = re.compile(r'Steam\s+(Quest|Community\s+Event(?:\s+Reward)?)\s+(\d+)\s+(20\d\d-\d\d-\d\d)', re.I)
+CREDIT_PART = re.compile(r'Steam\s+(Quest|Community\s+Event(?:\s+Reward)?)\s+(\d+)\s*$', re.I)
+
+
+class LogGroups(HTMLParser):
+    """The site's log shows one total per day and type; its parts sit in hidden detail rows."""
+    def __init__(self, html):
+        super().__init__()
+        self.groups = []
+        self.depth = 0
+        self.detail = False
+        self.parts = []
+        self.feed(html)
+
+    def handle_starttag(self, tag, attrs):
+        if tag != 'div':
+            return
+        if self.depth:
+            self.depth += 1
+            return
+        classes = (dict(attrs).get('class') or '').split()
+        if 'card-table-row' in classes or 'details-row-item' in classes:
+            self.depth, self.detail, self.parts = 1, 'details-row-item' in classes, []
+
+    def handle_endtag(self, tag):
+        if tag != 'div' or not self.depth:
+            return
+        self.depth -= 1
+        if self.depth:
+            return
+        text = ' '.join(' '.join(self.parts).split())
+        if not self.detail:
+            self.groups.append((text, []))
+        elif self.groups:
+            self.groups[-1][1].append(text)
+
+    def handle_data(self, data):
+        if self.depth:
+            self.parts.append(data)
+
+
+def log_rows(html):
+    """One row per Steam reward. A total whose parts do not add up stays a total."""
+    rows = []
+    for total, details in LogGroups(html).groups:
+        match = CREDIT.search(total)
+        parts = [CREDIT_PART.search(text) for text in details]
+        if (match and parts and all(parts) and {' '.join(p[1].lower().split()) for p in parts} == {' '.join(match[1].lower().split())}
+                and sum(int(p[2]) for p in parts) == int(match[2])):
+            rows += [f'Steam {p[1]} {p[2]} {match[3]}' for p in parts]
+        else:
+            rows.append(total)
+    return rows
+
+
+def clean_rows(rows):
+    """Saved journals still hold the site's arrow in front of a row; compare without it."""
     result = Counter()
-    for row in rows:
-        match = re.search(r'Steam\s+(Quest|Community Event)\s+(\d+)\s+20\d\d-\d\d-\d\d', row, re.I)
-        if match and (match[1].lower() == 'community event') == event:
-            result[row] += 1
+    for row, count in Counter(rows).items():
+        match = CREDIT.search(row)
+        if match:
+            result[' '.join(match[0].split())] += count
     return result
+
+
+def credit_rows(rows, event=False):
+    return Counter({row: count for row, count in clean_rows(rows).items()
+                    if (CREDIT.search(row)[1].lower() != 'quest') == event})
 
 
 def eligible_event_arp(source):
@@ -323,8 +384,8 @@ class SteamQuests:
         due = (target or 0)-record.get('verifiedArp', 0)
         if due <= 0:
             return
-        available = credit_rows(rows, source['kind'] != 'quests')-Counter(record.get('baselineRows', {}))
-        used = Counter(self.state['usedRows'])-Counter(record.get('usedAtBaseline', {}))
+        available = credit_rows(rows, source['kind'] != 'quests')-clean_rows(record.get('baselineRows', {}))
+        used = clean_rows(self.state['usedRows'])-clean_rows(record.get('usedAtBaseline', {}))
         available -= used
         combinations = {0: []}
         for row, count in available.items():
@@ -341,7 +402,7 @@ class SteamQuests:
         if total < due or earned < total:
             record['status'] = 'credit_unverified'
             return
-        self.state['usedRows'] = dict(Counter(self.state['usedRows'])+Counter(chosen))
+        self.state['usedRows'] = dict(clean_rows(self.state['usedRows'])+Counter(chosen))
         record['verifiedArp'] = record.get('verifiedArp', 0)+total
         record['verifiedAt'] = self.now.isoformat()
         record['status'] = 'completed' if source['kind'] == 'quests' else 'waiting_community'
@@ -382,8 +443,7 @@ class SteamQuests:
         since = (self.now.date()-timedelta(days=1)).isoformat()
         until = (self.now.date()+timedelta(days=1)).isoformat()
         html = self.get('/account/arp-log?' + urlencode({'from': since, 'to': until, 'max': 100}))
-        logs = worker.LogRows()
-        logs.feed(html)
+        rows = log_rows(html)
         license_request = None
         warmup = []
         playable = []
@@ -397,7 +457,7 @@ class SteamQuests:
                           requiredMinutes=source['requiredMinutes'], kind=source['kind'])
             if source['appId']:
                 record['appId'] = source['appId']
-            self.verify_credit(source, record, snapshot, logs.rows)
+            self.verify_credit(source, record, snapshot, rows)
             if source['complete']:
                 if record.get('status') not in ('completed', 'already_complete'):
                     record['status'] = 'credit_unverified'
@@ -444,7 +504,7 @@ class SteamQuests:
                     continue
                 if source['canStart']:
                     if not record.get('enrolledAt'):
-                        record.update(baselineRows=dict(credit_rows(logs.rows, source['kind'] != 'quests')),
+                        record.update(baselineRows=dict(credit_rows(rows, source['kind'] != 'quests')),
                                       usedAtBaseline=dict(self.state['usedRows']), baselineLifetime=snapshot['lifetimeArp'],
                                       baselineEligibleArp=eligible_event_arp(source), baselinePersonalMinutes=source['personalMinutes'],
                                       enrolledAt=self.now.isoformat(), status='enrolling')
@@ -456,7 +516,7 @@ class SteamQuests:
                     record['status'] = 'enrollment_unverified'
                     continue
             if not record.get('enrolledAt'):
-                record.update(enrolledAt=self.now.isoformat(), baselineRows=dict(credit_rows(logs.rows, source['kind'] != 'quests')),
+                record.update(enrolledAt=self.now.isoformat(), baselineRows=dict(credit_rows(rows, source['kind'] != 'quests')),
                               usedAtBaseline=dict(self.state['usedRows']), baselineLifetime=snapshot['lifetimeArp'],
                               baselineEligibleArp=eligible_event_arp(source), baselinePersonalMinutes=source['personalMinutes'])
             if not source['requiredMinutes'] or not 1 <= source['requiredMinutes'] <= 2880:

@@ -22,6 +22,13 @@ def page(app=730, enrolled=False, complete=False, start=True, sync=False, option
         '<a class="btn-check-owned-games">Check Games</a>' if sync else '') + options + '</main><script>' + (
         '/ajax/user/steam/quests/start-select-own/fixture-1' if options else '/ajax/user/steam/quests/start/fixture-1') + ' /ajax/user/steam/quests/check-owned-games/fixture-1</script>'
 
+def log_group(rewards, kind='Steam Quest', total=None, day='2026-12-23'):
+    # Layout of the site's ARP log on 2026-12-23.
+    cell=lambda arrow,amount,date:(f'<div class="col-lg-1"><span>{arrow}</span></div><div class="col-lg-1"><i class="fa-check"></i></div>'
+        f'<div class="col-lg-5">{kind}</div><div class="col-lg-3">{amount}</div><div class="col-lg-2">{date}</div></div>')
+    return ('<div class="row card-table-row mx-0">'+cell('&#9660;',sum(rewards) if total is None else total,day)+'<div class="card-table-row-details" style="display: none;">'
+        +''.join('<div class="row details-row-item mx-0">'+cell('',amount,'') for amount in rewards)+'</div>')
+
 class Bridge:
     def __init__(self, games=None):
         self.status = dict(steamID=SID, enabled=True, phase='idle', inventoryAt=NOW.isoformat(), inventory=games or [], recent=[], command=None)
@@ -132,6 +139,42 @@ class SteamTests(unittest.TestCase):
         self.planner.run(CONTROL);record=self.planner.state['campaigns']['quests:fixture-1']
         self.planner.verify_credit(sq.parse_source(page(complete=True),PATH),record,dict(lifetimeArp=481),['Steam Quest 25 2026-12-23'])
         self.assertEqual(record['verifiedArp'],0)
+
+    def finish(self, record, rewards, lifetime, reward=25, **journal):
+        self.planner.state['usedRows']=journal.pop('used',{})
+        record.update(verifiedArp=0,baselineLifetime=journal.pop('before'),usedAtBaseline={},baselineRows=journal.pop('baseline',{}))
+        source=sq.parse_source(page(complete=True).replace('15 ARP',f'{reward} ARP'),PATH)
+        self.planner.verify_credit(source,record,dict(lifetimeArp=lifetime),sq.log_rows(log_group(rewards)))
+        return record
+
+    def test_two_rewards_added_into_one_daily_total_are_both_verified(self):
+        self.planner.run(CONTROL);base=self.planner.state['campaigns']['quests:fixture-1']
+        # The other reward was there before this quest started.
+        record=self.finish({**base},[25,15],119,before=94,baseline={'\u25bc Steam Quest 15 2026-12-23':1})
+        self.assertEqual((record['status'],record['verifiedArp']),('completed',25))
+        # The other reward was credited meanwhile and belongs to another quest.
+        record=self.finish({**base},[25,15],244,before=204,used={'\u25bc Steam Quest 15 2026-12-23':1})
+        self.assertEqual((record['status'],record['verifiedArp']),('completed',25))
+        self.assertEqual(self.planner.state['usedRows'],{'Steam Quest 15 2026-12-23':1,'Steam Quest 25 2026-12-23':1})
+
+    def test_old_reward_in_the_total_is_never_counted_again(self):
+        self.planner.run(CONTROL);base=self.planner.state['campaigns']['quests:fixture-1']
+        old={'\u25bc Steam Quest 15 2026-12-23':1}
+        record=self.finish({**base},[15],300,reward=15,before=204,used=old)
+        self.assertEqual((record['status'],record['verifiedArp']),('credit_unverified',0))
+        record=self.finish({**base},[25,15],300,reward=15,before=204,baseline=old)
+        self.assertEqual((record['status'],record['verifiedArp']),('credit_unverified',0))
+
+    def test_log_parts_are_used_only_when_they_add_up(self):
+        self.assertEqual(sq.log_rows(log_group([25,15])),['Steam Quest 25 2026-12-23','Steam Quest 15 2026-12-23'])
+        self.assertEqual(sq.log_rows(log_group([25,15],total=50)),['\u25bc Steam Quest 50 2026-12-23'])
+        self.assertEqual(sq.log_rows(log_group([],total=40)),['\u25bc Steam Quest 40 2026-12-23'])
+        self.assertEqual(sq.log_rows(log_group([16],kind='Twitch Passive')),['\u25bc Twitch Passive 16 2026-12-23'])
+
+    def test_event_and_quest_rewards_stay_apart(self):
+        rows=sq.log_rows(log_group([25])+log_group([30,20],kind='Steam Community Event Reward'))
+        self.assertEqual(dict(sq.credit_rows(rows)),{'Steam Quest 25 2026-12-23':1})
+        self.assertEqual(dict(sq.credit_rows(rows,True)),{'Steam Community Event Reward 30 2026-12-23':1,'Steam Community Event Reward 20 2026-12-23':1})
 
     def test_warmup_is_bounded_and_not_repeated_when_library_still_missing(self):
         self.html=page(start=False,sync=True)
