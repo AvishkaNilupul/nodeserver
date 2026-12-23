@@ -48,6 +48,7 @@ async function account(drops) {
       ...(d.setId ? { soldSetId: String(d.setId) } : {}),
       connected: !!d.connected,
       soldAt: d.reserved ? new Date() : null,
+      ...(d.tag ? { soldToUsername: d.tag } : {}),
     });
   }
   return acc;
@@ -106,12 +107,12 @@ test("G2G counts and hands over only units whose drops are still live", async ()
   const g2g = require("../utils/g2gFulfiller");
   const set = await DropSet.create({ name: "S", items: SET_ITEMS });
   const good = await account([
-    { k: "a|game", age: 30, reserved: true },
-    { k: "b|game", age: 30, reserved: true },
+    { k: "a|game", age: 30, reserved: true, tag: "g2g", setId: set._id },
+    { k: "b|game", age: 30, reserved: true, tag: "g2g", setId: set._id },
   ]);
   const expired = await account([
-    { k: "a|game", age: 190, reserved: true },
-    { k: "b|game", age: 190, reserved: true },
+    { k: "a|game", age: 190, reserved: true, tag: "g2g", setId: set._id },
+    { k: "b|game", age: 190, reserved: true, tag: "g2g", setId: set._id },
   ]);
   const row = {
     marketplace: "g2g",
