@@ -92,3 +92,12 @@ test('HTTP routes enforce publisher scope, superadmin, 2FA and same-origin revea
     const html=await request('/alienware-accounts',{headers:admin});assert.equal(html.status,200);assert.equal((await html.text()).includes('Saved codes'),true);
   } finally { settings.getRequire2fa=old;server.closeAllConnections();await new Promise(resolve=>server.close(resolve)); }
 });
+
+test('Steam dashboard status keeps bounded evidence and drops credentials',()=>{
+ const body={version:1,account:'Owner',phoneReportedAt:new Date().toISOString(),profile:{},keys:[],snapshot:{account:'Owner',steamAutomation:{status:'checked',checkedAt:new Date().toISOString(),steamID:'76561198000000000',phase:'playing',verifiedArp:15,playingApps:[730],refreshToken:'must-drop',items:[{path:'/steam/quests/fixture',title:'CS2',status:'playing',appId:730,requiredMinutes:60,playedMinutes:0,verifiedArp:0,rewardArp:15,password:'must-drop'}]}}};
+ const out=core.validatePayload(body,['Owner']);
+ assert.equal(out.snapshot.steamAutomation.verifiedArp,15);assert.equal(out.snapshot.steamAutomation.items[0].appId,730);
+ assert(!JSON.stringify(out).includes('must-drop'));
+ body.snapshot.steamAutomation.items[0].path='/logout';
+ assert.throws(()=>core.validatePayload(body,['Owner']),/Steam task/);
+});

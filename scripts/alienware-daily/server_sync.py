@@ -8,8 +8,8 @@ from urllib.parse import urlsplit
 from urllib.request import Request, HTTPRedirectHandler, build_opener
 from urllib.error import HTTPError
 
-ROOT_FIELDS = set('account checkedAt lastSuccessAt startedAt nextAttemptAt phase phaseUpdatedAt status error loginId streakDay calendarDay calendarReward redeemableArp lifetimeArp timeOnSiteArp timeOnSiteCap twitchArp twitchMinutes twitchUnderCap twitchUpdatedAt dailyLoginArp dailyQuestArp earnedSinceTracking netBalanceChangeSinceTracking battlePass rewardActions bonusActions dailyQuests twitchPlayback timeOnSite opportunities'.split())
-NESTED_FIELDS = set('status path tokens arpCredited claimed milestone title scion store opensAt fragments verifiedFreeFragments fragmentsSpent totalArpConverted purchases tokensSpent arp reconciled enrollment birthday fragmentsCredited totalArpCredited totalFreeFragments id complete rewardArp error channel creditedDuringRun cap elapsedSeconds polls checkedAt items kind note'.split())
+ROOT_FIELDS = set('account checkedAt lastSuccessAt startedAt nextAttemptAt phase phaseUpdatedAt status error loginId streakDay calendarDay calendarReward redeemableArp lifetimeArp timeOnSiteArp timeOnSiteCap twitchArp twitchMinutes twitchUnderCap twitchUpdatedAt dailyLoginArp dailyQuestArp earnedSinceTracking netBalanceChangeSinceTracking battlePass rewardActions bonusActions dailyQuests twitchPlayback timeOnSite opportunities steamAutomation'.split())
+NESTED_FIELDS = set('status path tokens arpCredited claimed milestone title scion store opensAt fragments verifiedFreeFragments fragmentsSpent totalArpConverted purchases tokensSpent arp reconciled enrollment birthday fragmentsCredited totalArpCredited totalFreeFragments id complete rewardArp error channel creditedDuringRun cap elapsedSeconds polls checkedAt items kind note steamID phase lastError verifiedArp playingApps requiredMinutes playedMinutes appId'.split())
 
 
 class DashboardRedirect(HTTPRedirectHandler):

@@ -542,6 +542,12 @@ def visit(directory, account):
             publish_phase(directory, account, "twitch")
             account_html, twitch_result = watch_twitch(directory, opener, account_html, account)
             result = parse_account(account_html, account)
+        publish_phase(directory, account, "steam_quests")
+        import steam_quests
+        steam_result = steam_quests.run(directory, opener, account, account_html)
+        account_html = request_html(opener, "/control-center")
+        result = parse_account(account_html, account)
+        result["steamAutomation"] = steam_result
         result["bonusActions"] = {"enrollment": enrollment, "birthday": birthday}
         result["rewardActions"] = reward_result
         result["battlePass"] = battle_pass
@@ -608,6 +614,9 @@ def run_once(directory, account):
         import reward_actions
         next_visit = completed + timedelta(hours=1) if pending else min(next_daily(completed), completed + timedelta(minutes=30))
         scheduled = reward_actions.next_check(directory, next_visit, completed)
+        if not pending:
+            import steam_quests
+            scheduled = steam_quests.next_check(result.get("steamAutomation", {}), scheduled, completed)
         state = {"checkedAt": completed.isoformat(), "lastSuccessAt": completed.isoformat(),
                  "startedAt": now.isoformat(), "phase": "completed", "phaseUpdatedAt": completed.isoformat(),
                  "nextAttemptAt": scheduled.isoformat(), **result,

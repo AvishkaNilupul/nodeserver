@@ -70,6 +70,17 @@ class ServerSyncTests(unittest.TestCase):
         self.assertEqual(result['checkedAt'], '2026-12-23T12:00:00Z')
         self.assertNotIn('private-', json.dumps(result))
 
+    def test_steam_summary_preserves_progress_but_drops_login_material(self):
+        path=self.directory/'state.json';state=json.loads(path.read_text())
+        state['steamAutomation']={'status':'checked','steamID':'76561198000000000','phase':'playing',
+            'verifiedArp':15,'playingApps':[730],'refreshToken':'private-token',
+            'items':[{'path':'/steam/quests/fixture','title':'CS2','status':'playing','requiredMinutes':60,
+                      'playedMinutes':0,'appId':730,'verifiedArp':0,'password':'private-password'}]}
+        path.write_text(json.dumps(state))
+        out=sync.build_payload(self.directory,'Owner')['snapshot']['steamAutomation']
+        self.assertEqual(out['items'][0]['requiredMinutes'],60)
+        self.assertEqual(out['playingApps'],[730]);self.assertNotIn('private-',json.dumps(out))
+
     def test_server_missing_record_requests_a_full_resync(self):
         sync.publish(self.directory,'Owner',open_url=lambda r,timeout:Response({'success':True,'account':'Owner'}))
         seen=[]

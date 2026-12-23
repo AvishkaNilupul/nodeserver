@@ -9,7 +9,7 @@ const SNAPSHOT_FIELDS = new Set([
   "status", "error", "loginId", "streakDay", "calendarDay", "calendarReward", "redeemableArp", "lifetimeArp",
   "timeOnSiteArp", "timeOnSiteCap", "twitchArp", "twitchMinutes", "twitchUnderCap", "twitchUpdatedAt",
   "dailyLoginArp", "dailyQuestArp", "earnedSinceTracking", "netBalanceChangeSinceTracking",
-  "battlePass", "rewardActions", "bonusActions", "dailyQuests", "twitchPlayback", "timeOnSite", "opportunities",
+  "battlePass", "rewardActions", "bonusActions", "dailyQuests", "twitchPlayback", "timeOnSite", "opportunities", "steamAutomation",
 ]);
 const NESTED_FIELDS = new Set([
   "status", "path", "tokens", "arpCredited", "claimed", "milestone", "title", "scion", "store", "opensAt",
@@ -41,6 +41,48 @@ function cleanOpportunities(value) {
   }
   return result;
 }
+const STEAM_STATES = new Set('found source_unavailable completed already_complete credit_unverified not_live waiting_library free_license_pending store_unavailable requires_ownership enrolling enrollment_unverified duration_unrecognized awaiting_credit waiting_community credit_delayed needs_review ready warming_up licensing queued connecting playing settling playtime_unverified'.split(' '));
+function cleanSteam(value) {
+  if (!value || !['checked','disabled','unavailable','linked_account_mismatch','paused'].includes(value.status) ||
+      !Array.isArray(value.items) || value.items.length > 40) fail('Invalid Steam status');
+  const result = {status:value.status,items:[]};
+  if (value.steamID !== undefined) {
+    if (!/^7656119\d{10}$/.test(value.steamID)) fail('Invalid Steam identity');
+    result.steamID = value.steamID;
+  }
+  if (value.checkedAt) {
+    if (!Number.isFinite(+new Date(value.checkedAt))) fail('Invalid Steam timestamp');
+    result.checkedAt = new Date(value.checkedAt).toISOString();
+  }
+  if (value.phase !== undefined) {
+    if (!['idle','queued','connecting','playing','settling','completed','failed'].includes(value.phase)) fail('Invalid Steam phase');
+    result.phase = value.phase;
+  }
+  if (value.lastError) {
+    if (!/^[a-z_]{1,80}$/.test(value.lastError)) fail('Invalid Steam error');
+    result.lastError = value.lastError;
+  }
+  const number = (n, max) => {if (!Number.isInteger(n) || n < 0 || n > max) fail('Invalid Steam amount'); return n;};
+  if (value.verifiedArp !== undefined) result.verifiedArp = number(value.verifiedArp, 10000000);
+  if (value.playingApps !== undefined) {
+    if (!Array.isArray(value.playingApps) || value.playingApps.length > 12) fail('Invalid Steam games');
+    result.playingApps = value.playingApps.map(n=>number(n, 2147483647));
+  }
+  const seen = new Set();
+  for (const item of value.items) {
+    const path = text(item.path,300);
+    if (!/^\/steam\/(quests|community-event)\/[a-z0-9-]+$/.test(path) || seen.has(path) || !STEAM_STATES.has(item.status)) fail('Invalid Steam task');
+    seen.add(path);
+    const row = {path,title:text(item.title,200),status:item.status};
+    for (const field of ['rewardArp','verifiedArp','requiredMinutes','playedMinutes','appId']) {
+      if (item[field] === null || item[field] === undefined) row[field] = null;
+      else row[field] = number(item[field],field==='appId'?2147483647:10000000);
+    }
+    result.items.push(row);
+  }
+  return result;
+}
+const cleanSnapshotField = (key,value) => key === 'opportunities' ? cleanOpportunities(value) : key === 'steamAutomation' ? cleanSteam(value) : cleanNested(value);
 function cleanNested(value, depth = 0) {
   if (depth > 5) fail("Status nesting too deep");
   if (value === null || typeof value === "boolean") return value;
@@ -81,7 +123,7 @@ function validatePayload(body, allowedAccounts, now = new Date()) {
   if (!body.snapshot || typeof body.snapshot !== "object" || Array.isArray(body.snapshot)) fail("Missing phone status");
   result.snapshot = {};
   for (const [key, value] of Object.entries(body.snapshot)) {
-    if (SNAPSHOT_FIELDS.has(key)) result.snapshot[key] = key === "opportunities" ? cleanOpportunities(value) : cleanNested(value);
+    if (SNAPSHOT_FIELDS.has(key)) result.snapshot[key] = cleanSnapshotField(key,value);
   }
   if (result.snapshot.account !== result.account) fail("Snapshot account mismatch");
   if (!Array.isArray(body.keys) || body.keys.length > 500) fail("Invalid key inventory");
@@ -99,7 +141,7 @@ function validatePayload(body, allowedAccounts, now = new Date()) {
 }
 function publicAccount(row) {
   const snapshot = {};
-  for (const [key, value] of Object.entries(row.snapshot || {})) if (SNAPSHOT_FIELDS.has(key)) snapshot[key] = key === "opportunities" ? cleanOpportunities(value) : cleanNested(value);
+  for (const [key, value] of Object.entries(row.snapshot || {})) if (SNAPSHOT_FIELDS.has(key)) snapshot[key] = cleanSnapshotField(key,value);
   return { account: row.account, email: secretBox.decrypt(row.emailEncrypted), twitchLogin: row.twitchLogin || "",
     phoneReportedAt: row.phoneReportedAt, lastHeartbeatAt: row.lastHeartbeatAt, snapshot,
     keys: (row.keys || []).map(k => ({ giveawayId: k.giveawayId, title: k.title, codeHint: k.codeHint,

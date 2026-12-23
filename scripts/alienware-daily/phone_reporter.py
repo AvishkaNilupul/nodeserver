@@ -55,6 +55,9 @@ def report_fingerprint(snapshot):
     inventory = snapshot.get('opportunities', {})
     value['opportunities'] = {'status': inventory.get('status'), 'items': sorted(
         (item.get('id', ''), item.get('status', ''), item.get('rewardArp')) for item in inventory.get('items', []))}
+    steam = snapshot.get('steamAutomation', {})
+    value['steam'] = {k:steam.get(k) for k in ('status', 'steamID', 'phase', 'lastError', 'verifiedArp')}
+    value['steam']['items'] = [(i.get('path'), i.get('status'), i.get('verifiedArp')) for i in steam.get('items', [])]
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
 
@@ -104,6 +107,12 @@ def report(snapshot, recovered=False):
         lines.append("Daily login reward credit is not fully verified.")
     if pending:
         lines.append("Needs attention: " + "; ".join(f"{q['title']} ({q['status']})" for q in pending))
+    steam = snapshot.get('steamAutomation', {})
+    if steam and steam.get('status') != 'disabled':
+        lines.append(f"Steam: {steam.get('phase', steam.get('status'))}; verified ARP: {steam.get('verifiedArp', 0)}")
+        if steam.get('lastError'):
+            lines.append('Steam session: ' + steam['lastError'].replace('_', ' '))
+        lines.extend(f"{i['title']}: {i['status'].replace('_', ' ')}; {i.get('playedMinutes', 0)}/{i.get('requiredMinutes') or '?'} min" for i in steam.get('items', [])[:6])
     opportunities = snapshot.get('opportunities', {})
     available = [item for item in opportunities.get('items', [])
                  if item.get('kind') != 'daily' and item.get('status') not in ('complete', 'automatic', 'scheduled')]
@@ -120,7 +129,7 @@ def report(snapshot, recovered=False):
             if source.get("error") in ATTENTION:
                 lines.append(ATTENTION[source["error"]])
     lines.extend([f"Checked: {snapshot['checkedAt']}", f"Next phone visit: {snapshot['nextAttemptAt']}",
-                  "Requests, tracking and this Telegram report run on the phone."])
+                  "Alienware checks and Telegram reports run on the phone; Steam sessions run on the server."])
     return "\n".join(lines)[:4000]
 
 

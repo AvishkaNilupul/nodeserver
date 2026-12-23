@@ -39,10 +39,34 @@
     panel.append(list);
     return panel;
   }
+  function steamProgress(snapshot) {
+    const data = snapshot.steamAutomation;
+    if (!data || data.status === 'disabled') return null;
+    const panel = el('details', undefined, 'steam-panel opportunity-panel');
+    const phase = {idle:'Checking eligibility',queued:'Session queued',connecting:'Connecting',playing:'Recording playtime',settling:'Settling Steam minutes',completed:'Checking quest credit',failed:'Session needs attention'}[data.phase] || label(data.status);
+    panel.append(el('summary', 'Steam · ' + phase + ' · ' + num(data.verifiedArp || 0) + ' ARP verified'));
+    if (data.phase === 'playing' || data.phase === 'settling') panel.append(el('p', 'Recorded minutes update after the Steam session closes. Alienware credit is checked separately.', 'quiet'));
+    if (data.steamID) panel.append(el('small', 'Linked Steam: ' + data.steamID));
+    if (data.lastError) panel.append(el('p', label(data.lastError), 'quiet'));
+    if (data.status === 'unavailable') panel.append(el('p', 'Steam check unavailable; scheduled to retry.', 'quiet'));
+    const list = el('ul');
+    for (const item of data.items || []) {
+      if (!/^\/steam\/(quests|community-event)\/[a-z0-9-]+$/.test(item.path)) continue;
+      const row = el('li'), link = el('a', item.title);
+      link.href = 'https://www.alienwarearena.com' + item.path;
+      link.target = '_blank'; link.rel = 'noopener noreferrer';
+      row.append(link, el('small', label(item.status)));
+      if (item.requiredMinutes) row.append(el('small', num(item.playedMinutes || 0) + ' / ' + num(item.requiredMinutes) + ' Steam minutes recorded'));
+      if (item.verifiedArp) row.append(el('small', num(item.verifiedArp) + ' ARP verified'));
+      list.append(row);
+    }
+    panel.append(list); return panel;
+  }
   function renderAccounts() {
     const container = $("accounts");
     const expanded = new Set([...container.querySelectorAll(".account")]
-      .filter(card => card.querySelector(".opportunity-panel")?.open).map(card => card.dataset.account));
+      .filter(card => card.querySelector(".opportunity-panel:not(.steam-panel)")?.open).map(card => card.dataset.account));
+    const steamExpanded = new Set([...container.querySelectorAll(".account")].filter(card => card.querySelector(".steam-panel")?.open).map(card => card.dataset.account));
     container.replaceChildren();
     for (const account of accounts) {
       const s = account.snapshot || {};
@@ -70,6 +94,8 @@
       detail(list, "Birthday gift", label(s.bonusActions?.birthday?.status));
       detail(list, "Next phone run", date(s.nextAttemptAt));
       body.append(stats, list);
+      const steam = steamProgress(s);
+      if (steam) { steam.open = steamExpanded.has(account.account); body.append(steam); }
       const opportunities = earningOpportunities(s);
       if (opportunities) {
         if (opportunities.tagName === "DETAILS") opportunities.open = expanded.has(account.account);

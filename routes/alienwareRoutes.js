@@ -25,6 +25,19 @@ function createRouter(options = {}) {
     req.alienwareScope = config.accounts;
     next();
   };
+  const steam = () => options.steamService || require('../utils/alienwareSteam').createService();
+  const steamScope = (req, res, next) => {
+    const account = req.method === 'GET' ? req.query.account : req.body?.account;
+    if (!req.alienwareScope.includes(account)) return res.status(403).json({ success:false, message:'Account is not allowed' });
+    req.alienwareAccount = account;
+    next();
+  };
+  router.get('/api/alienware/steam/status', noCache, limiter, phone, steamScope, handle(async (req, res) => {
+    res.json({ success: true, ...await steam().phoneStatus(req.alienwareAccount) });
+  }));
+  router.post('/api/alienware/steam/command', noCache, limiter, phone, steamScope, handle(async (req, res) => {
+    res.json({ success: true, ...await steam().submit(req.body) });
+  }));
 
   // Intentionally self-authenticated, before the site's admin/2FA cascade.
   router.post("/api/alienware/phone-sync", noCache, limiter, phone, handle(async (req, res) => {

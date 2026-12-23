@@ -19,7 +19,7 @@ function tokenOk(header, token) {
   return crypto.timingSafeEqual(a, b);
 }
 
-function createApp({ token, service = boost } = {}) {
+function createApp({ token, service = boost, alienwareService } = {}) {
   if (!token || token.length < 32) throw new Error("STEAM_BOOST_WORKER_TOKEN must be at least 32 characters");
   const app = express();
   app.disable("x-powered-by");
@@ -46,6 +46,11 @@ function createApp({ token, service = boost } = {}) {
   app.post(PREFIX + "/token/clear", handle((b) => service.clearToken(b.id, b.gen)));
   app.post(PREFIX + "/guard-code", handle((b) => service.guardCode(b.id, b.since, b.exclude, b.gen)));
   app.post(PREFIX + "/report", handle((b) => service.report(b)));
+  const alienware = () => alienwareService || require('../utils/alienwareSteam').createService();
+  app.get(PREFIX + '/alienware/assignments', handle(() => alienware().assignments()));
+  for (const action of ['claim', 'token', 'guard', 'report']) {
+    app.post(PREFIX + '/alienware/' + action, handle(b => alienware()[action](b)));
+  }
   app.use((req, res) => res.status(404).json({ ok: false, message: "not found" }));
   return app;
 }
