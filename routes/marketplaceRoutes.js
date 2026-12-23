@@ -1236,6 +1236,7 @@ router.post("/marketplaces/publish", requireSuperadmin, async (req, res) => {
                 description,
                 priceUsd,
                 categories: ds.categories || cat.categories,
+                imagePath: dsCover,
               });
               try {
                 const added = await mp.digisellerAddContent(
@@ -1261,15 +1262,7 @@ router.post("/marketplaces/publish", requireSuperadmin, async (req, res) => {
               }
               throw err;
             }
-            let dsNote = "auto-delivery: " + claimed.length + " account(s)";
-            if (dsCover && fs.existsSync(dsCover)) {
-              try {
-                await mp.digisellerUploadImage(r.externalId, dsCover);
-              } catch (err) {
-                console.error("digiseller image upload failed:", err.message);
-                dsNote += " — image upload failed: " + err.message;
-              }
-            }
+            const dsNote = "auto-delivery: " + claimed.length + " account(s)";
             const doc = await MarketplaceListing.create({
               set: set._id,
               marketplace: "digiseller",
@@ -1322,18 +1315,8 @@ router.post("/marketplaces/publish", requireSuperadmin, async (req, res) => {
             description,
             priceUsd,
             categories: ds.categories || cat.categories,
+            imagePath: dsCover,
           });
-          if (dsCover && fs.existsSync(dsCover)) {
-            try {
-              await mp.digisellerUploadImage(r.externalId, dsCover);
-            } catch (err) {
-              console.error("digiseller image upload failed:", err.message);
-              r.note =
-                (r.note ? r.note + " " : "") +
-                "Image upload failed: " +
-                err.message;
-            }
-          }
         } else if (name === "g2g") {
           const g = body.g2g || {};
           // A G2G placement is ONE unit: service, brand, product and the

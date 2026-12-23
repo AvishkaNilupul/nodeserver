@@ -65,8 +65,8 @@ async function publishEmptyProduct(marketplace, row, set, img) {
       categories: [
         { owner: 1, categoryId, attributes: af.platiAttributes || [] },
       ],
+      imagePath: img,
     });
-    if (img) await mp.digisellerUploadImage(r.externalId, img).catch(() => {});
     return r;
   }
   const categoryId = await mp.ggselResolveCategoryId(

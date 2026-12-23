@@ -1376,7 +1376,26 @@ function digisellerFloorPrice(priceUsd) {
 // Create a "unique product with fixed price". Returns { externalId, url, price }
 // — `price` is what was actually charged, which may have been lifted to the
 // platform floor, so the caller records what Plati really has.
-async function digisellerPublish({ title, description, priceUsd, categories }) {
+//
+// Two rules Plati's administrator set for this seller account (it was blocked
+// 2026-09-14, and we promised both in writing on 2026-12-23), enforced here so
+// no caller can skip them:
+//   - "Возврат платежа" stays OFF: with it on, a buyer can take the account
+//     AND refund himself without the seller.
+//   - every product has a picture. It is uploaded before the caller can add any
+//     content, and a product without content cannot be bought, so a failed
+//     upload never leaves a picture-less product on sale: the empty product is
+//     switched off and this throws.
+async function digisellerPublish({
+  title,
+  description,
+  priceUsd,
+  categories,
+  imagePath,
+}) {
+  if (!digisellerPictureReady(imagePath)) {
+    throw new Error("Plati needs a picture on every product — none was given");
+  }
   const token = await digisellerToken();
   const price = digisellerFloorPrice(priceUsd);
   // Digiseller rejects products that aren't placed in a marketplace catalog
@@ -1402,6 +1421,7 @@ async function digisellerPublish({ title, description, priceUsd, categories }) {
   }
   const desc = String(description || "").slice(0, 5000);
   const descRu = (await translateEnToRu(desc)).slice(0, 5000);
+  let created;
   try {
     const r = await axios.post(
       DS_API + "/product/create/uniquefixed?token=" + encodeURIComponent(token),
@@ -1412,7 +1432,7 @@ async function digisellerPublish({ title, description, priceUsd, categories }) {
         description: dsLocales(desc, descRu),
         categories: cats,
         address_required: false,
-        guarantee: { enabled: true, value: 3 },
+        guarantee: { enabled: false },
       },
       { headers: { "Content-Type": "application/json" }, timeout: 30000 },
     );
@@ -1429,7 +1449,7 @@ async function digisellerPublish({ title, description, priceUsd, categories }) {
         "no product id in response: " + JSON.stringify(d).slice(0, 300),
       );
     }
-    return {
+    created = {
       externalId: String(productId),
       url: "https://plati.market/itm/" + productId,
       price,
@@ -1439,6 +1459,31 @@ async function digisellerPublish({ title, description, priceUsd, categories }) {
     };
   } catch (e) {
     throw dsApiError("Digiseller create", e);
+  }
+  try {
+    await digisellerUploadImage(created.externalId, imagePath);
+  } catch (e) {
+    let off = "it was switched off";
+    try {
+      await digisellerDelist(created.externalId);
+    } catch (err) {
+      off = "switching it off failed too (" + err.message + ")";
+    }
+    throw new Error(
+      "Plati product " + created.externalId + " got no picture, so it was not" +
+        " listed; it is empty and " + off + ": " + e.message,
+    );
+  }
+  return created;
+}
+
+function digisellerPictureReady(imagePath) {
+  if (!imagePath) return false;
+  try {
+    const st = fs.statSync(imagePath);
+    return st.isFile() && st.size > 0;
+  } catch {
+    return false;
   }
 }
 
@@ -1602,6 +1647,29 @@ async function digisellerRemoveContent(productId, contentId) {
     return { removed: true };
   } catch (e) {
     throw dsApiError("Digiseller remove content", e);
+  }
+}
+
+// Remove EVERY undelivered unit of a product. Returns how many Digiseller
+// deleted. This is the only way to take out units whose content id was never
+// recorded; the units' logins are NOT returned, so the caller must already know
+// which accounts are in the product.
+async function digisellerClearContent(productId) {
+  const token = await digisellerToken();
+  try {
+    const r = await axios.get(DS_API + "/product/content/delete/all", {
+      params: { productid: Number(productId), token },
+      timeout: 60000,
+    });
+    const d = r.data || {};
+    if (String(d.retval) !== "0") throw new Error(dsErrorText(d));
+    const deleted = Number(d.content && d.content.deleted_count);
+    if (!Number.isFinite(deleted)) {
+      throw new Error("no deleted_count in the answer");
+    }
+    return { deleted };
+  } catch (e) {
+    throw dsApiError("Digiseller clear content", e);
   }
 }
 
@@ -7843,6 +7911,7 @@ module.exports = {
   digisellerFloorPrice,
   DS_MIN_PRICE_USD,
   digisellerUploadImage,
+  digisellerClearContent,
   digisellerAddContent,
   digisellerRemoveContent,
   digisellerProductStock,

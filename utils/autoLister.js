@@ -927,6 +927,7 @@ async function publishPlatiShare({
       description,
       priceUsd: price,
       categories: [{ owner: 1, categoryId, attributes }],
+      imagePath: img,
     });
     let contentIds = [];
     try {
@@ -938,9 +939,6 @@ async function publishPlatiShare({
     } catch (err) {
       await mp.digisellerDelist(r.externalId).catch(() => {});
       throw err;
-    }
-    if (img) {
-      await mp.digisellerUploadImage(r.externalId, img).catch(() => {});
     }
     await MarketplaceListing.create({
       set: set._id,
