@@ -4,7 +4,9 @@
 // in English). Item names stay English: that is how the game shows them.
 const { infoFor, RULES } = require("./games");
 
-const TITLE_MAX = 200;
+// Plati cuts a name after 85 characters without saying so (measured
+// 2026-12-23: ours came back cut, and the longest of 2,301 names there is 85).
+const TITLE_MAX = 85;
 const DESC_MAX = 5000;
 const clean = (v) => String(v || "").replace(/[\p{Cc}\s]+/gu, " ").trim();
 
@@ -14,6 +16,17 @@ function plural(n, one, few, many) {
   const b = n % 10;
   if (a > 10 && a < 20) return many;
   return b === 1 ? one : b > 1 && b < 5 ? few : many;
+}
+
+// The first wording that fits whole; the last one is cut only if none does.
+function fitTitle(options) {
+  const list = options.filter(Boolean).map(clean);
+  return list.find((t) => t.length <= TITLE_MAX) || list[list.length - 1].slice(0, TITLE_MAX).trim();
+}
+
+// "A + B + more", with as many whole names as asked for.
+function some(names, k, more, open) {
+  return names.slice(0, k).join(" + ") + (k < names.length || open ? " + " + more : "");
 }
 
 function countOf(set) {
@@ -34,18 +47,25 @@ function accountTexts(set) {
   const info = infoFor(game);
   const n = countOf(set);
   const lines = itemLines(set.items);
-  const first = lines.slice(0, 2).map((l) => l.slice(2)).join(" + ");
-  const rest = lines.length > 2 ? " +" + (lines.length - 2) : "";
+  const names = lines.map((l) => l.slice(2));
   const ruName = info && info.ru ? game + " (" + info.ru + ")" : game;
-  const fit = (head, tail) => (head + tail).length <= TITLE_MAX ? head + tail : head.slice(0, TITLE_MAX);
-  const title = fit(
-    `${game} ⚡ Twitch Drops • ${n} ${n === 1 ? "reward" : "rewards"} • Instant delivery`,
-    ` • ${first}${rest}`,
-  );
-  const titleRu = fit(
-    `${ruName} ⚡ Твич Дропсы • ${n} ${plural(n, "награда", "награды", "наград")} • Автовыдача 24/7`,
-    ` • ${first}${rest}`,
-  );
+  const cnt = `${n} ${n === 1 ? "reward" : "rewards"}`;
+  const cntRu = `${n} ${plural(n, "награда", "награды", "наград")}`;
+  const title = fitTitle([
+    names.length > 1 && `${game} ⚡ Twitch Drops • ${cnt} • ${some(names, 2, "more")} • Instant delivery`,
+    `${game} ⚡ Twitch Drops • ${cnt} • ${some(names, 1, "more")} • Instant delivery`,
+    `${game} ⚡ Twitch Drops • ${cnt} • Instant delivery`,
+    `${game} ⚡ Twitch Drops • ${cnt}`,
+  ]);
+  // One or two rewards: the names sell it. More: the number does.
+  const titleRu = fitTitle([
+    names.length < 3 && `${ruName} ⚡ Твич Дропсы • ${some(names, 2)} • Автовыдача`,
+    names.length < 3 && `${game} ⚡ Твич Дропсы • ${some(names, 2)} • Автовыдача`,
+    `${ruName} ⚡ Twitch Drops / Твич Дропсы • ${cntRu} • Автовыдача`,
+    `${game} ⚡ Twitch Drops / Твич Дропсы • ${cntRu} • Автовыдача`,
+    `${game} ⚡ Твич Дропсы • ${cntRu} • Автовыдача`,
+    `${game} ⚡ Твич Дропсы • ${cntRu}`,
+  ]);
   const rule = info && info.rule ? RULES[info.rule] : null;
   const en = [
     `${game} Twitch Drops: ${n} ${n === 1 ? "reward" : "rewards"}`,
@@ -115,10 +135,27 @@ function codeTexts(product) {
   const date = (m) => (m && MON[m[2].toLowerCase()] ? `${m[1]} ${MON[m[2].toLowerCase()]} ${m[3]}` : "");
   // Labels come from the title so both languages promise the same highlights.
   const parts = String(t.title || "").split("|").map(clean).filter(Boolean);
-  const highlights = parts.filter((p) => !/codes? bundle|^event |redeem codes|delivery|^overwatch 2$/i.test(p)).join(" | ");
+  const shown = parts
+    .filter((p) => !/codes? bundle|^event |redeem codes?|delivery|^overwatch 2$/i.test(p))
+    .flatMap((p) => p.split(" + ")).map(clean).filter(Boolean);
+  const names = shown.filter((x) => !/^more$/i.test(x));
+  const open = names.length < shown.length;
   const when = date(event);
-  const titleRu = [`Overwatch 2 (Овервотч)`, `${n} ${word} Battle.net`, when && "событие " + when, highlights, "Автовыдача"]
-    .filter(Boolean).join(" | ").slice(0, TITLE_MAX);
+  const short = when && `${event[1].padStart(2, "0")}.${String(Object.keys(MON).indexOf(event[2].toLowerCase()) + 1).padStart(2, "0")}.${event[3]}`;
+  const wordings = (heads, more) => [
+    ...heads.flatMap((h) => names.map((_, i) => h.filter(Boolean).join(" | ") + " | " + some(names, names.length - i, more, open))),
+    heads[0].filter(Boolean).join(" | "),
+    heads[heads.length - 1].filter(Boolean).join(" | "),
+  ];
+  const title = fitTitle(wordings([
+    ["Overwatch 2", `${n} Redeem ${n === 1 ? "Code" : "Codes"}`, when && `Event ${event[1]} ${event[2]} ${event[3]}`],
+    ["Overwatch 2", `${n} ${n === 1 ? "Code" : "Codes"}`, when && `Event ${event[1]} ${event[2]} ${event[3]}`],
+  ], "more"));
+  const titleRu = fitTitle(wordings([
+    ["Overwatch 2 (Овервотч)", `${n} ${word} Battle.net`, short && "событие " + short],
+    ["Overwatch 2", `${n} ${word} Battle.net`, short && "событие " + short],
+    ["Overwatch 2", `${n} ${word}`, short && "событие " + short],
+  ], "ещё"));
   const by = date(until);
   const ru = [
     `Overwatch 2: ${n} ${word} активации`,
@@ -137,7 +174,7 @@ function codeTexts(product) {
     "Если код не сработал, напишите в чат заказа название награды и точный текст ошибки. Сам код не показывайте.",
   ];
   return {
-    title: String(t.title || "").slice(0, TITLE_MAX),
+    title,
     titleRu,
     description: String(t.description || "").slice(0, DESC_MAX),
     descriptionRu: ru.join("\n").slice(0, DESC_MAX),

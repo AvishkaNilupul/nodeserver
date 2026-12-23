@@ -362,6 +362,18 @@ test("Russian counts and title lengths", () => {
   assert.deepEqual([1, 3, 5, 11, 21, 112].map((n) => texts.plural(n, "а", "б", "в")), ["а", "б", "в", "в", "а", "в"]);
   const items = Array.from({ length: 40 }, (_, i) => ({ game: "Marvel Rivals", name: "A very long reward name that goes on and on number " + i }));
   const t = texts.accountTexts({ items });
-  assert.ok(t.title.length <= 200 && t.titleRu.length <= 200);
-  assert.match(t.titleRu, /40 наград/);
+  assert.ok(t.title.length <= 85 && t.titleRu.length <= 85);
+  assert.match(t.titleRu, /40 наград • Автовыдача$/);
+  assert.match(t.title, /40 rewards • Instant delivery$/);
+});
+
+test("code names are whole and fit Plati's 85 characters", () => {
+  const slots = (n) => Array.from({ length: n }, () => ({ label: "x" }));
+  const a = texts.codeTexts({ slots: slots(4), texts: { title: "Overwatch 2 | 4 Codes Bundle | Event 11 Oct 2026 | Prost Spray + Purrfect Afternoon Spray + Skal Spray + Banana Cat Spray | Redeem Codes | Instant Auto Delivery" } });
+  assert.equal(a.title, "Overwatch 2 | 4 Redeem Codes | Event 11 Oct 2026 | Prost Spray + more");
+  assert.equal(a.titleRu, "Overwatch 2 (Овервотч) | 4 кода Battle.net | событие 11.10.2026 | Prost Spray + ещё");
+  const b = texts.codeTexts({ slots: slots(7), texts: { title: "Overwatch 2 | 7 Codes Bundle | Event 4 Dec 2026 | OWCS home Junker Queen Skin + OWCS Away Junker Queen Skin + Esports Loot Box + more | Instant Auto Delivery" } });
+  assert.equal(b.title, "Overwatch 2 | 7 Redeem Codes | Event 4 Dec 2026 | OWCS home Junker Queen Skin + more");
+  assert.equal(b.titleRu, "Overwatch 2 | 7 кодов | событие 04.12.2026 | OWCS home Junker Queen Skin + ещё");
+  for (const t of [a.title, a.titleRu, b.title, b.titleRu]) assert.ok(t.length <= 85, t);
 });
