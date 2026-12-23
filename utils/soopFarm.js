@@ -23,6 +23,7 @@ const { createAutoClaimer } = require("./soop/autoClaim");
 const { createMetrics } = require("./soop/metrics");
 const { isAuthError, plainMessage } = require("./soop/errors");
 const { runSession, sleep, goalOf, channelMemo } = require("./soopWorker");
+const { createEpochReader } = require("./soop/egressFailover");
 const { encrypt, decrypt } = require("./secretBox");
 const views = require("./soop/farmViews");
 
@@ -32,6 +33,14 @@ const ACCOUNT_FIELDS = "-cookies -check -progress";
 // wakes nothing until the look is due, and the inventory totals it refreshes
 // keep their one read a minute (TOTALS_MS there).
 const RECONCILE_MS = 30000;
+const SWITCH_LOOK_MS = 1000; // how often to look whether the egress switched
+const RENEW_WORKERS = 2; // cookie renewals running at once
+const RENEW_PACE_MS = 1500; // between two renewals of one worker
+const RENEW_AGAIN_MS = 30 * 60000; // a session refused this soon after a renewal is left to the refresher
+const RENEW_RETRIES = 2; // for a renewal whose sign-in never completed
+const RENEW_RETRY_MS = 5 * 60000;
+// The outcomes a second try can change: the round trip broke off on the way.
+const RENEW_RETRY_REASONS = new Set(["soop_oauth_fail", "exception"]);
 const PROGRESS_FLUSH_MS = 15000;
 const IMPORT_PACE_MS = 1500;
 const INVENTORY_AFTER_STEP_MS = 90000;
@@ -96,6 +105,7 @@ class SoopFarm {
       makeClient(cookies, { ...o, ...this.egressRouter.optionsFor(o && o.id) });
     this.clock = { now: Date.now, sleep };
     this.timings = {}; // worker timing overrides (tests)
+    this.egressEpoch = createEpochReader(); // null unless SOOP_EGRESS_STATE_FILE is set
     this.autoInventory = true;
     this.autoClaimSwitch = autoClaimSwitch;
     this.autoClaimEnabled = autoClaimSwitch;
@@ -115,6 +125,7 @@ class SoopFarm {
     this.accountsCache = null;
     this.scanCursor = 0;
     this.scanFailure = null;
+    this.seenEpoch = null; // see _followSwitch
     this.sleep = new Map(); // loginId -> { at, detail, dropsIdx, title, goal, coolUntil }
     this.primed = new Set(); // accounts whose mission counters were read once this boot
     this.primeChain = Promise.resolve();
@@ -126,6 +137,10 @@ class SoopFarm {
     // Per-id guard against the periodic refresher and a manual kick stacking
     // on the same account in flight. Members: SOOP loginId.
     this.renewalsInFlight = new Set();
+    // Renewals waiting for their turn (see _maybeRenew): loginId -> { reason, tries }.
+    this.renewQueue = new Map();
+    this.renewWorkers = 0;
+    this.renewRetryTimers = new Set();
     this.store = createCampaignStore(opts.store || {});
     this.activity = createActivityLog();
     this.inventory = createInventoryService({
@@ -187,6 +202,8 @@ class SoopFarm {
     this.metrics.start();
     this.health.start();
     this._every(RECONCILE_MS, () => this._reconcile());
+    this.seenEpoch = this.egressEpoch();
+    this._every(SWITCH_LOOK_MS, () => this._followSwitch());
     this._every(PROGRESS_FLUSH_MS, () => this._flushProgress());
     this._every(LOGIN_ALERT_MS, () => this.loginAlert.pass());
     this._every(this.timings.claimSweepMs ?? CLAIM_SWEEP_MS, () => this._claimSweep());
@@ -211,6 +228,7 @@ class SoopFarm {
     for (const e of this.invTimers.values()) clearTimeout(e.timer);
     clearTimeout(this.bootTimer);
     clearTimeout(this.claimTimer);
+    for (const t of this.renewRetryTimers) clearTimeout(t);
     // The claimer about to be replaced finishes what it is on and starts
     // nothing more: off stops it before its next call.
     this.autoClaimEnabled = () => false;
@@ -222,6 +240,20 @@ class SoopFarm {
     this.activity.stop();
     channelMemo.clear();
     this._build(opts);
+  }
+
+  // The farm moved to another egress (scripts/soop-egress-switch.js). Running
+  // sessions see that for themselves; this wakes the accounts that went to
+  // sleep because the old egress had failed, instead of after their cool-down.
+  async _followSwitch() {
+    const epoch = this.egressEpoch();
+    if (epoch === this.seenEpoch) return;
+    const first = this.seenEpoch == null;
+    this.seenEpoch = epoch;
+    if (first || epoch == null) return;
+    for (const z of this.sleep.values()) z.coolUntil = 0;
+    this.activity.add({ level: "warn", kind: "session", msg: "The farm's connection switched — every account is rejoining" });
+    await this._watch(true);
   }
 
   _every(ms, fn) {
@@ -383,6 +415,11 @@ class SoopFarm {
     );
     this.accountsCache = null;
     this.activity.add({ level: "error", kind: "auth", accountId: id, msg: `${id} is logged out — re-import its cookie` });
+    // The health check's own hook does not run for this path (it only reports a
+    // change of status, and the status has just been set here), so without this
+    // the login waited for the refresher: ten every three hours, which left 15
+    // of 25 logins out for almost five hours on 2026-12-22.
+    this._maybeRenew(id, "session:auth");
   }
 
   // The health sweep found a dead login: stop burning a socket on it.
@@ -409,16 +446,51 @@ class SoopFarm {
   // is not retired. Fire-and-forget; renewAccount updates the row itself.
   _maybeRenew(id, reason) {
     SoopAccount.findOne({ loginId: id })
-      .select("twitchLogin sold")
+      .select("twitchLogin sold renewedAt")
       .lean()
       .then((doc) => {
         if (!doc || doc.sold) return;
         if (!doc.twitchLogin) return;
-        this.renewAccount(id, { reason }).catch((err) =>
-          console.error(`[soop] reactive renew ${id} failed: ${err.message}`),
-        );
+        // A session that is refused again right after a renewal has another
+        // problem; renewing in a loop would only hammer Twitch. The refresher
+        // still comes back to it.
+        const last = doc.renewedAt ? new Date(doc.renewedAt).getTime() : 0;
+        if (reason === "session:auth" && this.clock.now() - last < (this.timings.renewAgainMs ?? RENEW_AGAIN_MS)) return;
+        this._queueRenew(id, reason);
       })
       .catch((err) => console.error(`[soop] _maybeRenew ${id}: ${err.message}`));
+  }
+
+  // A few at a time: SOOP can drop many logins in one second, and each renewal
+  // is a Twitch sign-in from the same address.
+  _queueRenew(id, reason, tries = 0) {
+    if (this.renewQueue.has(id) || this.renewalsInFlight.has(id)) return;
+    this.renewQueue.set(id, { reason, tries });
+    if (this.renewWorkers < (this.timings.renewWorkers ?? RENEW_WORKERS)) this._renewWorker();
+  }
+
+  async _renewWorker() {
+    const queue = this.renewQueue; // _reset builds a new one; this worker then ends
+    this.renewWorkers += 1;
+    try {
+      while (queue === this.renewQueue && queue.size) {
+        const [id, job] = queue.entries().next().value;
+        queue.delete(id);
+        const r = await this.renewAccount(id, { reason: job.reason }).catch((err) => ({ ok: false, reason: "exception", detail: err.message }));
+        // Any other failure is an answer, and asking again would get the same one.
+        if (!r.ok && RENEW_RETRY_REASONS.has(r.reason) && job.tries < RENEW_RETRIES && queue === this.renewQueue) {
+          const t = setTimeout(() => {
+            this.renewRetryTimers.delete(t);
+            this._queueRenew(id, job.reason, job.tries + 1);
+          }, this.timings.renewRetryMs ?? RENEW_RETRY_MS);
+          if (t.unref) t.unref();
+          this.renewRetryTimers.add(t);
+        }
+        if (queue.size) await this.clock.sleep(this.timings.renewPaceMs ?? RENEW_PACE_MS);
+      }
+    } finally {
+      if (queue === this.renewQueue) this.renewWorkers -= 1;
+    }
   }
 
   // Set / clear the Twitch login that drives auto-renew for one SOOP account.
@@ -596,13 +668,15 @@ class SoopFarm {
   // would retry a broken egress on its own schedule.
   async listCampaigns(force = false) {
     const f = this.scanFailure;
-    if (!force && f && this.clock.now() - f.at < SCAN_FAIL_COOLDOWN_MS) throw f.error;
+    // A failure on the egress that was left says nothing about the new one.
+    const epoch = this.egressEpoch();
+    if (!force && f && f.epoch === epoch && this.clock.now() - f.at < SCAN_FAIL_COOLDOWN_MS) throw f.error;
     try {
       const list = await this.store.list({ scan: () => this._scan(), force });
       this.scanFailure = null;
       return list;
     } catch (error) {
-      this.scanFailure = { at: this.clock.now(), error };
+      this.scanFailure = { at: this.clock.now(), error, epoch };
       throw error;
     }
   }
@@ -707,6 +781,7 @@ class SoopFarm {
         progress: this._progressApi(s.id),
         onEvent: (ev) => this._onEvent(s, ev),
         signal: s.ctrl.signal,
+        egressEpoch: () => this.egressEpoch(),
         clock: this.clock,
         timings: { parkAfterIdle: PARK_AFTER_IDLE, ...this.timings },
       });

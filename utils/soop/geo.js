@@ -7,6 +7,7 @@
 // "JP" fallback for the whole process when the lookup failed, after which the
 // account sat on a bridge earning nothing.
 const { SoopError } = require("./errors");
+const { createEpochReader } = require("./egressFailover");
 
 // ISO 3166-1 alpha-2 -> numeric, as the 3-digit string the handshake wants.
 const ISO_NUMERIC = Object.freeze({
@@ -56,7 +57,12 @@ function createGeoResolver({
   ttlMs = 30 * 60 * 1000,
   env = process.env,
   now = Date.now,
+  // Which egress is live, as a number that changes on every switch (null when
+  // no switcher is in use). A country learned on one egress is wrong on the
+  // other, and a wrong claim earns nothing for as long as it is remembered.
+  epoch = createEpochReader({ file: env.SOOP_EGRESS_STATE_FILE || "" }),
 } = {}) {
+  let seenEpoch = epoch();
   let cached = null; // { cc, at } — the last successful lookup
   let inflight = null;
   let generation = 0; // bumped by invalidate() so a lookup in flight is not cached
@@ -68,6 +74,13 @@ function createGeoResolver({
     joinCc: env.SOOP_JOIN_CC || numericFor(cc) || DEFAULT_JOIN_CC,
     geoRc: env.SOOP_GEO_RC || DEFAULT_GEO_RC,
   });
+
+  function followSwitch() {
+    const e = epoch();
+    if (e === seenEpoch) return;
+    seenEpoch = e;
+    invalidate();
+  }
 
   const pinned = () => (env.SOOP_GEO_CC ? String(env.SOOP_GEO_CC).trim() : "");
 
@@ -87,6 +100,7 @@ function createGeoResolver({
         code: "EGRESS",
       });
     }
+    followSwitch(); // the egress may have changed while this was on its way
     if (started === generation) cached = { cc, at: now() };
     return cc;
   }
@@ -95,6 +109,7 @@ function createGeoResolver({
     // A pinned country needs no lookup (and so cannot fail on one).
     const fixed = pinned();
     if (fixed) return claim(fixed);
+    followSwitch();
     if (cached && now() - cached.at < ttlMs) return claim(cached.cc);
     if (!inflight) {
       const p = lookup(fetchCountry).finally(() => {

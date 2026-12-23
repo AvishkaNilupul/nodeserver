@@ -18,6 +18,11 @@ const DEFAULT_TIMINGS = {
   // Idle looks in a row before the session ends with reason "idle" so the farm
   // can put the account to sleep. Infinity keeps the session waiting instead.
   parkAfterIdle: Infinity,
+  // With an egress switcher in use (opts.egressEpoch), so that moving to the
+  // other egress costs seconds and not minutes:
+  linkLookMs: 1000, // how often a wait looks for a closed socket or a switch
+  linkTries: 5, // failed connections in a row before they count as idle looks
+  rejoinSpreadMs: 8000, // after a switch every account rejoins within this
 };
 
 // Resolves after `ms`, or immediately once `signal` aborts.
@@ -94,8 +99,16 @@ async function pickChannel(client, camp, now) {
   // the campaign as live (the first such stream, which is the one that was
   // joined before this rule) — never on the guess that a delisted campaign is.
   let dropsOff = null;
+  let unread = false; // a channel that could not be asked, which says nothing about it
   for (const bj of [...new Set(order)].slice(0, 12)) {
-    const info = await client.liveInfo(bj).catch(() => null);
+    let failed = null;
+    const info = await client.liveInfo(bj).catch((e) => {
+      failed = e;
+      return null;
+    });
+    if (isEgressError(failed)) unread = true;
+    // No way out at all: the other channels would only fail the same way.
+    if (failed && failed.code === "EGRESS") return null;
     if (!info || info.RESULT !== 1) continue;
     if (carriesDrops(info) !== false) {
       channelMemo.set(key, { bj, at: now() });
@@ -107,7 +120,7 @@ async function pickChannel(client, camp, now) {
     channelMemo.set(key, { bj: dropsOff, at: now() });
     return dropsOff;
   }
-  channelMemo.set(key, { noneAt: now(), passedOver: Boolean(dropsOff) });
+  if (!unread) channelMemo.set(key, { noneAt: now(), passedOver: Boolean(dropsOff) });
   return null;
 }
 
@@ -118,6 +131,8 @@ async function pickChannel(client, camp, now) {
 //     farming anything else leaves for one the moment it goes live
 //   campaigns(): shared list of listed, normalised campaigns
 //   resolveCampaign(dropsIdx): a campaign that left the list, or null
+//   egressEpoch(): a number that changes when the farm moves to another egress,
+//     null when no switcher is in use (soop/egressFailover.js)
 //   progress: { get(dropsIdx) -> { max, done } | null, set(dropsIdx, patch) }
 // Resolves with { reason: "stopped" | "finished" | "ended" | "auth" | "error" | "idle" }.
 // "idle": nothing to farm for `parkAfterIdle` looks in a row — the farm's
@@ -132,12 +147,40 @@ async function runSession(opts) {
     progress,
     onEvent = () => {},
     signal,
+    egressEpoch = () => null,
   } = opts;
   const clock = { now: Date.now, sleep, ...(opts.clock || {}) };
   const T = { ...DEFAULT_TIMINGS, ...(opts.timings || {}) };
   const stopped = () => !!(signal && signal.aborted);
   const emit = (o) => onEvent({ id, at: new Date(clock.now()), ...o });
   const wait = (ms) => clock.sleep(ms, signal);
+  let joinedOn = null; // the egress this attempt started on
+  let linkFails = 0;
+  // Waits `ms`, less when `early()` says so; it is only asked with a switcher.
+  async function waitUnless(ms, early) {
+    if (egressEpoch() == null) {
+      await wait(ms);
+      return false;
+    }
+    const until = clock.now() + ms;
+    while (!stopped()) {
+      if (early()) return true;
+      const left = until - clock.now();
+      if (left <= 0) return false;
+      await wait(Math.min(left, T.linkLookMs));
+    }
+    return false;
+  }
+  // Before trying again. A switch ends the wait at once: whatever failed, failed
+  // on the egress that was left.
+  async function waitRetry(ms) {
+    if (!(await waitUnless(ms, () => egressEpoch() !== joinedOn))) return;
+    linkFails = 0;
+    await wait(Math.floor(Math.random() * T.rejoinSpreadMs));
+  }
+  // A connection that just failed is about to be replaced by the switcher, so
+  // the first few failures do not send the account to sleep.
+  const linkMayReturn = () => egressEpoch() != null && ++linkFails <= T.linkTries;
   const end = (reason, detail) => {
     emit({ k: "end", reason, detail: detail || "" });
     return { reason };
@@ -276,7 +319,12 @@ async function runSession(opts) {
     if (record(last).done) return { done: true, minutes: last, goal };
     if (stopped()) return { retry: "stopped" };
 
-    let ch = await client.liveInfo(channel).catch(() => null);
+    let lost = null;
+    let ch = await client.liveInfo(channel).catch((e) => {
+      if (isEgressError(e)) lost = e.message;
+      return null;
+    });
+    if (lost) return { retry: "could not read the stream: " + lost, link: true };
     if (!ch || ch.RESULT !== 1) return { retry: "the stream went off air" };
     ch = (await client.liveInfo(channel, String(ch.BNO)).catch(() => null)) || ch;
     const saysNoDrops = carriesDrops(ch) === false;
@@ -293,7 +341,7 @@ async function runSession(opts) {
         if (bridge.error === "geo" || bridge.error === "egress") {
           return { egress: "could not confirm the egress country" };
         }
-        return { retry: "the viewer socket did not join" };
+        return { retry: "the viewer socket did not join", link: true };
       }
 
       let credited = null;
@@ -304,7 +352,7 @@ async function runSession(opts) {
       emit({ k: "state", state: "farming", detail: "Watching " + channel, ...base, minutes: last, credited });
 
       while (!stopped()) {
-        await wait(T.pollMs);
+        await waitUnless(T.pollMs, () => bridge.closed);
         if (stopped()) break;
         let mins;
         try {
@@ -312,6 +360,9 @@ async function runSession(opts) {
           unreadable = 0;
         } catch (e) {
           if (isAuthError(e)) return { auth: e.message };
+          if (bridge.closed && egressEpoch() != null) {
+            return { retry: "the viewer socket closed", everCredited, link: true };
+          }
           if (++unreadable >= T.readFailures) {
             const left = isEgressError(e) ? { egress: e.message } : { retry: "progress unreadable: " + e.message };
             return { ...left, everCredited };
@@ -340,7 +391,7 @@ async function runSession(opts) {
         if (done) return { done: true, minutes: mins, goal };
         const first = await priorityLive(client, camp);
         if (first) return { switchTo: first };
-        if (bridge.closed) return { retry: "the viewer socket closed", everCredited };
+        if (bridge.closed) return { retry: "the viewer socket closed", everCredited, link: true };
         if (flat >= T.flatPolls) {
           return { notCrediting: true, minutes: mins, everCredited, saysNoDrops };
         }
@@ -372,6 +423,7 @@ async function runSession(opts) {
     }
 
     let pick;
+    joinedOn = egressEpoch();
     try {
       pick = await choose(client);
     } catch (e) {
@@ -384,8 +436,8 @@ async function runSession(opts) {
           : "Could not read the campaign list — retrying",
         error: e.message,
       });
-      if (park()) return end("idle", "Could not read the campaign list");
-      await wait(T.idleMs);
+      if (!(isEgressError(e) && linkMayReturn()) && park()) return end("idle", "Could not read the campaign list");
+      await waitRetry(T.idleMs);
       continue;
     }
     if (pick.finished) return end("finished");
@@ -401,7 +453,7 @@ async function runSession(opts) {
         startAt: pick.startAt || null,
       });
       if (park()) return end("idle", pick.wait);
-      await wait(T.idleMs);
+      await waitRetry(T.idleMs);
       continue;
     }
 
@@ -413,7 +465,10 @@ async function runSession(opts) {
     // unreadable counter, as far as being counted. Without the second half a
     // session's SECOND dropped socket, hours after the first, ended it as
     // "idle" and cost the 3-minute cool-down instead of one retry.
-    if (out.done || out.notCrediting || out.switchTo || out.everCredited) idle = 0;
+    if (out.done || out.notCrediting || out.switchTo || out.everCredited) {
+      idle = 0;
+      linkFails = 0;
+    }
     if (out.switchTo) {
       emit({
         k: "switch",
@@ -445,18 +500,18 @@ async function runSession(opts) {
         minutes: out.minutes,
         credited: false,
       });
-      await wait(ms);
+      await waitRetry(ms);
       continue;
     }
     if (out.egress) {
       emit({ k: "state", state: "waiting", detail: "Egress problem — " + out.egress, ...ref, error: out.egress });
-      if (park()) return end("idle", "Egress problem — " + out.egress);
-      await wait(T.idleMs);
+      if (!linkMayReturn() && park()) return end("idle", "Egress problem — " + out.egress);
+      await waitRetry(T.idleMs);
       continue;
     }
     emit({ k: "state", state: "waiting", detail: "Rejoining — " + out.retry, ...ref });
-    if (park()) return end("idle", "The stream went off air");
-    await wait(T.retryMs);
+    if (!(out.link && linkMayReturn()) && park()) return end("idle", "The stream went off air");
+    await waitRetry(T.retryMs);
   }
   return end("stopped");
 }
