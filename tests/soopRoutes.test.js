@@ -106,9 +106,11 @@ test("the API is closed to anonymous and non-superadmin callers", async () => {
 });
 
 test("a campaign that left the event list is still resolvable by id", async () => {
-  const rec = await soopFarm.resolveCampaign("13337");
+  // The farm hands this lookup to every session (utils/soop/campaignStore.js).
+  const rec = await soopFarm.store.get("13337");
   assert.ok(rec, "expected the remembered campaign");
   assert.equal(rec.title, "OWCS Korea Stage 3");
-  const missing = await soopFarm.resolveCampaign("999999");
+  assert.equal(rec.filter, "unlisted");
+  const missing = await soopFarm.store.get("999999");
   assert.equal(missing, null);
 });

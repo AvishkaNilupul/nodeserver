@@ -118,6 +118,6 @@ test("the hand-over message carries the credential, the term and the rules", () 
   assert.match(msg, /KEEP THIS ACCOUNT LINKED/);
   assert.match(msg, /do not change the account's password/i);
   // the term must be restated in the body, not just the title
-  assert.match(msg, /whole 1 year/);
+  assert.match(msg, /Your 1 year of automatic farming starts now/);
   assert.match(msg, /for Overwatch/);
 });
