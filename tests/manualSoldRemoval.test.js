@@ -31,6 +31,10 @@ function fakeModel(rows = []) {
     async findOne() {
       return null;
     },
+    // assertOpenLedger re-reads the ledger before anything is parked.
+    findById(id) {
+      return { lean: async () => rows.find((r) => String(r._id) === String(id)) || null };
+    },
     updateOne(q, u) {
       calls.updateOne.push({ q, u });
       return { catch: () => Promise.resolve({ matchedCount: 1 }) };
@@ -67,6 +71,10 @@ function loadEngine({ ledgers = [], listingRows = [] } = {}) {
     if (stubs.has(resolved)) return stubs.get(resolved);
     return origLoad.apply(this, arguments);
   };
+  // The ledger guard binds the model when it is first loaded, so it has to be
+  // reloaded with the engine or it keeps the previous test's rows.
+  const guardPath = require.resolve("../utils/noclaimLedgerCycle");
+  delete require.cache[guardPath];
   delete require.cache[enginePath];
   let engine;
   try {
@@ -74,6 +82,7 @@ function loadEngine({ ledgers = [], listingRows = [] } = {}) {
   } finally {
     Module._load = origLoad;
     delete require.cache[enginePath];
+    delete require.cache[guardPath];
   }
   return { engine, Unclaimed, Pool, Listing, events };
 }
@@ -135,4 +144,18 @@ test("removeManualSoldOwner: one ledger blowing up does not abandon the rest", a
   assert.strictEqual(out.ledgers, 2);
   assert.strictEqual(out.removed, 1, "the healthy ledger still comes off");
   assert.deepStrictEqual(out.errors, ["atlas hiccup"]);
+});
+
+test("removeManualSoldOwner: a ledger whose sale cycle is closed is refused, the open one still comes off", async () => {
+  const ledgers = [
+    { _id: "L1", login: "alpha", source: "noclaim", poolAccountId: "pool1", cycleClosedAt: new Date() },
+    { _id: "L2", login: "beta", source: "noclaim", poolAccountId: "pool1" },
+  ];
+  const { engine, Unclaimed } = loadEngine({ ledgers });
+  const out = await engine.removeManualSoldOwner({ poolAccountId: "pool1" });
+  assert.strictEqual(out.removed, 1);
+  assert.strictEqual(out.errors.length, 1);
+  assert.match(out.errors[0], /closed/);
+  const parked = Unclaimed.calls.updateOne.filter((w) => w.u.$set && w.u.$set.status).map((w) => w.q._id);
+  assert.deepStrictEqual(parked, ["L2"]);
 });
