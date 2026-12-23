@@ -24,6 +24,7 @@ const DEFAULTS = Object.freeze({
   codeUnits: 3,
   codeKeep: 10, // code bundles left on the shared shelf for Eldorado
   codeMinDays: 7,
+  emptyDays: 3, // a sold-out product waits this long for new stock, then goes off
   codePullHours: 72, // before the code shop's own 36 h warning
   tickMinutes: 15,
 });
@@ -31,7 +32,7 @@ const DEFAULTS = Object.freeze({
 const LIMITS = {
   unitsPerProduct: [1, 10], setsPerGame: [1, 5], maxProducts: [1, 200], maxNewPerDay: [0, 30],
   minDaysLeft: [1, 120], minDaysNew: [1, 120], keepMin: [0, 500], keepFactor: [1, 10], keepHorizonDays: [1, 170],
-  richFactor: [1, 10], codeUnits: [1, 10], codeKeep: [0, 500], codeMinDays: [3, 60], codePullHours: [48, 240], tickMinutes: [10, 240],
+  emptyDays: [0, 30], richFactor: [1, 10], codeUnits: [1, 10], codeKeep: [0, 500], codeMinDays: [3, 60], codePullHours: [48, 240], tickMinutes: [10, 240],
 };
 
 function config(raw) {

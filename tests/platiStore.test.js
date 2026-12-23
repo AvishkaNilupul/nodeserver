@@ -254,6 +254,31 @@ test("a product is topped up to its size, not over it", async () => {
   assert.equal(w.rows[0].units.filter((u) => !u.deliveredAt).length, 3);
 });
 
+test("expired stock comes out and the empty product goes off sale", async () => {
+  const w = world({ rows: [row([unit(1)])] });
+  w.expired = new Set(["acc1"]);
+  const out = await w.store.runOnce({ list: 0 });
+  assert.equal(out.pull.pulled, 1);
+  assert.equal(out.closed, 1);
+  assert.deepEqual(w.released, ["acc1"]);
+  assert.deepEqual(w.off, ["p1"]);
+  assert.equal(w.rows[0].status, "delisted");
+});
+
+test("an empty product stays while it may be refilled or Plati disagrees", async () => {
+  const sold = (days) => [unit(1, { deliveredAt: new Date(NOW - days * DAY) })];
+  const run = async (units, opt = {}) => {
+    const w = world({ rows: [row(units)], ...opt });
+    if (opt.inside) w.content.set("p1", ["x"]);
+    await w.store.runOnce({ list: 0 });
+    return w.rows[0].status;
+  };
+  assert.equal(await run(sold(1)), "active");
+  assert.equal(await run(sold(4)), "delisted");
+  assert.equal(await run(sold(4), { free: 20, days: 30 }), "active");
+  assert.equal(await run(sold(4), { inside: true }), "active");
+});
+
 test("a blocked seller account gets no stock", async () => {
   const w = world({ free: 50 });
   w.blocked = true;

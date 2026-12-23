@@ -10,7 +10,8 @@
 //   2. pull     takes units off whose drops ran out, whose account died, or
 //               whose codes are about to stop working;
 //   3. refill   tops products up from stock Eldorado does not need (plan.js);
-//   4. list     adds a few new products a day.
+//   4. close    switches off products that are empty and got no new stock;
+//   5. list     adds a few new products a day.
 //
 // Rules it keeps: every product has a picture and the refund feature is off
 // (both enforced by the connector), nothing under Plati's price floor, a unit
@@ -574,6 +575,32 @@ function createStore(overrides = {}) {
     return units.length;
   }
 
+  /* -------------------------------- close ------------------------------- */
+
+  // An empty product that got no new stock goes off sale. One that sold out a
+  // moment ago waits `emptyDays` first: its page and sales count are worth
+  // keeping. One whose stock ran out of time unsold goes at once. An empty row
+  // would also keep a fresh bundle of the same game from being listed.
+  async function closeEmpty(c, skip) {
+    let closed = 0;
+    for (const row of await storeRows()) {
+      if (skip.has(String(row._id)) || undelivered(row).length) continue;
+      const lastSale = Math.max(0, ...(row.units || []).map((u) => +new Date(u.deliveredAt || 0)));
+      if (lastSale && d.now() - lastSale < c.emptyDays * DAY) continue;
+      // Our record says empty; only Plati saying the same closes it.
+      const stock = await d.mp().digisellerProductStock(row.externalId);
+      if (stock !== 0) {
+        note("empty-mismatch", row.externalId, "our record is empty, Plati says " + stock, "warn");
+        continue;
+      }
+      await d.mp().digisellerDelist(row.externalId);
+      await d.Listing().updateOne({ _id: row._id }, { $set: { status: "delisted" } });
+      note("closed-empty", row.externalId, row.title);
+      closed++;
+    }
+    return closed;
+  }
+
   /* -------------------------------- rounds ------------------------------ */
 
   function mayStock() {
@@ -584,7 +611,9 @@ function createStore(overrides = {}) {
   // One round. `list`: how many new products at most (null = the daily limit).
   async function runOnce({ list = null } = {}) {
     const c = cfg();
-    const out = { at: new Date(d.now()), sales: null, pull: null, refilled: 0, listed: [], errors: [] };
+    const out = { at: new Date(d.now()), sales: null, pull: null, refilled: 0, closed: 0, listed: [], errors: [] };
+    // Products whose refill failed this round are not judged empty.
+    const failedRefill = new Set();
     // Without a fresh sales read nothing is pulled or handed back.
     out.sales = await syncSales();
     out.pull = await pullBad(c);
@@ -595,14 +624,15 @@ function createStore(overrides = {}) {
     const listed = await d.listed().loginsOnActiveListings();
     if (c.accounts) {
       for (const row of await storeRows({ set: { $ne: null } })) {
-        try { out.refilled += await refill(row, c, listed); } catch (e) { out.errors.push(row.externalId + ": " + errText(e)); }
+        try { out.refilled += await refill(row, c, listed); } catch (e) { failedRefill.add(String(row._id)); out.errors.push(row.externalId + ": " + errText(e)); }
       }
     }
     const codes = c.codes ? await planCodes(c) : [];
     for (const p of codes) {
       if (!p.row) continue;
-      try { out.refilled += await refillCodes(p, c); } catch (e) { out.errors.push(p.row.externalId + ": " + errText(e)); }
+      try { out.refilled += await refillCodes(p, c); } catch (e) { failedRefill.add(String(p.row._id)); out.errors.push(p.row.externalId + ": " + errText(e)); }
     }
+    try { out.closed = await closeEmpty(c, failedRefill); } catch (e) { out.errors.push("closing empty products: " + errText(e)); }
     const today = await d.Listing().countDocuments({ marketplace: MARKET, note: NOTE_RE, createdAt: { $gte: new Date(d.now() - DAY) } });
     const live = (await storeRows()).filter((r) => undelivered(r).length).length;
     let room = Math.min(list === null ? c.maxNewPerDay - today : list, c.maxProducts - live);
