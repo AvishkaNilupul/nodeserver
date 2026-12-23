@@ -5,11 +5,10 @@
 //      an account that can't refresh is flagged "needs_login"),
 //   2. re-syncs the account's library (owned games, titles, retail value),
 //   3. finds live free games the account doesn't own yet, and
-//   4. sends ONE Telegram message per account+game with a one-tap login link
-//      that opens that game's checkout signed in as that account — Epic's
-//      captcha makes a blind headless "purchase" unsafe, so the final click
-//      stays with the operator. Once the game shows up in the account's
-//      library the claim is marked done automatically.
+//   4. tries to claim them (when auto-claim is on) and sends ONE Telegram
+//      message for the whole run with how many accounts still need each game.
+//      Once a game shows up in an account's library the claim is marked done
+//      automatically.
 const EpicAccount = require("../models/EpicAccount");
 const EpicFreebie = require("../models/EpicFreebie");
 const epic = require("./epicClient");
@@ -18,6 +17,8 @@ const { accountAccessToken } = require("./epicAccountToken");
 const { sendTelegram } = require("./telegram");
 const rateBackoff = require("./epicClaimBackoff");
 const region = require("./epicRegion");
+const settings = require("./settings");
+const { planClaims } = require("./epicClaimBatch");
 
 const {live} = require("./epicOfferWindow");
 
@@ -45,10 +46,10 @@ const state = {
   macAlertAt: 0,
 };
 
-// Outcomes where a Telegram "claim needed" ping can't help: the giveaway is
-// region-locked for this account, Epic's 429 pause also blocks manual
-// claims and the claimer resumes on its own once it lifts, or the Mac can't
-// take claims (one "waiting for the Mac" message covers every account).
+// Outcomes the Telegram claim summary leaves out, because a click can't help:
+// the giveaway is region-locked for this account, Epic's 429 pause also blocks
+// manual claims and the claimer resumes on its own once it lifts, or the Mac
+// can't take claims (one "waiting for the Mac" message covers every account).
 const NO_PING = new Set(["region_blocked", region.REFUSED, "rate_limited", "spacing", ...MAC_DOWN]);
 
 // The claim module answers "spacing" while the gap between two Epic
@@ -93,10 +94,9 @@ async function macStillDown() {
   return true;
 }
 
-// account+offer pairs already pinged this pass-cycle, so one live giveaway
-// doesn't ping the same account every 6h forever. Re-pings after 3 days.
+// A giveaway that stays live is mentioned again only after 3 days, not on
+// every 6-hour run.
 const PING_COOLDOWN_MS = 3 * 24 * 60 * 60 * 1000;
-const pinged = new Map();
 
 
 function parsePrice(s) {
@@ -153,31 +153,62 @@ function ownsOffer(acc, freebie) {
   );
 }
 
-async function pingClaim(acc, freebie, accessToken) {
-  const key = acc.accountId + "|" + freebie.offerId;
-  const last = pinged.get(key);
-  if (last && Date.now() - last < PING_COOLDOWN_MS) return false;
-  // External shared browsers must not receive launcher-backed exchange links.
+const plural = (n) => n + (n === 1 ? " account" : " accounts");
+
+function claimPageLine() {
   const panelBase = String(process.env.PUBLIC_BASE_URL || "").replace(/\/+$/, "");
-  const link = panelBase ? panelBase + "/epic-accounts.html" : freebie.url;
-  await sendTelegram(
-    "🎁 Epic claim needed — " +
-      freebie.title +
-      (freebie.originalPrice ? " (worth " + freebie.originalPrice + ")" : "") +
-      "\nAccount: " +
-      (acc.label || acc.displayName || acc.accountId) +
-      "\nUse Claim on the Epic accounts page (runs through the isolated Mac worker).\n" +
-      link,
+  return "Use Claim all missing on the Epic accounts page" +
+    (panelBase ? ":\n" + panelBase + "/epic-accounts.html" : ".");
+}
+
+// The line the Epic watcher adds to its "LIVE" message, so a new giveaway is
+// one message and not that one plus a claim summary. Empty when auto-claim is
+// on: the claims are only tried after that message, and the summary at the
+// end of the run reports what is left. Counts what "Claim all missing" would run.
+async function claimNote(offer) {
+  if (settings.getEpicAutoClaim().enabled) return "";
+  const accounts = await EpicAccount.find({ sold: { $ne: true }, status: "ok" }).lean();
+  const blocked = await region.loadBlockedCountries(EpicAccount);
+  const count = planClaims(accounts, [offer], Date.now(), blocked).length;
+  return count ? "\n" + plural(count) + " still need it. " + claimPageLine() : "";
+}
+
+// One Telegram message per run for every account that still needs a click,
+// however many accounts and games that is. A game is left out while the owner
+// was told about it in the last 3 days (by this or by the LIVE message).
+async function sendClaimSummary(needClaim) {
+  const rows = await EpicFreebie.find({
+    offerId: { $in: [...needClaim.keys()] },
+    $or: [
+      { claimNotifiedAt: null },
+      { claimNotifiedAt: { $lte: new Date(Date.now() - PING_COOLDOWN_MS) } },
+    ],
+  }).lean();
+  // A run that tries claims can take hours: skip a game that ended meanwhile.
+  const due = rows.filter((f) => live(f));
+  if (!due.length) return;
+  const sent = await sendTelegram(
+    "🎁 Epic claims needed\n" +
+      due
+        .map((f) => "• " + f.title +
+          (f.originalPrice ? " (worth " + f.originalPrice + ")" : "") +
+          " — " + plural(needClaim.get(f.offerId)))
+        .join("\n") +
+      "\n" + claimPageLine(),
   );
-  pinged.set(key, Date.now());
-  return true;
+  if (!sent || !sent.sent) return;
+  await EpicFreebie.updateMany(
+    { offerId: { $in: due.map((f) => f.offerId) } },
+    { $set: { claimNotifiedAt: new Date() } },
+  );
 }
 
 // Sync one account and return { missing, regionLocked } counts for the live
 // freebies it still needs. blocked is the fleet's offerId -> refused-countries
 // map; a refusal seen here is added to it so later accounts skip that game.
 // run is shared by one pass over the fleet: once the Mac can't take a claim
-// (run.macDown), later accounts are only synced, not claimed.
+// (run.macDown), later accounts are only synced, not claimed. run.needClaim
+// counts, per offerId, the accounts left for the operator.
 async function processAccount(acc, liveFreebies, notify, priceByNamespace, blocked = new Map(), run = {}) {
   const counts = { missing: 0, regionLocked: 0 };
   try {
@@ -192,10 +223,10 @@ async function processAccount(acc, liveFreebies, notify, priceByNamespace, block
       for (const f of missing) {
         if (run.macDown) break;
         // Try the direct-API auto-claim first. If it succeeded — or if it
-        // ran and got a definitive "already owned" — skip the Telegram tap
-        // link for this offer. The library re-sync on the next tick will
-        // confirm ownership landed. Only ping the operator when the auto
-        // path is disabled, throttled, or actually failed.
+        // ran and got a definitive "already owned" — leave this offer out of
+        // the summary. The library re-sync on the next tick will confirm
+        // ownership landed. Only bother the operator when the auto path is
+        // disabled, throttled, or actually failed.
         const auto = await claimSpaced(acc, f, accessToken, { blocked });
         if (MAC_DOWN.has(auto.status)) {
           // A claim this server is already running (Claim all, a manual
@@ -216,7 +247,8 @@ async function processAccount(acc, liveFreebies, notify, priceByNamespace, block
           continue;
         }
         if (NO_PING.has(auto.status)) continue;
-        await pingClaim(acc, f, accessToken);
+        run.needClaim = run.needClaim || new Map();
+        run.needClaim.set(f.offerId, (run.needClaim.get(f.offerId) || 0) + 1);
       }
     }
     counts.missing = Math.max(0, notOwned.length - counts.regionLocked);
@@ -267,6 +299,11 @@ async function runOnce(opts) {
       else synced++;
       pendingClaims += counts.missing;
       regionLocked += counts.regionLocked;
+    }
+    if (run.needClaim) {
+      await sendClaimSummary(run.needClaim).catch((err) =>
+        console.error("epicClaimer summary error:", err.message),
+      );
     }
     if (needsLogin > 0 && notify) {
       await sendTelegram(
@@ -336,4 +373,4 @@ function start() {
   schedule(70000);
 }
 
-module.exports = { start, runOnce, status, syncLibrary, processAccount, nextDelay, macStillDown };
+module.exports = { start, runOnce, status, syncLibrary, processAccount, nextDelay, macStillDown, claimNote };
