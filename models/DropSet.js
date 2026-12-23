@@ -62,6 +62,11 @@ const dropSetSchema = new mongoose.Schema(
     // BotAccount rows can share a login. IDs take precedence over login scope.
     accountScopeIds: { type: [String], default: [] },
     sourceType: { type: String, default: "" },
+    // Where this listing's delivery stock comes from. "" = the Drop Archive
+    // (DropLog, claimed drops) — every set before this field existed. "noclaim"
+    // = the no-claim farm's unclaimed drops (utils/noclaimStock.js): such a set
+    // is never sold by the internal Shop and never claims archive stock.
+    stockSource: { type: String, enum: ["", "noclaim"], default: "", index: true },
     sourceEventKey: { type: String, default: "", index: true },
     sourceEventName: { type: String, default: "" },
     sourceCampaignIds: { type: [String], default: [] },
@@ -74,6 +79,10 @@ const dropSetSchema = new mongoose.Schema(
     farmStartedAt: { type: Date, default: null },
     campaignEndAt: { type: Date, default: null, index: true },
     expectedUnits: { type: Number, default: 0 },
+    // Top-tier watch minutes for the preorder's campaign (schedule-based ETA
+    // fallback); -1 = looked up, unknown (never retried). Declared so strict
+    // mode keeps the $set.
+    requiredWatchMinutes: { type: Number, default: 0 },
     autoFarmTaskId: { type: String, default: "", index: true },
   },
   { timestamps: true },

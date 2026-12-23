@@ -12,325 +12,10 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Epic Accounts</title>
-    <style>
-      :root {
-        --bg: #f6f7fb;
-        --surface: #ffffff;
-        --surface-2: #f8fafc;
-        --line: #e7eaf0;
-        --ink: #0f172a;
-        --muted: #6b7280;
-        --accent: #4f46e5;
-        --green: #059669;
-        --red: #dc2626;
-      }
-      html[data-theme="dark"] {
-        --bg: #0e1014;
-        --surface: #161a22;
-        --surface-2: #1e232e;
-        --line: #2a3140;
-        --ink: #e8ebf2;
-        --muted: #9aa3b4;
-        --green: #34d399;
-        --red: #f87171;
-        color-scheme: dark;
-      }
-      * {
-        box-sizing: border-box;
-      }
-      body {
-        margin: 0;
-        font-family:
-          -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-        background: var(--bg);
-        color: var(--ink);
-        display: flex;
-        min-height: 100vh;
-      }
-      a {
-        color: inherit;
-        text-decoration: none;
-      }
-      .nav {
-        width: 248px;
-        flex: none;
-        background: var(--surface);
-        border-right: 1px solid var(--line);
-        display: flex;
-        flex-direction: column;
-        padding: 18px 14px;
-        gap: 6px;
-        position: sticky;
-        top: 0;
-        height: 100vh;
-      }
-      .nav .brand {
-        display: flex;
-        align-items: center;
-        gap: 10px;
-        padding: 6px 8px 14px;
-      }
-      .nav .brand .mark {
-        width: 34px;
-        height: 34px;
-        border-radius: 9px;
-        background: var(--accent);
-        display: grid;
-        place-items: center;
-      }
-      .nav .brand b {
-        font-size: 15px;
-        display: flex;
-        flex-direction: column;
-        line-height: 1.2;
-      }
-      .nav .brand b span {
-        font-size: 11px;
-        color: var(--muted);
-        font-weight: 500;
-      }
-      .nav .links {
-        display: flex;
-        flex-direction: column;
-        gap: 3px;
-      }
-      .nav .links a {
-        display: flex;
-        align-items: center;
-        gap: 10px;
-        padding: 9px 11px;
-        border-radius: 10px;
-        font-size: 13.5px;
-        color: var(--muted);
-        font-weight: 500;
-      }
-      .nav .links a:hover {
-        background: var(--surface-2);
-        color: var(--ink);
-      }
-      .nav .links a.active {
-        background: var(--accent);
-        color: #fff;
-      }
-      .nav .me {
-        margin-top: auto;
-        display: flex;
-        align-items: center;
-        gap: 10px;
-        padding: 10px 8px 2px;
-        border-top: 1px solid var(--line);
-      }
-      .nav .me .av {
-        width: 34px;
-        height: 34px;
-        border-radius: 50%;
-        background: var(--surface-2);
-        display: grid;
-        place-items: center;
-        font-size: 12px;
-        font-weight: 700;
-      }
-      .nav .me .who {
-        display: flex;
-        flex-direction: column;
-        line-height: 1.25;
-        flex: 1;
-        min-width: 0;
-      }
-      .nav .me .who b {
-        font-size: 13px;
-      }
-      .nav .me .who span {
-        font-size: 11px;
-        color: var(--muted);
-      }
-      .themebtn {
-        width: 34px;
-        height: 34px;
-        border-radius: 9px;
-        border: 1px solid var(--line);
-        background: var(--surface);
-        color: var(--ink);
-        cursor: pointer;
-        display: grid;
-        place-items: center;
-      }
-
-      main {
-        flex: 1;
-        padding: 30px 34px;
-        max-width: 980px;
-      }
-      h1 {
-        font-size: 22px;
-        margin: 0 0 4px;
-      }
-      .sub {
-        color: var(--muted);
-        font-size: 14px;
-        margin-bottom: 22px;
-      }
-      .card {
-        background: var(--surface);
-        border: 1px solid var(--line);
-        border-radius: 14px;
-        padding: 20px;
-        margin-bottom: 18px;
-      }
-      .card h2 {
-        font-size: 15px;
-        margin: 0 0 4px;
-      }
-      .card p.hint {
-        color: var(--muted);
-        font-size: 13px;
-        margin: 0 0 14px;
-      }
-      .btn {
-        padding: 10px 16px;
-        border-radius: 10px;
-        border: 1px solid var(--line);
-        background: var(--surface);
-        color: var(--ink);
-        font-size: 13.5px;
-        font-weight: 600;
-        cursor: pointer;
-      }
-      .btn:hover {
-        background: var(--surface-2);
-      }
-      .btn-primary {
-        background: var(--accent);
-        border-color: var(--accent);
-        color: #fff;
-      }
-      .btn-primary:hover {
-        opacity: 0.92;
-        background: var(--accent);
-      }
-      .btn-danger {
-        color: var(--red);
-        border-color: var(--line);
-      }
-      .btn-danger:hover {
-        background: #fef2f2;
-      }
-      html[data-theme="dark"] .btn-danger:hover {
-        background: rgba(220, 38, 38, 0.12);
-      }
-      .btn:disabled {
-        opacity: 0.55;
-        cursor: not-allowed;
-      }
-      .row {
-        display: flex;
-        gap: 10px;
-        flex-wrap: wrap;
-        align-items: center;
-      }
-      table {
-        width: 100%;
-        border-collapse: collapse;
-        font-size: 13.5px;
-      }
-      th,
-      td {
-        text-align: left;
-        padding: 10px 8px;
-        border-bottom: 1px solid var(--line);
-      }
-      th {
-        color: var(--muted);
-        font-weight: 600;
-        font-size: 11.5px;
-        text-transform: uppercase;
-        letter-spacing: 0.03em;
-      }
-      td .acts {
-        display: flex;
-        gap: 6px;
-      }
-      .btn-sm {
-        padding: 6px 10px;
-        font-size: 12.5px;
-        border-radius: 8px;
-      }
-      .muted {
-        color: var(--muted);
-      }
-      .danger-zone {
-        border-color: #fecaca;
-      }
-      html[data-theme="dark"] .danger-zone {
-        border-color: rgba(220, 38, 38, 0.35);
-      }
-      .warn {
-        background: #fffbeb;
-        border: 1px solid #fde68a;
-        color: #92400e;
-        padding: 11px 14px;
-        border-radius: 10px;
-        font-size: 13px;
-        margin-bottom: 14px;
-      }
-      html[data-theme="dark"] .warn {
-        background: rgba(251, 191, 36, 0.1);
-        border-color: rgba(251, 191, 36, 0.3);
-        color: #fbbf24;
-      }
-      input[type="text"],
-      select {
-        padding: 9px 11px;
-        border-radius: 9px;
-        border: 1.5px solid var(--line);
-        background: var(--surface-2);
-        color: var(--ink);
-        font-size: 13.5px;
-      }
-      input[type="file"] {
-        font-size: 13px;
-      }
-      .toast {
-        position: fixed;
-        bottom: 22px;
-        left: 50%;
-        transform: translateX(-50%) translateY(20px);
-        background: #0f172a;
-        color: #fff;
-        padding: 11px 18px;
-        border-radius: 11px;
-        font-size: 13.5px;
-        opacity: 0;
-        pointer-events: none;
-        transition: all 0.2s;
-        z-index: 120;
-        box-shadow: 0 10px 30px rgba(0, 0, 0, 0.25);
-        max-width: 90vw;
-      }
-      .toast.show {
-        opacity: 1;
-        transform: translateX(-50%) translateY(0);
-      }
-      .toast.err {
-        background: #b91c1c;
-      }
-      .spin {
-        display: inline-block;
-        width: 13px;
-        height: 13px;
-        border: 2px solid currentColor;
-        border-right-color: transparent;
-        border-radius: 50%;
-        animation: sp 0.7s linear infinite;
-        vertical-align: -2px;
-        margin-right: 6px;
-      }
-      @keyframes sp {
-        to {
-          transform: rotate(360deg);
-        }
-      }
-    </style>
+    <!-- Layout contract: docs/EPIC-PAGE-UI.md. ?v= keeps a reload from mixing old and new files. -->
+    <link rel="stylesheet" href="/epic-page.css?v=20261101" />
+    <link rel="stylesheet" href="/epic-account-details.css?v=20261101" />
+    <link rel="stylesheet" href="/epic-sales.css?v=20261101" />
   </head>
   <body>
     <aside class="nav">
@@ -476,311 +161,168 @@
       </div>
     </aside>
 
-    <main>
-      <h1>Epic accounts</h1>
-      <div class="sub">
-        Stock Epic Games accounts for weekly free-game bundles. Tokens last ~1
-        year, libraries re-sync every 6 hours, and when a giveaway goes live
-        every account that's missing it gets a one-tap claim link in Telegram
-        (the link signs into that account and opens checkout — the final click
-        stays with you because Epic captcha-gates orders).
+    <main class="ep-main">
+      <header class="ep-head">
+        <div>
+          <h1>Epic accounts</h1>
+          <p>Claim free games, sell accounts and keep each account's records.</p>
+        </div>
+      </header>
+
+      <div class="ep-tabs" role="tablist" aria-label="Epic accounts">
+        <button type="button" class="ep-tab" role="tab" id="epic-claims-tab" data-tab="claims" aria-controls="epic-claims-panel">Claims <span class="ep-tab-badge" hidden></span></button>
+        <button type="button" class="ep-tab" role="tab" id="epic-sales-tab" data-tab="sales" aria-controls="epic-sales-panel">Listings &amp; sales <span class="ep-tab-badge" hidden></span></button>
+        <button type="button" class="ep-tab" role="tab" id="epic-details-tab" data-tab="details" aria-controls="epic-details-panel">Account details <span class="ep-tab-badge" hidden></span></button>
       </div>
 
-      <div class="card">
-        <h2>Add account</h2>
-        <p class="hint">
-          While logged into the Epic account in your browser, open
-          <a href="#" id="redirectLink" target="_blank" rel="noopener"
-            >this authorization link</a
-          >
-          and paste the <b>authorizationCode</b> value below (codes are
-          single-use and expire in ~5 minutes). No password or cookies are
-          stored — only an encrypted refresh token.
-        </p>
-        <div class="row">
-          <input
-            id="addLabel"
-            placeholder="Label (e.g. epic-stock-01)"
-            style="max-width: 220px"
-          />
-          <input
-            id="addCode"
-            placeholder="authorizationCode (32 chars)"
-            style="max-width: 320px"
-          />
-          <button class="btn btn-primary" id="btnAdd">Add account</button>
-        </div>
-      </div>
+      <section class="ep-panel" id="epic-claims-panel" role="tabpanel" aria-labelledby="epic-claims-tab">
+        <div class="ep-stats" id="claimStats"></div>
 
-      <div class="card">
-        <h2>Accounts</h2>
-        <p class="hint" id="statusLine">Loading…</p>
-        <div class="row">
-          <button class="btn btn-primary" id="btnSync">Sync all now</button>
-          <button class="btn" id="btnRefresh">Refresh</button>
+        <div class="ep-card">
+          <div class="ep-card-hd">
+            <h2 class="ep-card-title">Free game claims</h2>
+            <span class="ep-badge" id="autoClaimBadge" hidden></span>
+            <div class="ep-card-actions">
+              <button type="button" class="btn" id="btnSync" title="Read every account's Epic library again now">Sync all now</button>
+              <button type="button" class="btn" id="btnStopClaims" hidden>Stop after current</button>
+              <button type="button" class="btn btn-primary" id="btnClaimAll">Claim all missing</button>
+            </div>
+          </div>
+          <div class="ep-card-bd claims-run">
+            <div class="claims-meta" id="statusLine">Loading…</div>
+            <div id="claimBatchProgress" aria-live="polite"></div>
+            <details class="ep-help">
+              <summary>How claiming works</summary>
+              <p>
+                Claims run on your Mac, also when you press Claim on your phone. Keep the Mac awake and Chrome
+                open with Epic Claim Helper connected. Claim all missing works through the eligible accounts one
+                at a time; a visible security check pauses the batch until someone handles it on the Mac. When
+                Epic answers HTTP 429 (its purchase limit), claims pause and start again on their own.
+              </p>
+            </details>
+          </div>
         </div>
-        <div id="list"><div class="muted">Loading…</div></div>
-      </div>
+
+        <div class="ep-card">
+          <div class="ep-card-hd">
+            <h2 class="ep-card-title">Accounts</h2>
+            <span class="ep-card-meta" id="accCount"></span>
+            <div class="ep-card-actions">
+              <button type="button" class="btn btn-sm" id="btnRefresh">Refresh</button>
+              <button type="button" class="btn btn-sm" id="btnAddToggle" aria-expanded="false" aria-controls="addBox">Add account</button>
+            </div>
+          </div>
+          <div class="ep-card-bd">
+            <div class="add-box" id="addBox" hidden>
+              <p class="hint" style="margin: 0">
+                While logged into the Epic account in your browser, open
+                <a href="#" id="redirectLink" target="_blank" rel="noopener">this authorization link</a>
+                and paste the <b>authorizationCode</b> value below (codes are single-use and expire in about
+                5 minutes). This connects the account for library sync and claim links. Save its login details
+                in the Account details tab.
+              </p>
+              <div class="row">
+                <input id="addLabel" placeholder="Label (e.g. epic-stock-01)" autocomplete="off" />
+                <input id="addCode" placeholder="authorizationCode (32 chars)" autocomplete="off" spellcheck="false" />
+                <button type="button" class="btn btn-primary" id="btnAdd">Add account</button>
+              </div>
+            </div>
+            <div class="ep-toolbar acc-toolbar">
+              <label class="ep-search">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"></circle><path d="m20 20-3.5-3.5"></path></svg>
+                <input type="search" id="accSearch" placeholder="Search accounts or games" aria-label="Search accounts or games" autocomplete="off" />
+              </label>
+              <div class="ep-chips" id="accFilters" role="group" aria-label="Show"></div>
+              <select id="accSort" aria-label="Sort accounts">
+                <option value="attention">Needs attention first</option>
+                <option value="newest">Newest first</option>
+                <option value="oldest">Oldest first</option>
+                <option value="value">Most valuable first</option>
+              </select>
+            </div>
+            <div id="list"><div class="ep-empty">Loading accounts…</div></div>
+          </div>
+        </div>
+      </section>
+
+      <section class="ep-panel" id="epic-sales-panel" role="tabpanel" aria-labelledby="epic-sales-tab" hidden></section>
+      <section class="ep-panel" id="epic-details-panel" role="tabpanel" aria-labelledby="epic-details-tab" hidden></section>
     </main>
+
+    <div class="modal-wrap" id="deliverModal">
+      <div class="modal">
+        <h3>Deliver buyer mail access</h3>
+        <div class="modal-sub" id="deliverSub">
+          Mints a time-boxed BuyerMailSession for this Epic account. The buyer
+          signs in at <code>/mail/</code> and sees only mail from Epic received
+          after this moment. The password shown here is one-shot — copy it.
+        </div>
+        <div id="deliverForm">
+          <label>Marketplace</label>
+          <select id="dMarketplace">
+            <option value="">(none)</option>
+            <option value="eldorado">Eldorado</option>
+            <option value="playerauctions">PlayerAuctions</option>
+            <option value="g2g">G2G</option>
+            <option value="ggsel">GGSel</option>
+            <option value="zeusx">ZeusX</option>
+            <option value="manual">Manual / other</option>
+          </select>
+          <label>Order reference</label>
+          <input id="dOrderRef" placeholder="e.g. 16603127" />
+          <label>Access window (days, 1–14)</label>
+          <input id="dDays" type="number" min="1" max="14" value="7" />
+          <label>Note (internal only)</label>
+          <input id="dNote" placeholder="optional" />
+          <label
+            ><input type="checkbox" id="dForce" style="width: auto; margin-right: 6px" />
+            Force even if inbox is shared (dangerous)</label
+          >
+          <div class="modal-actions">
+            <button class="btn" onclick="closeModal('deliverModal')">Cancel</button>
+            <button class="btn btn-primary" id="dMintBtn">Mint delivery</button>
+          </div>
+        </div>
+        <div id="deliverResult" style="display: none">
+          <div class="warn">
+            Copy this now — the password is only shown once. If the modal closes
+            without copying you'll need to mint a fresh session.
+          </div>
+          <div class="creds">
+            <div><b>Login:</b> <span id="rLogin"></span></div>
+            <div><b>Email:</b> <span id="rEmail"></span></div>
+            <div><b>Password:</b> <span id="rPassword"></span></div>
+            <div><b>Expires:</b> <span id="rExpires"></span></div>
+          </div>
+          <label>Delivery message (ready to paste)</label>
+          <textarea id="rTemplate" readonly></textarea>
+          <div class="modal-actions">
+            <button class="btn" onclick="closeModal('deliverModal')">Close</button>
+            <button class="btn btn-primary" id="rCopyBtn">Copy message</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="modal-wrap" id="sessionsModal">
+      <div class="modal">
+        <h3>Buyer sessions</h3>
+        <div class="modal-sub" id="sessionsSub">Last 25 sessions.</div>
+        <div id="sessionsList"><div class="muted">Loading…</div></div>
+        <div class="modal-actions">
+          <button class="btn" onclick="closeModal('sessionsModal')">Close</button>
+        </div>
+      </div>
+    </div>
 
     <div class="toast" id="toast"></div>
 
     <script src="/theme.js"></script>
     <script src="/admin-nav.js"></script>
-    <script>
-      var $ = function (id) {
-        return document.getElementById(id);
-      };
-      function toast(msg, err) {
-        var t = $("toast");
-        t.textContent = msg;
-        t.className = "toast show" + (err ? " err" : "");
-        clearTimeout(toast._t);
-        toast._t = setTimeout(
-          function () {
-            t.className = "toast";
-          },
-          err ? 6000 : 3500,
-        );
-      }
-      function esc(s) {
-        return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) {
-          return {
-            "&": "&amp;",
-            "<": "&lt;",
-            ">": "&gt;",
-            '"': "&quot;",
-            "'": "&#39;",
-          }[c];
-        });
-      }
-      async function api(url, opts) {
-        var r = await fetch(
-          url,
-          Object.assign(
-            {
-              credentials: "same-origin",
-              headers: { "Content-Type": "application/json" },
-            },
-            opts || {},
-          ),
-        );
-        var j = await r.json().catch(function () {
-          return {};
-        });
-        if (!r.ok || j.success === false)
-          throw new Error(j.message || "HTTP " + r.status);
-        return j;
-      }
-
-      var accounts = [];
-
-      function libHtml(a) {
-        if (!(a.library || []).length)
-          return '<div class="muted">No games yet.</div>';
-        return (
-          "<ul style='margin:6px 0 0;padding-left:18px'>" +
-          a.library
-            .map(function (g) {
-              return (
-                "<li>" +
-                esc(g.title) +
-                (g.priceUsd
-                  ? ' <span class="muted">($' +
-                    g.priceUsd.toFixed(2) +
-                    ")</span>"
-                  : "") +
-                "</li>"
-              );
-            })
-            .join("") +
-          "</ul>"
-        );
-      }
-
-      function render() {
-        if (!accounts.length) {
-          $("list").innerHTML =
-            '<div class="muted">No accounts yet — add your first one above.</div>';
-          return;
-        }
-        $("list").innerHTML =
-          "<table><thead><tr><th>Account</th><th>Status</th><th>Library</th><th>Value</th><th>Missing live games</th><th></th></tr></thead><tbody>" +
-          accounts
-            .map(function (a) {
-              return (
-                "<tr" +
-                (a.sold ? ' style="opacity:.55"' : "") +
-                "><td><b>" +
-                esc(a.label || a.displayName || a.accountId) +
-                '</b><div class="muted">' +
-                esc(a.displayName) +
-                (a.sold ? " · SOLD" : "") +
-                "</div></td><td>" +
-                (a.status === "ok"
-                  ? '<b style="color:var(--green)">ok</b>'
-                  : '<b style="color:var(--red)">needs login</b>' +
-                    (a.lastError
-                      ? '<div class="muted">' + esc(a.lastError) + "</div>"
-                      : "")) +
-                "</td><td>" +
-                a.libraryCount +
-                ' game(s)<details><summary class="muted" style="cursor:pointer">show</summary>' +
-                libHtml(a) +
-                "</details></td><td>$" +
-                (a.libraryValueUsd || 0).toFixed(2) +
-                "</td><td>" +
-                ((a.missingLive || []).length
-                  ? a.missingLive
-                      .map(function (m) {
-                        return (
-                          '<div style="margin:2px 0">' +
-                          esc(m.title) +
-                          ' <button class="btn btn-sm" onclick="claimNow(\'' +
-                          a._id +
-                          "','" +
-                          esc(m.offerId) +
-                          "')\">Claim</button></div>"
-                        );
-                      })
-                      .join("")
-                  : '<span class="muted">none 🎉</span>') +
-                "</td><td>" +
-                '<button class="btn btn-sm" onclick="toggleSold(\'' +
-                a._id +
-                "'," +
-                !a.sold +
-                ')">' +
-                (a.sold ? "Unmark sold" : "Mark sold") +
-                "</button> " +
-                '<button class="btn btn-sm" onclick="delAcc(\'' +
-                a._id +
-                "')\">Remove</button>" +
-                "</td></tr>"
-              );
-            })
-            .join("") +
-          "</tbody></table>";
-      }
-
-      function renderStatus(st) {
-        if (!st) return;
-        $("statusLine").textContent = st.lastRun
-          ? "Last sync " +
-            new Date(st.lastRun).toLocaleString() +
-            " — " +
-            st.lastCounts.accounts +
-            " account(s), " +
-            st.lastCounts.pendingClaims +
-            " pending claim(s)" +
-            (st.lastCounts.needsLogin
-              ? ", " + st.lastCounts.needsLogin + " need login"
-              : "") +
-            ". Auto-sync every " +
-            st.intervalHours +
-            "h."
-          : "Not synced yet — syncs every " + st.intervalHours + "h.";
-      }
-
-      async function load() {
-        try {
-          var j = await api("/api/epic/accounts");
-          accounts = j.accounts || [];
-          $("redirectLink").href = j.redirectUrl;
-          renderStatus(j.status);
-          render();
-        } catch (e) {
-          $("list").innerHTML =
-            '<div class="muted">Failed to load: ' + esc(e.message) + "</div>";
-        }
-      }
-
-      window.claimNow = async function (id, offerId) {
-        try {
-          var j = await api("/api/epic/accounts/" + id + "/claim-link", {
-            method: "POST",
-            body: JSON.stringify({ offerId: offerId }),
-          });
-          window.open(j.url, "_blank");
-          toast(
-            "Checkout opened signed in as that account — place the free order there.",
-          );
-        } catch (e) {
-          toast("Claim link failed: " + e.message, true);
-        }
-      };
-
-      window.toggleSold = async function (id, sold) {
-        try {
-          await api("/api/epic/accounts/" + id, {
-            method: "PATCH",
-            body: JSON.stringify({ sold: sold }),
-          });
-          load();
-        } catch (e) {
-          toast(e.message, true);
-        }
-      };
-
-      window.delAcc = async function (id) {
-        if (!confirm("Remove this account from tracking?")) return;
-        try {
-          await api("/api/epic/accounts/" + id, { method: "DELETE" });
-          load();
-        } catch (e) {
-          toast(e.message, true);
-        }
-      };
-
-      $("btnAdd").addEventListener("click", async function () {
-        var code = $("addCode").value.trim();
-        var m = code.match(/[0-9a-f]{32}/i);
-        if (m) code = m[0]; // allow pasting the whole JSON blob
-        var b = this;
-        b.disabled = true;
-        try {
-          await api("/api/epic/accounts", {
-            method: "POST",
-            body: JSON.stringify({
-              code: code,
-              label: $("addLabel").value.trim(),
-            }),
-          });
-          $("addCode").value = "";
-          toast("Account added — library sync started.");
-          setTimeout(load, 4000);
-          load();
-        } catch (e) {
-          toast(e.message, true);
-        }
-        b.disabled = false;
-      });
-
-      $("btnSync").addEventListener("click", async function () {
-        var b = this;
-        b.disabled = true;
-        b.innerHTML = '<span class="spin"></span>Syncing…';
-        try {
-          var j = await api("/api/epic/accounts/sync", { method: "POST" });
-          toast(
-            "Synced " +
-              j.counts.synced +
-              "/" +
-              j.counts.accounts +
-              " account(s), " +
-              j.counts.pendingClaims +
-              " pending claim(s).",
-          );
-        } catch (e) {
-          toast("Sync failed: " + e.message, true);
-        }
-        b.disabled = false;
-        b.textContent = "Sync all now";
-        load();
-      });
-      $("btnRefresh").addEventListener("click", load);
-
-      load();
-    </script>
+    <script src="/epic-tabs.js?v=20261101"></script>
+    <script src="/epic-claim-batch.js?v=20261101"></script>
+    <script src="/epic-claims.js?v=20261101"></script>
+    <script src="/epic-account-details.js?v=20261101" defer></script>
+    <script src="/epic-sales.js?v=20261101" defer></script>
   </body>
 </html>

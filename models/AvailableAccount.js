@@ -37,6 +37,13 @@ const availableAccountSchema = new mongoose.Schema(
     claimedAt: { type: Date, default: null },
     claimedNote: { type: String, default: "" },
 
+    // Games already delivered to a buyer on this login. Missing legacy fields
+    // are treated as an empty set; manual spent-account recycling stamps this
+    // list so claim-time allocation never re-farms a sold game.
+    soldGames: { type: [String], default: [] },
+    recycleCount: { type: Number, default: 0 },
+    lastRecycledAt: Date,
+
     // Append-only trail of pool usage. Writers cap this to the newest 50
     // entries so long-lived accounts cannot grow the document unbounded.
     usageHistory: {
@@ -45,7 +52,33 @@ const availableAccountSchema = new mongoose.Schema(
           at: { type: Date, default: Date.now },
           event: {
             type: String,
-            enum: ["claimed", "released", "recycled", "rented", "returned", "sold", "deleted"],
+            // "spent" is written by the no-claim side (utils/unclaimedAutoList
+            // and routes/noclaimFarmRoutes) when a farmed account's drops have
+            // been handed over and it is done. It was missing here: the $push
+            // that records it skips validation, so the value landed in the DB
+            // fine — and then every later doc.save() on that account threw,
+            // which is why accountPoolChecker could not persist a result for
+            // any of the 172 accounts that had ever been marked spent.
+            // "held" is written by utils/poolStock.holdForStock when a pool
+            // check finds farmed-but-unclaimed drops on an available account.
+            // It MUST be listed here for the same reason as "spent" above.
+            // "cycle_closed" is written by utils/noclaimLedgerCycle when a
+            // recycle closes a no-claim sale cycle. Missing until 2026-12-17:
+            // the first automatic run left 59 accounts the pool checker could
+            // not save. tests/poolUsageEventEnum.test.js keeps this list in
+            // step with every event the code records.
+            enum: [
+              "claimed",
+              "released",
+              "recycled",
+              "rented",
+              "returned",
+              "sold",
+              "spent",
+              "deleted",
+              "held",
+              "cycle_closed",
+            ],
           },
           game: { type: String, default: "" },
           campaignId: { type: String, default: "" },
@@ -70,7 +103,7 @@ const availableAccountSchema = new mongoose.Schema(
     // tokens clear that gate — re-running the account through device-auth with
     // its stored password is the fix, which is why these are surfaced by
     // /account-pool/export-needs-auth alongside dead tokens.
-    lastCheckAt: { type: Date, default: null },
+    lastCheckAt: { type: Date, default: null, index: true },
     //
     // "suspended" is the one verdict that is final: Twitch no longer has the
     // account at all (utils/twitchAccountState.js). Unlike a dead token or a
@@ -97,9 +130,25 @@ const availableAccountSchema = new mongoose.Schema(
     // is what keeps the sweep from re-probing the whole claimable pool every ten
     // minutes: a row is re-probed once a day at most.
     existsProbeAt: { type: Date, default: null },
+    // CLAIMED rewards only (inv.drops) — see unclaimedDropCount for the rest.
     dropCount: { type: Number, default: 0 },
+    // Drops watched to 100% and never claimed (inv.inProgress): farmed stock,
+    // the thing the no-claim farm sells and a claiming bot destroys. An
+    // available account with any is held out of the pool
+    // (utils/poolStock.js). Absent on rows not checked since this existed.
+    unclaimedDropCount: { type: Number, default: 0 },
 
     source: { type: String, default: "" },
+
+    // Operator tick in the farm consoles: "sold by hand" — the account keeps
+    // farming; the mark is only so the human remembers it already went to a
+    // buyer (a manual hand-over, not a platform auto-sale).
+    manualSold: { type: Boolean, default: false, index: true },
+
+    // Operator tick in the farm consoles: "listed" — memory only, so the
+    // human can see at a glance which accounts are on sale. The account keeps
+    // farming; nothing else changes.
+    listed: { type: Boolean, default: false, index: true },
   },
   { timestamps: true },
 );

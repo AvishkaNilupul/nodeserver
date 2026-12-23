@@ -20,12 +20,14 @@ const autoFarmTaskSchema = new mongoose.Schema(
         "probe", // unknown game -> small market-test batch
         "reuse_existing", // weekly campaign -> restarted the game's existing auto-bot
         "skip_low_demand", // research says items don't sell
+        "skip_probe_budget", // cold-start probe candidate held off by the concurrency budget (retryable)
         "skip_ends_soon", // campaign too close to its end to be worth accounts
         "skip_no_accounts", // pool at/below reserve floor, nothing to spend
         "skip_no_capacity", // Pi at max auto containers (may be retried later)
         "skip_host_offline", // the Pi was unreachable at decision time
         "skip_already_covered", // manual bots / archived accounts already cover this game's demand
         "skip_reuse_only", // reuse-only game (WoT/UFL): never spends fresh accounts and none of its own recycled ones are free right now
+        "skip_sub_only", // every drop needs a paid subscription — watching cannot earn it (utils/campaignFarmability.js)
       ],
       required: true,
     },
@@ -105,11 +107,97 @@ const autoFarmTaskSchema = new mongoose.Schema(
     // mode silently drops undeclared paths on $set (see `bots.shared` above).
     rescanRequested: { type: Boolean, default: false },
 
+    // Cold-start probe lifecycle (utils/autoFarmer.js, gated by
+    // af.probeColdStart). "" while a probe runs or for non-probe tasks;
+    // "expired" once the stop-loss sweep tears a probe down after N days with 0
+    // real sales — the marker that keeps expireStaleProbes' cooldown from
+    // re-probing the same game. (A winning probe never gets a marker: its own
+    // sales lift it over the demand floor and it graduates to a normal farm.)
+    // Declared here or Mongoose strict mode drops it on $set (see bots.shared).
+    probeOutcome: { type: String, enum: ["", "expired"], default: "" },
+    // When a probe task FIRST went active — the stable anchor the 30-day
+    // stop-loss measures against. Unlike executedAt (re-stamped on every
+    // backfill top-up, so a periodically-refilled probe would never age),
+    // this is written once and never moved.
+    probeStartedAt: { type: Date, default: null },
+
     // When the brain most recently made (or re-made) the decision on this
     // campaign. createdAt answers when the row first appeared; updatedAt also
     // moves for listing/backfill bookkeeping, so neither is a truthful watcher
     // decision timestamp.
     decidedAt: { type: Date, default: null, index: true },
+
+    // What the sellability gate actually saw when it decided — research, own
+    // sales, the settings in force, the probe gate's answer and the market
+    // floor — written by every record() call (utils/decisionInputs.js builds
+    // it). The lane engine's replay harness reads this instead of
+    // reconstructing those inputs after the fact; rows from before it shipped
+    // have none and are reconstructed as before. Versioned, and the reader
+    // checks the version for equality: an unknown shape is reconstructed, not
+    // trusted. Declared here or Mongoose strict mode drops it on $set (see
+    // bots.shared above). `af` is Mixed so a new setting can be added to the
+    // snapshot under the same version without a schema shuffle.
+    decisionInputs: {
+      type: new mongoose.Schema(
+        {
+          version: { type: Number, default: null },
+          at: { type: Date, default: null },
+          research: {
+            type: new mongoose.Schema(
+              {
+                demandScore: { type: Number, default: null },
+                sellers: { type: Number, default: null },
+                scannedAt: { type: Date, default: null },
+              },
+              { _id: false },
+            ),
+            default: null,
+          },
+          sales: {
+            type: new mongoose.Schema(
+              {
+                count: { type: Number, default: 0 },
+                revenue: { type: Number, default: 0 },
+                avgPrice: { type: Number, default: 0 },
+              },
+              { _id: false },
+            ),
+            default: null,
+          },
+          af: { type: mongoose.Schema.Types.Mixed, default: null },
+          probeAllowed: { type: Boolean, default: null },
+          probeBudgetBlocked: { type: Boolean, default: null },
+          marketStockFloor: { type: Number, default: null },
+          // The reuse inputs (utils/decisionInputs.js buildReuseInputs):
+          // which warm task a reuse_existing decision counted on, how many
+          // accounts it held, how many another live task spoke for, and so how
+          // many were free — the number recorded as plannedAccounts. Optional
+          // under the same version; present only on reuse decisions, and a
+          // reader requires a numeric `free` (a dry-run records null). Declared
+          // here or strict mode drops it on $set, like everything above.
+          reuse: {
+            type: new mongoose.Schema(
+              {
+                sourceTaskId: { type: mongoose.Schema.Types.ObjectId, default: null },
+                sourceHeld: { type: Number, default: null },
+                spokenFor: { type: Number, default: null },
+                free: { type: Number, default: null },
+                // default undefined: an array path would otherwise be created
+                // as [] on every write, which reads as "computed, none" when
+                // nothing was computed. null is stored as null.
+                competitors: { type: [mongoose.Schema.Types.ObjectId], default: undefined },
+                ownRowExcluded: { type: Number, default: null },
+                dryRun: { type: Boolean, default: false },
+              },
+              { _id: false },
+            ),
+            default: null,
+          },
+        },
+        { _id: false },
+      ),
+      default: null,
+    },
 
     executedAt: { type: Date, default: null },
     completedAt: { type: Date, default: null },
@@ -139,6 +227,33 @@ const autoFarmTaskSchema = new mongoose.Schema(
         error: { type: String, default: "" },
       },
       zeusx: {
+        externalId: { type: String, default: "" },
+        url: { type: String, default: "" },
+        qty: { type: Number, default: 0 },
+        error: { type: String, default: "" },
+      },
+      eldorado: {
+        externalId: { type: String, default: "" },
+        url: { type: String, default: "" },
+        qty: { type: Number, default: 0 },
+        error: { type: String, default: "" },
+      },
+      playerauctions: {
+        externalId: { type: String, default: "" },
+        url: { type: String, default: "" },
+        qty: { type: Number, default: 0 },
+        error: { type: String, default: "" },
+      },
+      // G2G's share. Declared here or strict mode drops it on save (see
+      // `bots.shared` above). autoLister wrote this record from the day G2G
+      // joined the split, but it was never declared, so it never reached the
+      // database: retryMissingSecondaries read G2G as missing on every sweep
+      // and, with g2gAuto on, published ANOTHER G2G offer for the same set
+      // each time the task had spare accounts — the half held back for the
+      // post-event price included (found live 2026-10-03: no task had ever
+      // stored this field). tests/autoFarmTaskG2gShare.test.js holds the
+      // lister's writes and this schema together.
+      g2g: {
         externalId: { type: String, default: "" },
         url: { type: String, default: "" },
         qty: { type: Number, default: 0 },
@@ -175,6 +290,18 @@ const autoFarmTaskSchema = new mongoose.Schema(
         error: { type: String, default: "" },
       },
       zeusx: {
+        externalId: { type: String, default: "" },
+        url: { type: String, default: "" },
+        qty: { type: Number, default: 0 },
+        error: { type: String, default: "" },
+      },
+      eldorado: {
+        externalId: { type: String, default: "" },
+        url: { type: String, default: "" },
+        qty: { type: Number, default: 0 },
+        error: { type: String, default: "" },
+      },
+      playerauctions: {
         externalId: { type: String, default: "" },
         url: { type: String, default: "" },
         qty: { type: Number, default: 0 },

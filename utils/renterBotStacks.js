@@ -88,7 +88,7 @@ async function registerStack(host, file, capacity = DEFAULT_CAPACITY) {
         enabled: true,
       },
     },
-    { new: true, upsert: true },
+    { returnDocument: "after", upsert: true },
   );
   return row;
 }
@@ -115,6 +115,48 @@ async function requireStack(host, file) {
     throw err;
   }
   return row;
+}
+
+// Soft lookup for display: the enabled stack row for (host, file), or null.
+// Unlike requireStack this never throws, so a caller that only wants to SHOW a
+// stack's capacity (e.g. the renter detail payload) degrades to null instead of
+// breaking the whole response when a row is somehow absent.
+async function findStack(host, file) {
+  await ensureExistingStacks();
+  return RenterBotStack.findOne({
+    host: hostId(host),
+    file: String(file || ""),
+    enabled: true,
+  }).lean();
+}
+
+// Validate an operator-supplied capacity. Returns a whole number within the
+// schema bounds [1, 100], or null when the input is not a usable integer. The
+// route turns null into a clear 400; keeping this pure lets it be unit-tested.
+function normalizeCapacity(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return null;
+  const i = Math.floor(n);
+  if (i < 1 || i > 100) return null;
+  return i;
+}
+
+// Change an existing enabled stack's capacity. This is the ONLY place capacity
+// is mutated — registration and backfill create rows via $setOnInsert and never
+// touch a capacity an operator has since chosen. Returns the updated row, or
+// null when no enabled stack matches. Throws on an out-of-range capacity.
+async function setStackCapacity(host, file, capacity) {
+  const cap = normalizeCapacity(capacity);
+  if (cap == null) {
+    const err = new Error("Capacity must be a whole number between 1 and 100.");
+    err.code = "bad_capacity";
+    throw err;
+  }
+  return RenterBotStack.findOneAndUpdate(
+    { host: hostId(host), file: String(file || ""), enabled: true },
+    { $set: { capacity: cap } },
+    { returnDocument: "after" },
+  ).lean();
 }
 
 function assertCapacity(current, additions, capacity) {
@@ -148,7 +190,35 @@ function assertCapacity(current, additions, capacity) {
 // do not spread a handful of accounts across many running containers.
 function chooseAvailableStack(stacks) {
   return (Array.isArray(stacks) ? stacks : [])
-    .filter((stack) => Number(stack.remaining) > 0)
+    // Room is not enough — something has to be READING the config. A stopped
+    // container advertises its whole capacity and farms nothing, so a paid
+    // rent-farm order routed there is money taken for no service (2026-09-20:
+    // 13 orders, 30h, dropCount:0 the only tell).
+    //
+    // `running === false` is the ONLY value that disqualifies. `null` means we
+    // could not ask the host (slow link, dockerPs failed) and must stay
+    // eligible: an unreachable host is not a dead stack, and refusing it would
+    // take every rent-farm offer off sale whenever the Pi blinks. Rows from
+    // callers that never set the flag are `undefined` and also stay eligible,
+    // so this is backward-compatible with every existing caller.
+    //
+    // EXCEPT an EMPTY stack, which is eligible even while stopped. A freshly
+    // provisioned stack has no container yet — provisionEmptyConfig deliberately
+    // does not start one, and startConfigContainer refuses an empty config
+    // because an accountless bot spins in a login-retry loop. Without this
+    // exception a brand-new stack could never be chosen (not running) and never
+    // start (no accounts), so once every running stack filled, orders would fail
+    // with no_stack_room and there would be no way to add capacity.
+    //
+    // It does not reopen the 2026-09-20 trap, which was a stack holding real
+    // buyers whose container was never started: farmFreshAccounts now writes the
+    // accounts and then STARTS the container, alerting if that fails. "Stopped
+    // and empty" is un-started; "stopped and occupied" is broken.
+    .filter(
+      (stack) =>
+        Number(stack.remaining) > 0 &&
+        (stack.running !== false || !Number(stack.accounts)),
+    )
     .slice()
     .sort((a, b) => {
       const aLocal = hostId(a.host) === "local" ? 1 : 0;
@@ -173,6 +243,9 @@ module.exports = {
   registerStack,
   listStacks,
   requireStack,
+  findStack,
+  normalizeCapacity,
+  setStackCapacity,
   assertCapacity,
   chooseAvailableStack,
   dedicatedConfigSet,

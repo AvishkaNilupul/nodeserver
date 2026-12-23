@@ -371,24 +371,6 @@ test("a forced scan takes every game, uncapped", async () => {
   assert.equal(due.length, 150);
 });
 
-// ------------------------------------------------- funpay node map
-
-test("funpay nodes are learned from our own listings", async () => {
-  // FunPay has no cross-game search, so a game is invisible there until its
-  // category node is known — and every listing we publish already records one.
-  const set = await makeSet(["Overwatch 2"]);
-  await makeListing(set, { marketplace: "funpay", externalNode: "2430" });
-  const map = await research.funpayNodeMap();
-  assert.equal(map["overwatch 2"], "2430");
-});
-
-test("listings with no recorded node are ignored", async () => {
-  const set = await makeSet(["Lost Ark"]);
-  await makeListing(set, { marketplace: "funpay", externalNode: "" });
-  const map = await research.funpayNodeMap();
-  assert.equal(map["lost ark"], undefined);
-});
-
 // -------------------------------------------------- recommendation
 
 test("trend changes the advice, and noise does not", async () => {

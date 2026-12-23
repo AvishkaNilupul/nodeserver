@@ -18,6 +18,7 @@
 // Every path that learns a listing was bought comes here instead.
 const MarketplaceListing = require("../models/MarketplaceListing");
 const SaleSignal = require("../models/SaleSignal");
+const { logEvent } = require("./systemLog");
 
 // Distinct games a drop set sells. A bundle covering three games is three
 // games' worth of demand evidence when it sells, one per game — never one
@@ -25,6 +26,44 @@ const SaleSignal = require("../models/SaleSignal");
 function gamesForSet(set) {
   if (!set || !Array.isArray(set.items)) return [];
   return [...new Set(set.items.map((i) => i && i.game).filter(Boolean))];
+}
+
+// SaleSignal.account is an ObjectId, and ONLY a value that is exactly one ObjectId may
+// be stored there. A quantity listing's `accountId` can be a comma-joined LIST of the
+// several accounts attached to it ("<hex24>,<hex24>,<hex24>"): casting that threw
+// inside updateOne, the catch below swallowed it, and the sale was never recorded
+// while `unitsSold` had already been incremented. On production (2026-10-01) 65 of the
+// 79 live GGSel offers are of this kind, so every REAL sale on them would have vanished
+// without a trace.
+// Anything that is not one id means "no single account", which is null: the pool of
+// logins is still kept in `login`, and internalSalesForGame counts an account-less unit
+// through its dedupeKey, as the comment on recordListingSale describes.
+const OBJECT_ID_RE = /^[a-f0-9]{24}$/i;
+function singleAccountId(value) {
+  const s = String(value == null ? "" : value).trim();
+  return OBJECT_ID_RE.test(s) ? s : null;
+}
+
+// The catch around the write MUST stay: demand learning is best-effort and has to
+// be unable to fail a sale, a restock or a delist. But a swallowed error that nobody
+// can see is how every sale on a multi-account listing could vanish, so anything other than the
+// benign race (a duplicate key: another pass wrote the same unit first, nothing is
+// lost) is reported. At most one line a minute, because a database outage would
+// otherwise print one per unit.
+const DROPPED_WARN_EVERY_MS = 60 * 1000;
+let lastDroppedWarnAt = 0;
+function reportDropped(dedupeKey, err) {
+  if (err && err.code === 11000) return;
+  const now = Date.now();
+  if (now - lastDroppedWarnAt < DROPPED_WARN_EVERY_MS) return;
+  lastDroppedWarnAt = now;
+  try {
+    console.warn(
+      "[saleLearning] sale signal NOT recorded for " + dedupeKey + ": " + (err && err.message ? err.message : err),
+    );
+  } catch {
+    /* logging must never be able to fail a sale */
+  }
 }
 
 // Write one signal per (game, unit) for a listing that sold `units` units.
@@ -44,6 +83,14 @@ async function recordListingSale({
   units = 1,
   at = new Date(),
   priceUsd = 0,
+  // Bulk packs (docs/bulk-packs/CONTRACT.md): `bulk` flags every unit so price
+  // anchors skip the discounted price; `logins` names the account behind each
+  // unit, so demand (deduped by login) counts N accounts, not one.
+  // `accountIds` is the same per unit for the account (FIXES-1 R3-1), so a pack
+  // unit the buyer later connects is ONE sale in internalSalesForGame, not two.
+  bulk = false,
+  logins = null,
+  accountIds = null,
 } = {}) {
   const n = Math.max(0, Math.floor(Number(units) || 0));
   if (!listing || !listing._id || !n) return 0;
@@ -53,7 +100,7 @@ async function recordListingSale({
   const bumped = await MarketplaceListing.findOneAndUpdate(
     { _id: listing._id },
     { $inc: { unitsSold: n } },
-    { new: true, projection: { unitsSold: 1 } },
+    { returnDocument: "after", projection: { unitsSold: 1 } },
   ).catch(() => null);
   // No row (deleted mid-pass) means no stable sequence to number units with,
   // so there is no safe dedupeKey — skip rather than risk double counting.
@@ -65,11 +112,11 @@ async function recordListingSale({
   for (let seq = start; seq < end; seq++) {
     for (const game of games) {
       const gameKey = String(game).toLowerCase();
+      const dedupeKey = "sold:" + String(listing._id) + ":" + gameKey + ":" + seq;
       try {
         const r = await SaleSignal.updateOne(
           {
-            dedupeKey:
-              "sold:" + String(listing._id) + ":" + gameKey + ":" + seq,
+            dedupeKey,
           },
           {
             $setOnInsert: {
@@ -77,24 +124,59 @@ async function recordListingSale({
               gameKey,
               itemKey: "",
               name: listing.title || "",
-              login: listing.accountLogin || "",
-              account: listing.accountId || null,
+              login:
+                (Array.isArray(logins) && logins[seq - start]) ||
+                (Array.isArray(logins) && logins.length ? "" : listing.accountLogin || ""),
+              account:
+                (Array.isArray(accountIds) &&
+                  /^[a-f0-9]{24}$/i.test(String(accountIds[seq - start] || "")) &&
+                  String(accountIds[seq - start])) ||
+                (Array.isArray(accountIds) && accountIds.length ? null : singleAccountId(listing.accountId)),
               source: "listing_sold",
               marketplace: listing.marketplace || "",
               priceUsd: Number(priceUsd) || Number(listing.price) || 0,
+              bulk: !!bulk,
               at,
             },
           },
           { upsert: true },
         );
         if (r.upsertedCount) written++;
-      } catch {
+      } catch (err) {
         // Duplicate key (a racing pass got there first) or a transient write
         // error. Demand learning is best-effort by design — it must never be
-        // able to fail a sale, a restock or a delist.
+        // able to fail a sale, a restock or a delist. Anything but the benign
+        // duplicate is reported (throttled) so a dropped sale is no longer silent.
+        reportDropped(dedupeKey, err);
       }
     }
   }
+  // Central audit of a real marketplace SALE — one place that covers every
+  // platform (gameflip + Plati/GGSel quantity), since both funnel through here.
+  logEvent({
+    category: "sales",
+    action: "sold",
+    actor: "fulfiller",
+    subject: listing.marketplace || "",
+    count: n,
+    game: games[0] || "",
+    detail:
+      "sold " +
+      n +
+      " unit(s) of " +
+      (listing.title || "listing") +
+      " on " +
+      (listing.marketplace || "?") +
+      (priceUsd ? " @ $" + priceUsd : ""),
+    meta: {
+      marketplace: listing.marketplace || "",
+      games,
+      units: n,
+      priceUsd: Number(priceUsd) || Number(listing.price) || 0,
+      listingId: String(listing._id),
+      login: listing.accountLogin || "",
+    },
+  });
   return written;
 }
 

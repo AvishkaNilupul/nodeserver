@@ -7,12 +7,23 @@ const crypto = require("crypto");
 
 const hosts = require("./botHosts");
 const BotAccount = require("../models/BotAccount");
+const { logEvent } = require("./systemLog");
+const { withFileLock } = require("./fileLock");
+// The literal stands in should this file ever run beside a fileLock.js from
+// before the constant existed: it is the key the renter stacks already take.
+const PROVISION_LOCK = require("./fileLock").PROVISION_LOCK || "provision.lock";
 const {
   fillBotPasswordsFromPool,
   markDeployedPoolAccountsClaimed,
 } = require("./poolPasswords");
 
-const DEFAULT_IMAGE = "avishkarex/twitchbot:latest";
+// Farm bots (rent-farm + auto-farm) run the LOCAL-ONLY image the Bots-page
+// rollout (utils/botUpdater.js) builds and maintains. Never a Docker Hub name:
+// "avishkarex/twitchbot" on Docker Hub is a stale pre-July build that watches
+// without being credited, and a missing local tag would silently pull it.
+// Inheriting only this image family means a service left on another tag can
+// never be copied into a new bot.
+const DEFAULT_IMAGE = "twitchbot-farm:latest";
 const FILE_RE = /^config(_\d{1,3})?\.json$/;
 
 // config.json -> twitchbot ; config_02.json -> twitchbotx2
@@ -31,7 +42,11 @@ function findNextSlot(files) {
       if (max < 1) max = 1;
       continue;
     }
-    const m = f.match(/^config_0*(\d+)\.json$/);
+    // Archived and backup copies count too (config_59.json.deleted-<ts>,
+    // config_59.json.bak): a slot number is never handed out twice, so a
+    // ledger row, an owed reload or a stack registration that still names an
+    // old number can never land on a new bot.
+    const m = f.match(/^config_0*(\d+)\.json(?:$|\.)/);
     if (m) {
       const n = parseInt(m[1], 10);
       if (n > max) max = n;
@@ -62,7 +77,7 @@ function addServiceToComposeText(raw, container, file) {
   let image = DEFAULT_IMAGE;
   for (const key of Object.keys(doc.services)) {
     const svc = doc.services[key];
-    if (svc && typeof svc.image === "string" && svc.image) {
+    if (svc && typeof svc.image === "string" && /^twitchbot-farm(:|$)/.test(svc.image)) {
       image = svc.image;
       break;
     }
@@ -71,12 +86,14 @@ function addServiceToComposeText(raw, container, file) {
   doc.services[container] = {
     image,
     container_name: container,
+    environment: ["INSIDE_DOCKER=true"],
+    user: "0:0",
     restart: "always",
     logging: {
       driver: "json-file",
       options: { "max-size": "10m", "max-file": "3" },
     },
-    volumes: ["./" + file + ":/app/config.json", "./logs:/app/logs"],
+    volumes: ["./" + file + ":/app/Configuration/config.json", "./logs:/app/logs"],
   };
 
   return {
@@ -162,9 +179,63 @@ async function upsertBotAccounts(accounts, host, file) {
 // CREATE one bot on `host` holding `poolAccounts`, farming `game`.
 // Follows the manual flow's ordering exactly. Throws on failure (after
 // rolling back the config file if the compose edit failed).
+//
+// The slot number, the config file and the compose service are taken as ONE
+// step per host, under the lock the renter stacks' provisionEmptyConfig holds
+// (routes/botConfigRoutes.js): two bots created at the same moment — two farms
+// starting at once, or a farm and a rent-farm order — each read the same
+// directory listing, picked the same slot, and the second config and compose
+// edit replaced the first.
 async function createBot(host, poolAccounts, game, opts = {}) {
   const startRunning = opts.startRunning !== false;
+  const { slot, data, users } = await withFileLock(host, PROVISION_LOCK, () =>
+    provisionBot(host, poolAccounts, game),
+  );
 
+  let started = false;
+  let startError = "";
+  if (startRunning && users.length) {
+    try {
+      await hosts.composeUp(host, slot.container);
+      started = true;
+    } catch (e) {
+      startError = e.message || "start failed";
+    }
+  }
+
+  logEvent({
+    category: "bots",
+    action: "created",
+    actor: "system",
+    host: host.id,
+    container: slot.container,
+    game: game || "",
+    count: users.length,
+    detail: started
+      ? "started"
+      : startError || "config written, not started",
+    meta: {
+      file: slot.file,
+      logins: users
+        .map((u) => u.Login)
+        .filter(Boolean)
+        .slice(0, 50),
+    },
+  });
+  return {
+    host: host.id,
+    file: slot.file,
+    container: slot.container,
+    accountCount: users.length,
+    logins: users.map((u) => u.Login),
+    config: data,
+    started,
+    startError,
+  };
+}
+
+// createBot's locked part. Only ever called under PROVISION_LOCK.
+async function provisionBot(host, poolAccounts, game) {
   const files = await hosts.readdir(host); // throws { unreachable } if host is down
   const composeFile = await hosts.composeName(host);
   if (!composeFile && host.runtime !== "native") {
@@ -202,7 +273,9 @@ async function createBot(host, poolAccounts, game, opts = {}) {
     data.KickSettings.KickUsers = [];
   }
 
-  await hosts.writeFileAtomic(host, slot.file, JSON.stringify(data, null, 2));
+  await hosts.writeFileAtomic(host, slot.file, JSON.stringify(data, null, 2), {
+    prev: null, // a new file: every account in it is being put there
+  });
   await upsertBotAccounts(users, host, slot.file);
 
   try {
@@ -225,28 +298,7 @@ async function createBot(host, poolAccounts, game, opts = {}) {
     }
     throw new Error("Failed to update compose file: " + e.message);
   }
-
-  let started = false;
-  let startError = "";
-  if (startRunning && users.length) {
-    try {
-      await hosts.composeUp(host, slot.container);
-      started = true;
-    } catch (e) {
-      startError = e.message || "start failed";
-    }
-  }
-
-  return {
-    host: host.id,
-    file: slot.file,
-    container: slot.container,
-    accountCount: users.length,
-    logins: users.map((u) => u.Login),
-    config: data,
-    started,
-    startError,
-  };
+  return { slot, data, users };
 }
 
 // ADD accounts to an existing bot config (used when topping up a reused bot).
@@ -263,7 +315,57 @@ async function createBot(host, poolAccounts, game, opts = {}) {
 //
 // `logins` therefore reports everything that is now farming `game` here,
 // merged or fresh, so callers can treat all of it as placed.
+//
+// The read, the merge and the write are ONE step under the file's lock
+// (utils/fileLock). Without it, a second writer of the same config between
+// this read and this write — another farm placed at the same moment, the
+// single-home heal after a write elsewhere, a sale switching an account off —
+// was overwritten, or overwrote this (2026-10-09: 13 of a probe's 15 accounts
+// left switched off for 2.5 hours, the task still counting them as deployed).
 async function addAccountsToBot(host, file, poolAccounts, game) {
+  const { data, fresh, merged, changed } = await withFileLock(host, file, () =>
+    mergeAccountsIntoBot(host, file, poolAccounts, game),
+  );
+  if (changed) {
+    await upsertBotAccounts(
+      fresh.concat(merged.map((m) => m.user)),
+      host,
+      file,
+    );
+  }
+  if (fresh.length) {
+    logEvent({
+      category: "bots",
+      action: "accounts_added",
+      actor: "system",
+      host: host.id,
+      container: containerForFile(file),
+      game: game || "",
+      count: fresh.length,
+      detail: "added " + fresh.length + ", merged " + merged.length,
+      meta: {
+        file,
+        logins: fresh
+          .map((u) => u.Login)
+          .filter(Boolean)
+          .slice(0, 50),
+      },
+    });
+  }
+  return {
+    added: fresh.length,
+    merged: merged.length,
+    changed: !!changed,
+    data,
+    logins: fresh
+      .map((u) => u.Login)
+      .concat(merged.map((m) => m.login))
+      .filter(Boolean),
+  };
+}
+
+// addAccountsToBot's locked part. Only ever called under the file's lock.
+async function mergeAccountsIntoBot(host, file, poolAccounts, game) {
   const raw = await hosts.readFile(host, file);
   const data = JSON.parse(raw);
   if (!data.TwitchSettings || typeof data.TwitchSettings !== "object") {
@@ -311,23 +413,11 @@ async function addAccountsToBot(host, file, poolAccounts, game) {
   const changed = fresh.length || merged.some((m) => m.touched);
   if (changed) {
     data.TwitchSettings.TwitchUsers = existing.concat(fresh);
-    await hosts.writeFileAtomic(host, file, JSON.stringify(data, null, 2));
-    await upsertBotAccounts(
-      fresh.concat(merged.map((m) => m.user)),
-      host,
-      file,
-    );
+    await hosts.writeFileAtomic(host, file, JSON.stringify(data, null, 2), {
+      prev: raw,
+    });
   }
-  return {
-    added: fresh.length,
-    merged: merged.length,
-    changed: !!changed,
-    data,
-    logins: fresh
-      .map((u) => u.Login)
-      .concat(merged.map((m) => m.login))
-      .filter(Boolean),
-  };
+  return { data, fresh, merged, changed };
 }
 
 // START / STOP a container (docker start/stop — compose service already exists).
@@ -351,21 +441,31 @@ async function deleteBot(host, file, container) {
   } catch (e) {
     steps.push("container rm failed: " + (e.message || e));
   }
+  // The compose file is one file for every bot on the host: its read->edit->
+  // write goes under the lock createBot adds a service under, or one of two
+  // edits made at the same moment is lost.
   try {
-    const composeFile = await hosts.composeName(host);
-    if (composeFile) {
-      const raw = await hosts.composeRead(host, composeFile);
-      const edited = removeServiceFromComposeText(raw, container);
-      if (edited.existed) {
-        await hosts.composeWrite(host, composeFile, edited.text);
-        steps.push("compose service removed");
+    await withFileLock(host, PROVISION_LOCK, async () => {
+      const composeFile = await hosts.composeName(host);
+      if (composeFile) {
+        const raw = await hosts.composeRead(host, composeFile);
+        const edited = removeServiceFromComposeText(raw, container);
+        if (edited.existed) {
+          await hosts.composeWrite(host, composeFile, edited.text);
+          steps.push("compose service removed");
+        }
       }
-    }
+    });
   } catch (e) {
     steps.push("compose edit failed: " + (e.message || e));
   }
+  // Under the config's own lock: an edit of this file that is mid-cycle
+  // finishes first, instead of writing the file back into existence under its
+  // old name once it has been renamed away.
   try {
-    await hosts.rename(host, file, file + ".done-" + Date.now());
+    await withFileLock(host, file, () =>
+      hosts.rename(host, file, file + ".done-" + Date.now()),
+    );
     steps.push("config renamed");
   } catch (e) {
     steps.push("config rename failed: " + (e.message || e));
@@ -384,6 +484,15 @@ async function deleteBot(host, file, container) {
   } catch (e) {
     steps.push("mirror disable failed: " + (e.message || e));
   }
+  logEvent({
+    category: "bots",
+    action: "deleted",
+    actor: "system",
+    host: host.id,
+    container,
+    detail: steps.join(", "),
+    meta: { file },
+  });
   return steps.join(", ");
 }
 

@@ -495,8 +495,20 @@ test("no timers are left running", async () => {
 
 test("Quick farm keeps account lookup and game search compact", () => {
   assert.match(PAGE, /id="qUser"/, "Quick farm username field missing");
-  assert.match(PAGE, /id="qGame"[^>]*list="qGameOptions"/, "Quick farm game typeahead missing");
-  assert.match(SRC.detail, /id="qRenter"|qRenterOptions/, "Quick farm renter selector missing");
+  // A real typeahead, not <input list=…>: iOS Safari never opens a <datalist>
+  // as a dropdown, which left Quick farm unusable from the phone (fixed
+  // 2026-08-20; this used to assert the old datalist markup).
+  assert.match(
+    PAGE,
+    /id="qGame"[^>]*role="combobox"[^>]*aria-controls="qGameMenu"/,
+    "Quick farm game typeahead missing",
+  );
+  assert.match(PAGE, /id="qGameMenu"[^>]*role="listbox"/, "Quick farm game menu missing");
+  assert.doesNotMatch(PAGE, /<datalist/, "no <datalist> pickers: iOS never opens them");
+  // The renter picker is a real <select> in the page, filled by detail.js
+  // (fillRenterSelect) — the old <datalist> (qRenterOptions) went on 2026-08-20.
+  assert.match(PAGE, /<select id="qRenter"/, "Quick farm renter selector missing");
+  assert.match(SRC.detail, /function fillRenterSelect\(rs\)[\s\S]*?\$\("qRenter"\)/, "Quick farm renter picker is not filled");
   assert.match(SRC.detail, /renters\/game-search\?q=/, "Quick farm does not call game search");
   assert.match(SRC.detail, /games\.slice\(0, 20\)/, "game suggestions are not capped");
   assert.match(PAGE, /data-act="quickFarm"/, "Quick farm action missing");

@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Twitch Reward Campaigns · RedeemHub</title>
+    <script src="/theme.js"></script>
+    <link rel="stylesheet" href="/epic-page.css">
+    <link rel="stylesheet" href="/twitch-rewards.css">
+    <link rel="stylesheet" href="/admin-nav.css">
+    <script defer src="/admin-nav.js"></script>
+    <script defer src="/twitch-rewards.js"></script>
+    <script defer src="/twitch-reward-accounts.js"></script>
+    <script defer src="/twitch-reward-farm.js"></script>
+  </head>
+  <body>
+    <aside class="nav" aria-label="Admin navigation">
+      <a class="brand" href="/admin.html"><span class="mark" aria-hidden="true">R</span><b>RedeemHub<span>Admin console</span></b></a>
+      <nav class="links" aria-label="Admin pages">
+        <a href="/admin.html">Inbox</a><a href="/orders">Orders</a><a href="/inventory">Inventory</a>
+        <a class="active" aria-current="page" href="/twitch-rewards.html">Twitch rewards</a>
+      </nav>
+      <div class="me"><span class="who"><b>RedeemHub</b><span id="meRole">Admin</span></span><button class="themebtn" type="button" id="theme" data-theme-toggle aria-label="Switch color theme">◐</button></div>
+    </aside>
+    <main class="ep-main">
+      <header class="ep-head rewards-head">
+        <div><h1>Twitch Reward Campaigns</h1><p>Follow watch rewards, subscription offers, and game giveaways.</p></div>
+        <div class="row">
+          <button class="btn" id="refresh" type="button">Refresh</button>
+          <a class="btn btn-primary" href="https://www.twitch.tv/drops/inventory" target="_blank" rel="noopener noreferrer">My Twitch inventory ↗</a>
+        </div>
+      </header>
+      <nav class="ep-tabs" aria-label="Twitch Rewards views">
+        <a class="ep-tab is-active" id="tab-campaigns" href="#overview" aria-controls="campaign-view" aria-current="page">Campaigns</a>
+        <a class="ep-tab" id="tab-accounts" href="#accounts" aria-controls="accounts-view">Accounts &amp; codes</a>
+        <a class="ep-tab" id="tab-farm" href="#farm" aria-controls="farm-view">Farm bots</a>
+      </nav>
+      <section id="campaign-view" aria-label="Campaigns">
+      <p id="notice" class="ep-note is-warn" role="status" hidden></p>
+      <details class="card viewer-panel" id="viewer-panel">
+        <summary>Track earned rewards <span id="viewer-summary" class="muted"></span></summary>
+        <p>Open the viewer’s Twitch inventory, then check the items they received. Confirmations are saved under your dashboard login.</p>
+        <form id="viewer-form" class="row">
+          <label for="viewer">Twitch username</label>
+          <input type="text" id="viewer" maxlength="25" pattern="[A-Za-z0-9_]{1,25}" autocapitalize="none" autocomplete="off" spellcheck="false" required>
+          <button class="btn" type="submit">Load viewer</button>
+        </form>
+        <p id="viewer-status" role="status" class="muted"></p>
+        <ul id="receipts" aria-label="Confirmed inventory items"></ul>
+      </details>
+      <div class="rewards-layout">
+        <section aria-labelledby="campaigns-title">
+          <header class="section-head"><h2 id="campaigns-title">Campaigns</h2><a href="https://www.twitch.tv/drops/campaigns" target="_blank" rel="noopener noreferrer">My eligible campaigns ↗</a></header>
+          <div id="campaigns" class="ep-panel" aria-busy="true"><p class="muted">Loading reward campaigns…</p></div>
+        </section>
+        <aside id="giveaway" class="card giveaway" aria-label="Game code giveaway" hidden></aside>
+      </div>
+      <footer class="catalog-source"><a href="https://drops.sunkwi.com/docs" target="_blank" rel="noopener noreferrer">Public catalog via Sunkwi ↗</a><span id="updated" role="status"></span></footer>
+      </section>
+      <section id="accounts-view" aria-labelledby="tab-accounts" hidden>
+        <div class="ep-stats" aria-label="Account totals">
+          <div class="ep-stat"><span class="ep-stat-label">Tracked accounts</span><strong class="ep-stat-value" id="stat-tracked">—</strong></div>
+          <div class="ep-stat"><span class="ep-stat-label">Farmed accounts</span><strong class="ep-stat-value" id="stat-farmed">—</strong></div>
+          <div class="ep-stat"><span class="ep-stat-label">Confirmed rewards</span><strong class="ep-stat-value" id="stat-rewards">—</strong></div>
+          <div class="ep-stat"><span class="ep-stat-label">Saved codes</span><strong class="ep-stat-value" id="stat-codes">—</strong><small class="muted" id="stat-redemptions"></small></div>
+        </div>
+        <p class="muted account-hint">Totals use your dashboard login. An account counts as farmed when you confirm its first reward or save an issued game code.</p>
+        <section aria-labelledby="account-list-title">
+          <header class="section-head"><h2 id="account-list-title">Accounts</h2>
+            <form id="track-account" class="row">
+              <label for="track-name">Twitch username</label><input id="track-name" type="text" required maxlength="25" pattern="[A-Za-z0-9_]{1,25}" autocomplete="off" autocapitalize="none" spellcheck="false">
+              <button type="submit" class="btn btn-primary">Track account</button>
+            </form>
+          </header>
+          <div class="row account-filters"><label for="account-search">Search</label><input id="account-search" type="search" maxlength="25" placeholder="Username" autocomplete="off" spellcheck="false">
+            <label for="account-filter">Show</label><select id="account-filter"><option value="all">All accounts</option><option value="farmed">Farmed accounts</option><option value="codes">Accounts with codes</option></select>
+          </div>
+          <div class="ep-table-wrap"><table class="ep-table reward-account-table"><thead><tr><th>Account</th><th>Rewards</th><th>Codes</th><th>Last recorded activity</th></tr></thead><tbody id="account-rows"></tbody></table></div>
+          <p id="account-status" class="muted" role="status"></p>
+          <div id="account-pager" class="ep-more" hidden><span id="account-range"></span><div class="row"><button type="button" id="accounts-prev" class="btn">Previous</button><button type="button" id="accounts-next" class="btn">Next</button></div></div>
+        </section>
+        <section class="card account-detail" id="account-detail" aria-labelledby="detail-name" hidden>
+          <header class="section-head"><h2 id="detail-name" tabindex="-1"></h2><a id="review-account" href="#overview">Review campaign rewards</a></header>
+          <p class="muted" id="account-dates"></p>
+          <ul id="account-items" aria-label="Confirmed rewards and saved codes"></ul>
+          <p id="account-detail-status" class="muted" role="status"></p>
+          <button id="untrack-account" type="button" class="btn btn-sm" hidden>Stop tracking this account</button>
+          <details id="save-code-panel"><summary>Save an issued code</summary>
+            <form id="save-account-code" class="account-code-form" autocomplete="off">
+              <label>Reward<select id="code-award" required></select></label>
+              <label>Game code<input id="new-code" type="password" maxlength="160" minlength="4" required autocomplete="off" spellcheck="false"></label>
+              <label>Platform (optional)<input id="code-platform" maxlength="60" placeholder="e.g. PS5"></label>
+              <label>Region (optional)<input id="code-region" maxlength="60" placeholder="e.g. Japan"></label>
+              <button type="submit" class="btn btn-primary">Save code</button>
+            </form>
+          </details>
+        </section>
+      </section>
+      <section id="farm-view" aria-labelledby="tab-farm" hidden>
+        <header class="section-head"><h2>GTA VI reward farm</h2><button type="button" class="btn btn-primary" id="reward-farm-add">Add one pool account</button></header>
+        <p>This farm uses dedicated accounts. Watch progress and badges are separate from surprise game-code awards. Issued codes sync to Accounts &amp; codes.</p>
+        <p id="reward-farm-summary" class="muted"></p>
+        <p id="reward-farm-status" role="status" class="muted"></p>
+        <div id="reward-farm-bots" class="reward-farm-bots"></div>
+      </section>
+    </main>
+  </body>
+</html>

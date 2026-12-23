@@ -119,6 +119,8 @@
   @media (max-width:1100px) { .usage-grid { grid-template-columns:1fr; } .usage-summary { grid-template-columns:repeat(2,minmax(140px,1fr)); } }
   @media (max-width:620px) { .usage-summary { grid-template-columns:1fr 1fr; } }
 </style>
+<!-- Phone menu's closed drawer; keep this last in <head>. -->
+<link rel="stylesheet" href="/admin-nav.css" />
 </head>
 
 <body>
@@ -149,6 +151,7 @@
         <input type="checkbox" id="includeClaimed" style="cursor:pointer;" /> Include claimed
       </label>
       <button class="btn-ghost btn-sm" id="checkUncheckedBtn" title="Queue accounts that have a token but haven't fed the drops archive yet. By default only the available accounts shown here; tick 'Include claimed' to also backfill claimed accounts.">Sync to drop archive</button>
+      <button class="btn-ghost btn-sm" id="replaceTokensBtn" title="Put freshly minted tokens on accounts that already exist (in the pool, a bot or a renter's bot) — each is verified against Twitch first">Replace dead tokens</button>
       <button class="btn-sm" id="importBtn">Import accounts</button>
     </div>
   </div>
@@ -241,13 +244,43 @@ or JSON:
           JSON still works too: raw <code>{ username, password, email }</code> credentials or a bot-config
           <code>{ Login, ClientSecret, UniqueId, Id }</code> entry, or a mix. Matched by username;
           if the same account already exists here it's filled in rather than duplicated, and anything
-          already running in a live bot is skipped automatically.
+          already running in a live bot is skipped automatically. Up to <b>10,000 accounts</b> per import —
+          split a bigger list into several pastes.
         </div>
       </div>
     </div>
     <footer>
       <button class="btn-ghost" id="importCancel">Cancel</button>
       <button id="importSubmit">Import</button>
+    </footer>
+  </div>
+</div>
+
+<div class="modal-bg" id="replaceBg">
+  <div class="modal" style="max-width:680px;">
+    <header><b>Replace dead tokens</b><button class="x" id="replaceClose">&times;</button></header>
+    <div class="mbody">
+      <div>
+        <label class="lbl">Freshly minted tokens — token-fetcher JSON, or login:token lines</label>
+        <textarea id="replaceInput" placeholder='[
+  { "Login": "…", "ClientSecret": "…", "UniqueId": "…", "Id": "…" }
+]
+
+or one per line:
+login:token'></textarea>
+        <div class="hint" style="margin-top:8px;">
+          For accounts that already exist — in the pool, in a bot, or in a renter's bot — whose token died.
+          Every token is <b>checked against Twitch first</b>: it must log in as that exact account, pass the
+          integrity check and see campaigns. Only then is it written to the pool row, every bot config the
+          account is in, and its renter row; a running bot whose config changes is restarted. Several JSON
+          arrays pasted back to back are fine. Up to <b>25 accounts</b> per paste.
+        </div>
+        <div id="replaceResults" style="margin-top:12px;display:none;font-size:13px;"></div>
+      </div>
+    </div>
+    <footer>
+      <button class="btn-ghost" id="replaceCancel">Close</button>
+      <button id="replaceSubmit">Verify &amp; replace</button>
     </footer>
   </div>
 </div>
@@ -287,7 +320,7 @@ or JSON:
     const r = await fetch(url, Object.assign({ credentials: "same-origin", headers: { "Content-Type": "application/json" } }, opts));
     if (r.status === 401) { window.location.href = "/admin-login.html"; throw new Error("unauth"); }
     let j = {}; try { j = await r.json(); } catch (e) {}
-    if (!r.ok || j.success === false) throw new Error(j.message || ("HTTP " + r.status));
+    if (!r.ok || j.success === false) throw new Error(j.message || (r.status === 413 ? "Too much in one paste — split it into smaller batches" : "HTTP " + r.status));
     return j;
   }
 
@@ -317,7 +350,10 @@ or JSON:
   // "rejected" into a blank dash — which is why the ✗ chips below never
   // rendered and a dead token looked the same as one nobody had checked.
   function verifiedChip(a) {
-    if (a.lastCheckStatus === "ok") return '<span class="chip on" title="' + esc(a.lastCheckAt ? new Date(a.lastCheckAt).toLocaleString() : "") + '">✓ verified · ' + a.dropCount + ' drops</span>';
+    // Unclaimed = farmed drops still waiting to be claimed: stock, so the
+    // account is held out of the pool (utils/poolStock.js) instead of reused.
+    const unclaimed = a.unclaimedDropCount ? '<span class="chip warn" title="Farmed drops watched to 100% but never claimed — sellable stock. Held out of the pool so no bot claims them and no buyer gets them for free.">' + a.unclaimedDropCount + ' unclaimed</span>' : '';
+    if (a.lastCheckStatus === "ok") return '<span class="chip on" title="' + esc(a.lastCheckAt ? new Date(a.lastCheckAt).toLocaleString() : "") + '">✓ verified · ' + a.dropCount + ' drops</span>' + unclaimed;
     if (a.lastCheckStatus === "token_invalid") return '<span class="chip off" title="' + esc(a.lastCheckError || "") + '">✗ invalid</span>';
     if (a.lastCheckStatus === "integrity_failed") return '<span class="chip off" title="' + esc(a.lastCheckError || "Twitch accepts the token but refuses the integrity-gated drops query a bot runs. Needs re-running through device-auth — see Export needs-auth.") + '">✗ no device-auth</span>';
     if (a.lastCheckStatus === "error") return '<span class="chip warn" title="' + esc(a.lastCheckError || "") + '">check error</span>';
@@ -569,10 +605,14 @@ or JSON:
         acc.lastCheckStatus = r.status;
         acc.lastCheckAt = new Date().toISOString();
         acc.dropCount = r.dropCount || 0;
+        acc.unclaimedDropCount = r.unclaimedDropCount || 0;
+        if (r.held) acc.status = "claimed";
         if (r.twitchId) acc.twitchId = r.twitchId;
         render();
       }
-      if (r.status === "ok") {
+      if (r.status === "ok" && r.unclaimedDropCount) {
+        toast("Verified — " + r.dropCount + " claimed + " + r.unclaimedDropCount + " UNCLAIMED drop(s)" + (r.unclaimedGames && r.unclaimedGames.length ? " (" + r.unclaimedGames.join(", ") + ")" : "") + (r.held ? " — held out of the pool as stock" : ""));
+      } else if (r.status === "ok") {
         toast("Verified — " + r.dropCount + " drop(s) on Twitch right now");
       } else if (r.status === "token_invalid") {
         toast("Token invalid/expired — Twitch rejected it", true);
@@ -672,6 +712,44 @@ or JSON:
   $("importClose").addEventListener("click", () => $("importBg").classList.remove("show"));
   $("importCancel").addEventListener("click", () => $("importBg").classList.remove("show"));
   $("importBg").addEventListener("click", (e) => { if (e.target === $("importBg")) $("importBg").classList.remove("show"); });
+  // Replace dead tokens — see routes/accountPoolRoutes.js /account-pool/replace-tokens.
+  $("replaceTokensBtn").addEventListener("click", () => {
+    $("replaceInput").value = "";
+    $("replaceResults").innerHTML = "";
+    $("replaceResults").style.display = "none";
+    $("replaceBg").classList.add("show");
+  });
+  $("replaceClose").addEventListener("click", () => $("replaceBg").classList.remove("show"));
+  $("replaceCancel").addEventListener("click", () => $("replaceBg").classList.remove("show"));
+  $("replaceBg").addEventListener("click", (e) => { if (e.target === $("replaceBg")) $("replaceBg").classList.remove("show"); });
+  $("replaceSubmit").addEventListener("click", async () => {
+    const raw = $("replaceInput").value.trim();
+    if (!raw) { toast("Paste the new tokens first", true); return; }
+    const btn = $("replaceSubmit");
+    const old = btn.textContent;
+    btn.disabled = true; btn.textContent = "Verifying with Twitch…";
+    try {
+      const r = await api("/account-pool/replace-tokens", { method: "POST", headers: { "Content-Type": "text/plain; charset=utf-8" }, body: raw });
+      const row = (ok, who, text, note) =>
+        '<div style="padding:7px 0;border-bottom:1px solid var(--line);"><b style="color:var(' + (ok ? "--green" : "--red") + ');">' +
+        (ok ? "✓ " : "✗ ") + esc(who) + "</b> — " + esc(text) + (note ? '<div class="hint">' + esc(note) + "</div>" : "") + "</div>";
+      const rows = (r.results || []).map((x) => x.ok
+        ? row(true, x.login, "updated " + x.updated.join(", ") + (x.restarted.length ? "; restarted " + x.restarted.join(", ") : ""), (x.notes || []).join(" · "))
+        : row(false, x.login, x.reason || "not replaced"));
+      (r.bad || []).forEach((b) => rows.push(row(false, b.login || b.where, b.reason)));
+      $("replaceResults").innerHTML = rows.join("") || '<div class="hint">Nothing to replace.</div>';
+      $("replaceResults").style.display = "block";
+      // The tokens have been used — don't leave them sitting in the page.
+      $("replaceInput").value = "";
+      toast((r.replaced || 0) + " of " + ((r.results || []).length) + " token(s) replaced");
+      if (r.replaced) load();
+    } catch (err) {
+      toast(err.message, true);
+    } finally {
+      btn.disabled = false; btn.textContent = old;
+    }
+  });
+
   $("importSubmit").addEventListener("click", async () => {
     const raw = $("importInput").value.trim();
     if (!raw) { toast("Paste some accounts first", true); return; }
@@ -679,7 +757,10 @@ or JSON:
     const old = btn.textContent;
     btn.disabled = true; btn.textContent = "Importing…";
     try {
-      const r = await api("/account-pool/import", { method: "POST", body: JSON.stringify({ accounts: raw }) });
+      // Raw text/plain, not JSON: express.json is capped at 100kb app-wide, which
+      // refused a bulk paste with a 413. The import route reads text/plain up to
+      // 25mb (routes/accountPoolRoutes.js).
+      const r = await api("/account-pool/import", { method: "POST", headers: { "Content-Type": "text/plain; charset=utf-8" }, body: raw });
       const parts = [];
       if (r.added) parts.push(r.added + " added");
       if (r.merged) parts.push(r.merged + " filled in on existing entries");

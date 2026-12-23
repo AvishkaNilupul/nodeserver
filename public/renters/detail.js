@@ -43,6 +43,15 @@
     const d = new Date(v);
     return isNaN(d.getTime()) ? "" : d.toISOString().slice(0, 10);
   }
+  // The access START is kept as 00:00 JST of the chosen day (the server reads
+  // a bare date that way, utils/renters.parseAccessStart), so the form shows
+  // the JST calendar day — the UTC day is the day before, and every Save would
+  // move the start one day earlier.
+  function jstDateVal(v) {
+    if (!v) return "";
+    const d = new Date(v);
+    return isNaN(d.getTime()) ? "" : new Date(d.getTime() + 9 * 3600e3).toISOString().slice(0, 10);
+  }
 
   // ---- renters list ----
 
@@ -104,9 +113,11 @@
         esc(RT.remaining(r.accessEnd)) + '</div>' +
       '<div class="meta">Last in: ' + (r.lastLoginAt ? esc(new Date(r.lastLoginAt).toLocaleDateString()) : "never") + '</div>' +
       '<div class="acts"><button class="btn ghost sm" data-act="openRenter" data-id="' + id + '">Manage</button>' +
-        (r.status === "suspended"
-          ? '<button class="btn sm" data-act="setSusp" data-val="false" data-id="' + id + '">Unsuspend</button>'
-          : '<button class="btn warn sm" data-act="setSusp" data-val="true" data-id="' + id + '">Suspend</button>') +
+        (RT.isHolder(r.username)
+          ? ''
+          : r.status === "suspended"
+            ? '<button class="btn sm" data-act="setSusp" data-val="false" data-id="' + id + '">Unsuspend</button>'
+            : '<button class="btn warn sm" data-act="setSusp" data-val="true" data-id="' + id + '">Suspend</button>') +
       '</div></div>';
   }
 
@@ -220,7 +231,18 @@
     if (suspend && !confirm("Suspend this renter? Their access is blocked and their farming stops (a shared bot keeps running for the other renters).")) return;
     try {
       const d = await api("/renters/" + id + "/" + (suspend ? "suspend" : "unsuspend"), { method: "POST" });
-      toast(suspend ? ("Suspended" + (d.botStopped ? " · bot stopped" : "")) : "Unsuspended");
+      toast(
+        suspend
+          ? "Suspended" +
+            (d.botStopped
+              ? " · bot stopped"
+              : d.hasBot
+                ? " · its bot could NOT be stopped yet — retried every 5 min"
+                : "")
+          : "Unsuspended" +
+            (d.farmingRepaired > 0 ? " · " + d.farmingRepaired + " account(s) a failed suspend had pulled were put back" : "") +
+            (d.farmingRepaired === false ? " · some accounts may be off the bot — press Start" : ""),
+      );
       await RT.reloadMany(["renters", "bots"]);
       // Only refresh the modal when it is showing THIS renter: suspend is also
       // fired from the list rows, where no modal is open.
@@ -314,7 +336,7 @@
         '<div><label class="fld">Games to farm <span class="muted">(armed on their accounts)</span></label><input id="eGames" placeholder="e.g. Rust, VALORANT" value="' + esc((r.farmGames || []).join(", ")) + '"/></div>' +
       '</div>' +
       '<div class="grid3" style="margin-top:12px">' +
-        '<div><label class="fld">Access start</label><input id="eStart" type="date" value="' + esc(dateVal(r.accessStart)) + '"/></div>' +
+        '<div><label class="fld">Access start</label><input id="eStart" type="date" value="' + esc(jstDateVal(r.accessStart)) + '"/></div>' +
         '<div><label class="fld">Access end</label><input id="eEnd" type="date" value="' + esc(dateVal(r.accessEnd)) + '"/></div>' +
         '<div style="display:flex;align-items:flex-end"><button class="btn" style="width:100%" data-act="saveRenter" data-id="' + id + '">Save changes</button></div>' +
       '</div>' +
@@ -326,9 +348,11 @@
             '<input id="eCap" type="number" min="1" max="100" value="' + (bot.capacity == null ? '' : Number(bot.capacity)) + '" style="width:56px" title="Rental stack capacity — how many accounts this bot may hold"/>' +
             '<button class="btn ghost sm" id="eCapBtn" data-act="setStackCap" data-id="' + id + '">Set</button>' +
             '<span style="flex:1"></span>' +
-            '<button class="btn sm" data-act="botOp" data-op="start" data-id="' + id + '">Start</button>' +
-            '<button class="btn ghost sm" data-act="botOp" data-op="restart" data-id="' + id + '">Restart</button>' +
-            '<button class="btn warn sm" data-act="botOp" data-op="stop" data-id="' + id + '">Stop</button>' +
+            (RT.isHolder(r.username)
+              ? '<span class="muted" style="font-size:12px">Rent-farm holder — its buyers sit in many stacks; manage those bots on the Bots page.</span>'
+              : '<button class="btn sm" data-act="botOp" data-op="start" data-id="' + id + '">Start</button>' +
+                '<button class="btn ghost sm" data-act="botOp" data-op="restart" data-id="' + id + '">Restart</button>' +
+                '<button class="btn warn sm" data-act="botOp" data-op="stop" data-id="' + id + '">Stop</button>') +
             '<button class="btn ghost sm" id="logBtn" data-act="modalLogs" data-id="' + id + '">Logs</button>'
           : '<span style="flex:1"></span>' +
             '<span class="muted" style="font-size:12px">Host</span>' + RT.hostSelectHtml("eBotHost") +
@@ -352,15 +376,19 @@
       '</div>' +
       '<div id="botLogBox"></div>' +
       '<div style="display:flex;gap:8px;margin-top:12px;flex-wrap:wrap">' +
-        '<button class="btn ghost sm" data-act="resetPw" data-id="' + id + '">Reset password</button>' +
-        (r.status === "suspended"
-          ? '<button class="btn sm" data-act="setSusp" data-val="false" data-id="' + id + '">Unsuspend</button>'
-          : '<button class="btn warn sm" data-act="setSusp" data-val="true" data-id="' + id + '">Suspend + stop bot</button>') +
-        '<button class="btn danger sm" data-act="delRenter" data-id="' + id + '">Delete renter</button>' +
+        (RT.isHolder(r.username) ? '' : '<button class="btn ghost sm" data-act="resetPw" data-id="' + id + '">Reset password</button>') +
+        (RT.isHolder(r.username)
+          ? ''
+          : (r.status === "suspended"
+              ? '<button class="btn sm" data-act="setSusp" data-val="false" data-id="' + id + '">Unsuspend</button>'
+              : '<button class="btn warn sm" data-act="setSusp" data-val="true" data-id="' + id + '">Suspend + stop bot</button>') +
+            '<button class="btn danger sm" data-act="delRenter" data-id="' + id + '">Delete renter</button>') +
       '</div>' +
-      '<div class="credbox" style="margin-top:12px">Login <code>' + esc(r.username) + '</code> &nbsp;·&nbsp; Password <code id="pwView">••••••••</code> ' +
-        '<button class="btn ghost sm" style="margin-left:8px" data-act="showPw" data-id="' + id + '">Show</button> ' +
-        '<button class="btn ghost sm" id="copyLoginBtn" data-act="copyLogin" data-id="' + id + '">Copy login</button></div>' +
+      (RT.isHolder(r.username)
+        ? '<div class="credbox" style="margin-top:12px"><span class="muted">Internal rent-farm holder — it has no renter login.</span></div>'
+        : '<div class="credbox" style="margin-top:12px">Login <code>' + esc(r.username) + '</code> &nbsp;·&nbsp; Password <code id="pwView">••••••••</code> ' +
+          '<button class="btn ghost sm" style="margin-left:8px" data-act="showPw" data-id="' + id + '">Show</button> ' +
+          '<button class="btn ghost sm" id="copyLoginBtn" data-act="copyLogin" data-id="' + id + '">Copy login</button></div>') +
       '<h2 style="font-size:14px;margin:18px 0 8px">Accounts <span class="muted" style="font-size:12px;font-weight:600">(' + num(accs.length) + ')</span></h2>' +
       accountRows(accs) +
       '<div class="credbox" style="margin-top:10px">' +
@@ -561,16 +589,21 @@
     if (btn) { btn.disabled = true; btn.textContent = "Starting…"; }
     if (info) info.textContent = "Finding an available rental bot…";
     try {
-      const d = await api("/renters/" + encodeURIComponent(renter.id) + "/accounts/manual", {
-        method: "POST",
-        body: JSON.stringify({
-          username,
-          quick: true,
-          autoAssign: true,
-          games: [game],
-          farmDays,
-        }),
-      });
+      const payload = { username, quick: true, autoAssign: true, games: [game], farmDays };
+      let d;
+      try {
+        d = await api("/renters/" + encodeURIComponent(renter.id) + "/accounts/manual", {
+          method: "POST",
+          body: JSON.stringify(payload),
+        });
+      } catch (e) {
+        // Taking the account off another renter / a paying buyer needs a yes.
+        if (!(e.data && e.data.needsForce) || !confirm(e.message + "\n\nMove it anyway?")) throw e;
+        d = await api("/renters/" + encodeURIComponent(renter.id) + "/accounts/manual", {
+          method: "POST",
+          body: JSON.stringify({ ...payload, force: true }),
+        });
+      }
       toast(d.note || "Farming started");
       await RT.reloadMany(["renters", "bots"]);
       const user = $("qUser");
@@ -601,10 +634,20 @@
     const btn = $("mAddBtn");
     if (btn) { btn.disabled = true; btn.textContent = "Adding…"; }
     try {
-      const d = await api("/renters/" + id + "/accounts/manual", {
-        method: "POST",
-        body: JSON.stringify({ username, password, token, farmDays: intVal("mDays") }),
-      });
+      const payload = { username, password, token, farmDays: intVal("mDays") };
+      let d;
+      try {
+        d = await api("/renters/" + id + "/accounts/manual", {
+          method: "POST",
+          body: JSON.stringify(payload),
+        });
+      } catch (e) {
+        if (!(e.data && e.data.needsForce) || !confirm(e.message + "\n\nMove it anyway?")) throw e;
+        d = await api("/renters/" + id + "/accounts/manual", {
+          method: "POST",
+          body: JSON.stringify({ ...payload, force: true }),
+        });
+      }
       toast(d.note || "Account added");
       await RT.reloadMany(["renters", "bots"]);
       // Re-renders the modal, which also resets the form and the button — but
@@ -748,7 +791,13 @@
           accessEnd: val("eEnd") || null,
         }),
       });
-      toast(d.gamesApplied ? "Saved — games armed on their accounts" : "Saved");
+      toast(
+        (d.gamesApplied ? "Saved — games armed on their accounts" : "Saved") +
+        (d.farmingResumed === true ? " · lease renewed, farming resumed" : "") +
+        (d.farmingResumed === "partial" ? " · lease renewed, farming PARTLY resumed" : "") +
+        (d.farmingResumed === false ? " · lease renewed, but farming could NOT be resumed — press Start" : "") +
+        (d.farmingNote ? " — " + d.farmingNote : ""),
+      );
       await RT.reloadMany(["renters"]);
       open(id);
     } catch (e) {
@@ -795,9 +844,14 @@
   }
 
   async function delRenter(id) {
-    if (!confirm("Delete this renter? Their accounts and drops inventory are removed; the bot config file is left on the host.")) return;
+    if (!confirm("Delete this renter? Their accounts are pulled off the bot first (they stop farming), then their inventory and drops are removed.")) return;
     try {
-      await api("/renters/" + id, { method: "DELETE" });
+      try {
+        await api("/renters/" + id, { method: "DELETE" });
+      } catch (e) {
+        if (!(e.data && e.data.needsForce) || !confirm(e.message + "\n\nDelete anyway?")) throw e;
+        await api("/renters/" + id + "?force=1", { method: "DELETE" });
+      }
       toast("Deleted");
       RT.closeModal();
       await RT.reloadMany(["renters", "bots"]);
