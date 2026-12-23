@@ -143,6 +143,51 @@ router.post("/marketplaces/test/:name", requireSuperadmin, async (req, res) => {
 });
 
 // ------------------------------------------------------------------
+// The Plati store (utils/platiStore): what is on sale, what it would list
+// next, one round by hand, and its switches.
+// ------------------------------------------------------------------
+router.get("/marketplaces/plati-store", requireSuperadmin, async (req, res) => {
+  try {
+    res.json({ success: true, data: await require("../utils/platiStore").status() });
+  } catch (err) {
+    res.json({ success: false, message: err.message });
+  }
+});
+
+router.get("/marketplaces/plati-store/preview", requireSuperadmin, async (req, res) => {
+  try {
+    res.json({ success: true, data: await require("../utils/platiStore").preview() });
+  } catch (err) {
+    res.json({ success: false, message: err.message });
+  }
+});
+
+router.post("/marketplaces/plati-store/run", requireSuperadmin, async (req, res) => {
+  try {
+    const n = Number((req.body || {}).list);
+    const list = Number.isInteger(n) ? Math.max(0, Math.min(30, n)) : 0;
+    res.json({ success: true, data: await require("../utils/platiStore").runOnce({ list }) });
+  } catch (err) {
+    res.json({ success: false, message: err.message });
+  }
+});
+
+router.put("/marketplaces/plati-store/settings", requireSuperadmin, async (req, res) => {
+  try {
+    const plan = require("../utils/platiStore/plan");
+    const settings = require("../utils/settings");
+    const b = req.body || {};
+    const next = { ...(settings.getAutoFarm().platiStore || {}) };
+    for (const k of Object.keys(plan.DEFAULTS)) if (k in b) next[k] = b[k];
+    const clean = plan.config(next);
+    await settings.setAutoFarm({ platiStore: clean });
+    res.json({ success: true, data: clean });
+  } catch (err) {
+    res.json({ success: false, message: err.message });
+  }
+});
+
+// ------------------------------------------------------------------
 // Digiseller marketplace catalog (for placing products on Plati / GGsell)
 // ------------------------------------------------------------------
 router.get(
@@ -1717,6 +1762,14 @@ router.delete(
         return res
           .status(404)
           .json({ success: false, message: "Listing not found" });
+      }
+      // A Plati store product comes down through the store: only it knows which
+      // units Plati already sold, and it empties the product before the
+      // accounts or codes go back in stock (utils/platiStore).
+      const platiStore = require("../utils/platiStore");
+      if (platiStore.isStoreRow(row)) {
+        const r = await platiStore.takeDown(row._id);
+        return res.json({ success: true, returned: r.pulled, keptReserved: r.stuck });
       }
       // No-claim row (contract §7): what its layer did around this delist, and
       // the verdict it is told — "delisted", or what delistOutcome read below.

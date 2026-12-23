@@ -38,7 +38,17 @@ function digisellerDeliveryCode(login, password) {
     "item you want to add to your account.\n\n" +
     "3. Connect the account by following the instructions shown on the site " +
     "where the connection is made.\n\n" +
-    "If you have any issue please contact the seller."
+    "If you have any issue please contact the seller.\n\n" +
+    // Most Plati buyers read Russian.
+    "ИНСТРУКЦИЯ НА РУССКОМ\n\n" +
+    "1. Войдите в полученный аккаунт Twitch и откройте " +
+    "https://www.twitch.tv/drops/inventory. Прокрутите страницу вниз до " +
+    'раздела "Received" (Получено).\n\n' +
+    '2. Нажмите фиолетовую кнопку "Connect" (Подключить) под нужным ' +
+    "предметом.\n\n" +
+    "3. Войдите в свой игровой аккаунт и подтвердите привязку. Предметы " +
+    "придут в игру.\n\n" +
+    "Если что-то не получается, напишите продавцу в чат заказа."
   );
 }
 

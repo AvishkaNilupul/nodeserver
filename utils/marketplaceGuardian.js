@@ -1964,6 +1964,13 @@ let started = false;
 function start() {
   if (started) return;
   started = true;
+  // The Plati store keeps its own products (utils/platiStore). Started from
+  // here, guarded: a broken optional module must never stop the feeds.
+  try {
+    require("./platiStore").start();
+  } catch (e) {
+    console.error("plati store failed to start:", e.message);
+  }
   const tick = async () => {
     try {
       await runOnce();

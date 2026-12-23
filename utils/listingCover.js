@@ -115,7 +115,7 @@ async function buildCodeCover(
   { marketplace = "eldorado", setImage = require("./setImage"), sharp = require("sharp") } = {},
 ) {
   if (
-    !["eldorado", "playerauctions"].includes(marketplace) ||
+    !["eldorado", "playerauctions", "digiseller"].includes(marketplace) ||
     !setImage?.loadImage ||
     !setImage?.writeCoverFile
   )

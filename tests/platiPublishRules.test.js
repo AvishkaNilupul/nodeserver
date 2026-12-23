@@ -139,3 +139,45 @@ test("all callers pass imagePath and none uploads separately", () => {
     }
   }
 });
+
+test("native Russian texts are used as given", async () => {
+  await mp.digisellerPublish({ ...ARGS, titleRu: "Тест", descriptionRu: "Описание", imagePath: PNG });
+  const { body } = calls.find((c) => c.p.startsWith("/product/create"));
+  const ru = (k) => body[k].find((x) => x.locale === "ru-RU").value;
+  assert.equal(ru("name"), "Тест");
+  assert.equal(ru("description"), "Описание");
+  assert.equal(body.name.find((x) => x.locale === "en-US").value, "Test drop");
+});
+
+test("a product missing from one shuffled read is not called off sale", async () => {
+  const post = axios.post;
+  // 3 products, 2 a page; the first pass shows product 1 twice and hides 3.
+  const pages = [[1, 2], [1], [3, 2], [1]];
+  let n = 0;
+  axios.post = async (url, body) => {
+    if (!String(url).includes("/seller-goods")) return post(url, body);
+    const ids = pages[n++ % pages.length];
+    return { data: { retval: 0, cnt_goods: 3, pages: 2, rows: ids.map((id) => ({ id_goods: id, visible: 1 })) } };
+  };
+  assert.equal(await mp.digisellerProductVisible("3"), true);
+  n = 0;
+  assert.equal(await mp.digisellerProductVisible("9"), false);
+  n = 0;
+  pages.splice(2, 1, [1, 2]);
+  assert.equal(await mp.digisellerProductVisible("3"), null);
+});
+
+test("sales come back with the unit id and without the buyer", async () => {
+  const post = axios.post;
+  let asked;
+  axios.post = async (url, body) => {
+    if (!String(url).includes("/seller-sells")) return post(url, body);
+    asked = body;
+    return { data: { retval: 0, pages: 1, rows: [{ invoice_id: 5, product_id: 7, product_entry_id: 9, product_entry: "login:pass", email: "a@example.com", ip: "192.0.2.1", date_pay: "2026-12-23 20:00:00", amount_in: 1.5, amount_out: 1.2, returned: 0 }] } };
+  };
+  const [s] = await mp.digisellerSales({ since: new Date("2026-12-23T00:00:00Z") });
+  assert.equal(asked.date_start, "2026-12-23 03:00:00");
+  assert.equal(s.paidAt.toISOString(), "2026-12-23T17:00:00.000Z");
+  assert.deepEqual([s.invoiceId, s.productId, s.contentId, s.returned], ["5", "7", "9", false]);
+  assert.doesNotMatch(JSON.stringify(s), /example|192\.0|login/);
+});
