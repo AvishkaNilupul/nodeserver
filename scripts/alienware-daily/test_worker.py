@@ -159,9 +159,10 @@ class WorkerTests(unittest.TestCase):
 
     def test_game_prize_log_is_counted_separately_from_login_and_twitch(self):
         html = '''<div class="card-table-row"><div>Game Prize</div><div>15</div><div>2026-12-21</div></div>
+        <div class="card-table-row">Complete Quest 10 2026-12-21</div><div class="card-table-row">Steam Quest 40 2026-12-21</div>
         <div class="card-table-row">Twitch Passive 5 2026-12-21</div>'''
         self.assertEqual(worker.parse_quest_arp(html, "2026-12-21"),
-                         [{"type": "Game Prize", "arp": 15, "date": "2026-12-21"}])
+                         [{"type": "Game Prize", "arp": 15, "date": "2026-12-21"}, {"type": "Complete Quest", "arp": 10, "date": "2026-12-21"}])
 
     def test_daily_source_counters_and_capped_time_skip(self):
         html = account_page() + 'let dailyArpData = {"timeOnSiteArp":5,"timeOnSiteCap":5,"twitchData":{"totalPoints":8,"bonusPoints":0,"timeWatched":42,"underCap":true}};'

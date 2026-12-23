@@ -11,10 +11,14 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 from datetime import datetime, timezone
 
+import daily_summary
 import promo_calendar
 from worker import ORIGIN, private_json
 
 HOUR = 3600
+# Steps of ordinary Steam work. A library check passes through them and means nothing;
+# real play shows in the quest's own status.
+ROUTINE_STEAM = {'idle', 'queued', 'connecting', 'playing', 'settling', 'completed'}
 # The guard sets this; the same code runs on the main device and the fail-safe.
 DEVICE = os.environ.get("ALIENWARE_DEVICE", "phone")
 ATTENTION = {
@@ -64,6 +68,8 @@ def report_fingerprint(snapshot):
         value['promo'] = [promo.get('id'), [(d['day'], d['state']) for d in promo.get('days', [])]]
     steam = snapshot.get('steamAutomation', {})
     value['steam'] = {k:steam.get(k) for k in ('status', 'steamID', 'phase', 'lastError', 'verifiedArp')}
+    if value['steam']['phase'] in ROUTINE_STEAM:
+        value['steam']['phase'] = 'routine'
     value['steam']['items'] = [(i.get('path'), i.get('status'), i.get('verifiedArp')) for i in steam.get('items', [])]
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
@@ -280,6 +286,10 @@ def main():
                 if health_path.exists():
                     import phone_health
                     phone_health.check(health_path, state, lambda text: send_telegram(config, text))
+                try:
+                    daily_summary.run(state, directory, lambda text: send_telegram(config, text), time.time(), ATTENTION)
+                except Exception:
+                    print("daily_summary_failed", flush=True)
                 import server_sync
                 sync = server_sync.publish(directory, args.account)
                 if sync.get("status") == "unavailable" and sync.get("failureCount", 0) >= 3:

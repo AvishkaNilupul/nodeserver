@@ -133,6 +133,13 @@ message per claimable day with the link, and one reminder in the last four hours
 of the UTC day. Old pages never trigger an alert. Reports also link the daily
 quests that need hand play.
 
+`daily_summary.py` sends one Telegram message per UTC day with every account:
+balance, ARP earned yesterday and so far today, Steam quests, and what needs hand
+play. It waits until all accounts finished site time and Twitch, at the latest
+until 04:00 UTC. Only the first account's reporter sends it (the one whose folder
+holds `accounts/`). Reports for single changes still go out; a routine Steam
+library check no longer counts as a change.
+
 Optional private `reward-actions.json` enables the owner's one-time upgrade and
 current-season exchange policy. It binds the account, owned Scion instance ID,
 pass path, store label and opening time. `upgradeScion` uses at most two fragments

@@ -221,7 +221,7 @@ def parse_quest_arp(html, day):
     rows.feed(html)
     entries = []
     for row in rows.rows:
-        match = re.search(r"\b(Game Prize|Daily Quests?)\s+([+-]?\d+)\s+(\d{4}-\d{2}-\d{2})\b", row)
+        match = re.search(r"\b(Game Prize|Complete Quest|Daily Quests?)\s+([+-]?\d+)\s+(\d{4}-\d{2}-\d{2})\b", row)
         if match and match[3] == day:
             entries.append({"type": match[1], "arp": int(match[2]), "date": match[3]})
     return entries
