@@ -19,7 +19,14 @@
 // the stored G2G token as it is and never refreshes it, never marks a channel
 // read, and masks passwords before a transcript reaches this report.
 //
-// Usage:  node scripts/complaint-sweep.js [--out DIR] [--window-hours N] [--quiet]
+// GGSel note (2026-12-13): buyer and Support chats are read through
+// utils/ggselInbox (GGSel seller API v2, two GETs, never marks a chat read).
+// GGSel refunds a buyer itself when a chat waits ~12 h + 3 h, so with --alert a
+// waiting GGSel buyer is also pushed to the owner's Telegram (TG_CHAT_IDS):
+// once when first seen and once more at 8 h. Telegram is the owner's own
+// channel, not a marketplace, so the read-only rule above still holds.
+//
+// Usage:  node scripts/complaint-sweep.js [--out DIR] [--window-hours N] [--quiet] [--alert]
 require("dotenv").config();
 
 const fs = require("fs");
@@ -34,6 +41,7 @@ const arg = (name, def) => {
 const OUT_DIR = path.resolve(arg("out", path.join(__dirname, "..", "support-sweeps")));
 const WINDOW_H = Number(arg("window-hours", 24)) || 24;
 const QUIET = argv.includes("--quiet");
+const ALERT = argv.includes("--alert");
 const SINCE = new Date(Date.now() - WINDOW_H * 3600e3);
 
 const started = Date.now();
@@ -366,6 +374,71 @@ async function sweepG2g(mp) {
   note("g2g.orders", "gap", "order and dispute states are not read here — the G2G fulfiller alerts on stuck orders itself");
 }
 
+// --- 2c. GGSel buyer + Support chat -----------------------------------------
+// utils/ggselInbox (read-only, see the note at the top). A buyer who spoke last
+// is waiting on us, and GGSel's clock is short: Support steps in after ~12 h and
+// refunds the order 3 h later. Until 2026-12-13 this was a blind spot; three
+// orders were refunded by GGSel that way (09-22, 09-23, 12-10).
+async function sweepGgsel(mp) {
+  if (!(mp.keyStatus().ggsel || {}).configured && !process.env.GGSEL_CHAT_API_KEY) {
+    return note("ggsel.chat", "skipped", "no credential");
+  }
+  const inbox = require("../utils/ggselInbox");
+  let res;
+  try {
+    res = await inbox.readGgselInbox();
+  } catch (e) {
+    return note("ggsel.chat", "error", e.message);
+  }
+  if (res.status !== "ok") return note("ggsel.chat", res.status, res.detail);
+  let waiting = 0;
+  let late = 0;
+  for (const c of res.chats) {
+    const it = inbox.chatItem(c);
+    if (!it) continue;
+    waiting++;
+    if (it.meta.pastReplyWindow) late++;
+    add(it);
+  }
+  let support = 0;
+  for (const s of res.system) {
+    const it = inbox.systemItem(s);
+    if (!it) continue;
+    support++;
+    add(it);
+  }
+  note(
+    "ggsel.chat",
+    "ok",
+    res.detail + ", " + waiting + " buyer(s) waiting" + (late ? " (" + late + " past 12 h)" : "") +
+      (support ? ", " + support + " Support message(s)" : "") + ", key: " + res.keySource,
+  );
+}
+
+// Push urgent GGSel items to the owner's Telegram, once each (plus one late
+// reminder for a waiting buyer). State lives next to seen.json so a manual run
+// and the hourly run never announce the same chat twice.
+async function alertGgsel() {
+  const inbox = require("../utils/ggselInbox");
+  const statePath = path.join(OUT_DIR, "ggsel-alerts.json");
+  let sent = {};
+  try {
+    sent = JSON.parse(fs.readFileSync(statePath, "utf8"));
+  } catch {}
+  const plan = inbox.planAlerts(items, sent);
+  const text = inbox.alertText(plan.lines);
+  if (text) {
+    try {
+      await require("../utils/telegram").sendTelegram(text);
+    } catch (e) {
+      note("ggsel.alert", "error", e.message);
+      return; // keep the old state so the next run tries again
+    }
+  }
+  fs.writeFileSync(statePath, JSON.stringify(plan.sent, null, 1));
+  note("ggsel.alert", "ok", plan.lines.length + " line(s) sent");
+}
+
 // --- 3. Own storefront chat + catalog inquiries ----------------------------
 async function sweepOwnSurfaces() {
   try {
@@ -511,7 +584,7 @@ function noteBlindSpots(mp) {
   const blind = {
     gameflip: "no order/chat reader in utils/marketplaces.js — buyer messages and disputes invisible",
     digiseller: "no dispute/message API wired — Digiseller claims invisible",
-    ggsel: "no message API wired",
+    // ggsel: buyer + Support chat is read by sweepGgsel (2026-12-13).
     // g2g: buyer chat is read by sweepG2g (2026-10-01).
     zeusx: "no order/chat reader wired",
   };
@@ -531,7 +604,9 @@ function noteBlindSpots(mp) {
   await sweepPlayerAuctions(mp);
   await sweepEldorado(mp);
   await sweepG2g(mp);
+  await sweepGgsel(mp);
   noteBlindSpots(mp);
+  if (ALERT) await alertGgsel();
 
   // Dedupe against previous sweeps so the digest can show only what is NEW.
   const statePath = path.join(OUT_DIR, "seen.json");
