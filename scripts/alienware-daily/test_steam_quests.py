@@ -188,6 +188,16 @@ class SteamTests(unittest.TestCase):
         self.assertEqual(self.bridge.calls[-1]['kind'],'play')
         self.assertEqual(self.bridge.calls[-1]['minutes'],41)
 
+    def test_failed_inventory_uses_a_new_retry_key_and_stops_after_three(self):
+        self.bridge.status['inventoryAt']=None
+        self.planner.run(CONTROL)
+        for number in range(3):
+            self.bridge.status.update(phase='failed',result={})
+            self.planner.run(CONTROL)
+        self.assertEqual(len(self.bridge.calls),3)
+        self.assertEqual(len({c['key'] for c in self.bridge.calls}),3)
+        self.assertEqual(self.planner.state['inventoryFailures'],3)
+
     def test_active_commands_check_soon_without_changing_idle_schedule(self):
         scheduled=NOW+timedelta(minutes=30)
         self.assertEqual(sq.next_check({'status':'checked','phase':'queued'},scheduled,NOW),NOW+timedelta(minutes=2))

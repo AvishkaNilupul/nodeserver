@@ -293,7 +293,10 @@ class SteamQuests:
                         record['recoveryApplied'] = delta if pending['kind'] == 'play' else 0
                         record['recoveryKind'] = pending['kind']
                     record['failedAttempts'] = record.get('failedAttempts', 0)+1
+            if pending['commandKind'] == 'inventory' and hit['phase'] == 'failed':
+                self.state['inventoryFailures'] = self.state.get('inventoryFailures', 0)+1
             if pending['commandKind'] == 'inventory' and hit['phase'] == 'completed':
+                self.state['inventoryFailures'] = 0
                 for record in self.state['campaigns'].values():
                     if 'recoveryBefore' not in record:
                         continue
@@ -378,7 +381,7 @@ class SteamQuests:
         snapshot = worker.parse_account(self.get('/control-center'), self.account)
         since = (self.now.date()-timedelta(days=1)).isoformat()
         until = (self.now.date()+timedelta(days=1)).isoformat()
-        html = worker.request_html(self.opener, '/account/arp-log?' + urlencode({'from': since, 'to': until, 'max': 100}))
+        html = self.get('/account/arp-log?' + urlencode({'from': since, 'to': until, 'max': 100}))
         logs = worker.LogRows()
         logs.feed(html)
         license_request = None
@@ -478,7 +481,9 @@ class SteamQuests:
         if not busy:
             stamp = self.now.strftime('%Y%m%d%H')
             if self.state.get('requireInventory') or not status.get('inventoryAt') or (self.now-datetime.fromisoformat(str(status['inventoryAt']).replace('Z', '+00:00'))).total_seconds() > 21600:
-                self.command('inventory', sorted({s['appId'] for s in sources if s['appId']}), 'recovery:' + self.state['requireInventory'] if self.state.get('requireInventory') else 'inventory:' + stamp)
+                if self.state.get('inventoryFailures', 0) < 3:
+                    key = 'recovery:' + self.state['requireInventory'] if self.state.get('requireInventory') else 'inventory:' + stamp
+                    self.command('inventory', sorted({s['appId'] for s in sources if s['appId']}), key + ':r' + str(self.state.get('inventoryFailures', 0)))
             elif license_request:
                 app, identity = license_request
                 self.command('license', [app], 'license:' + str(app) + ':' + self.now.strftime('%Y%m%d'), [identity])

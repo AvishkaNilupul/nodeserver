@@ -1,6 +1,9 @@
-# Alienware Steam earning automation
+# ADR: Alienware Steam earning automation
 
-Status: implementation in progress, 2026-12-23.
+**Status:** Accepted and deployed, 2026-12-23.
+**Decider:** Owner; both personal accounts and replacement of the old REX link were explicitly approved.
+
+## Context
 
 The owner requested the proven Steam-hour method for both existing Alienware
 accounts, automatic discovery/enrollment of eligible games, and maximum available
@@ -22,6 +25,17 @@ access and conflicting boosts. The old sales booster must acknowledge logout
 before a binding is enabled. Account holds are not released by normal completion.
 REX already has another Steam link; replacement was explicitly approved by the owner on 2026-12-23.
 
+## Options considered
+
+| Runtime | Assessment |
+| --- | --- |
+| Existing farm plus private API | Selected. Reuses the tested Steam client, established tunnel and server custody records. |
+| Phone runs Steam clients too | Adds a second long-running runtime and credentials to the phone; keeps no benefit over the existing farm. |
+| Mac worker | Adds a Mac availability dependency to unattended earning. |
+
+The phone retains native enrollment and credit checks. The farm runs bounded
+sessions. Server leases join the two without waiting inside the daily visit.
+
 ## Contract
 
 - Discover weekly quests and community events from authenticated native pages.
@@ -32,6 +46,8 @@ REX already has another Steam link; replacement was explicitly approved by the o
   fixed-game quests. Run eligible games together when Steam accepts them.
 - Sessions use real elapsed time, close to settle minutes, and have hard bounds.
   Never replay a completed command after a process restart or API timeout.
+  Interrupted play requires a fresh inventory; only newly recorded minutes are
+  recovered. Failed inventories have three bounded attempts.
 - A worker loses access before a replacement lease can become eligible. Missing
   assignments, changed custody or a competing Steam login stop play promptly.
 - Steam minutes and ARP are separate evidence. ARP needs native quest completion
@@ -39,9 +55,18 @@ REX already has another Steam link; replacement was explicitly approved by the o
   the verified first test exceeded the site's stated one-hour update window.
 - Preserve the existing phone login/Twitch/pass scheduler. Steam operations are
   short planning/checking phases; they do not block while a game runs remotely.
+  Capped accounts check queued/connecting/settling work in two minutes and
+  playing sessions in ten minutes; idle opportunity checks stay at thirty.
 - Dashboard and Telegram show account-specific state, actual credit, playtime,
   pending games and blockers. Credentials stay encrypted/server-only. No refresh
   tokens, cookies, passwords or buyer details enter snapshots or logs.
+
+## Consequences
+
+Steam licenses can exist without appearing in the public playtime response.
+Ownership comes from the current license cache; Steam minute deltas and native
+ARP remain separate evidence. A brief API transport failure retries the same
+payload once. Custody and lease failures revoke play.
 
 ## Validation and rollout
 

@@ -2,26 +2,32 @@
 const { randomUUID } = require('node:crypto');
 const { setTimeout: delay } = require('node:timers/promises');
 
-function createApi({ base=process.env.BOOST_API_URL, token=process.env.STEAM_BOOST_WORKER_TOKEN, fetchImpl=fetch }={}) {
+function createApi({ base=process.env.BOOST_API_URL, token=process.env.STEAM_BOOST_WORKER_TOKEN, fetchImpl=fetch, sleep=ms=>delay(ms) }={}) {
   const url = new URL('alienware/', base || 'http://127.0.0.1:18130/boost-worker/v1/');
   if (url.protocol !== 'http:' || !['127.0.0.1','localhost'].includes(url.hostname) || url.username || url.password)
     throw Error('Worker API must use the loopback SSH tunnel');
   if (!token || token.length < 32) throw Error('Worker token missing');
   return async (path, body) => {
-    const response = await fetchImpl(new URL(path, url), { method:body === undefined?'GET':'POST', redirect:'error',
-      headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},
-      body:body === undefined?undefined:JSON.stringify(body), signal:AbortSignal.timeout(25000) });
-    const data = await response.json();
-    if (!response.ok || !data.ok) {
-      const reasons={'Invalid Steam result':'invalid_result','Invalid Steam worker status':'invalid_status',
-        'Steam worker lease expired':'lease_expired','Stale Steam command':'stale_command',
-        'Steam personal hold is not valid':'hold_invalid','Steam command changed before report':'command_changed',
-        'Steam account has another owner or active reservation':'custody_conflict'};
-      throw Object.assign(Error('worker_api_refused'),{status:response.status,reason:reasons[data.message]||'unknown'});
+    for(let attempt=0;attempt<2;attempt++){
+      try{
+      const response = await fetchImpl(new URL(path, url), { method:body === undefined?'GET':'POST', redirect:'error',
+        headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},
+        body:body === undefined?undefined:JSON.stringify(body), signal:AbortSignal.timeout(25000) });
+      const data = await response.json();
+      if (!response.ok || !data.ok) {
+        const reasons={'Invalid Steam result':'invalid_result','Invalid Steam worker status':'invalid_status',
+          'Steam worker lease expired':'lease_expired','Stale Steam command':'stale_command',
+          'Steam personal hold is not valid':'hold_invalid','Steam command changed before report':'command_changed',
+          'Steam account has another owner or active reservation':'custody_conflict'};
+        throw Object.assign(Error('worker_api_refused'),{status:response.status,reason:reasons[data.message]||'unknown'});
+      }
+      return data;
+      }catch(e){if(e.status||attempt)throw e;await sleep(1000);}
     }
-    return data;
   };
 }
+function errorCode(e){return [e.name,e.code,e.cause?.code,(e.stack||'').match(/alienware-worker\.cjs:\d+:\d+/)?.[0]].filter(v=>typeof v==='string'&&/^[\w.:-]{1,70}$/.test(v)).join('_');}
+
 const invoke = (object, method, ...args) => new Promise((resolve, reject) => {
   object[method](...args, (err, ...value) => err ? reject(err) : resolve(value));
 });
@@ -44,7 +50,8 @@ class Session {
     const rows=new Map(data.apps.map(a=>[a.appid,{appId:a.appid,name:String(a.name||a.appid).slice(0,160),
       minutes:Math.max(0,Math.floor(a.playtime_forever||0)),
       licensed:this.client.ownsApp(a.appid,{excludeShared:true,excludeExpiring:true})}]));
-    for(const id of this.assignment.command.apps) if(!rows.has(id)) rows.set(id,{appId:id,name:String(id),minutes:0,
+    const owned=this.client.getOwnedApps({excludeShared:true,excludeExpiring:true});
+    for(const id of [...owned,...this.assignment.command.apps]) if(!rows.has(id)) rows.set(id,{appId:id,name:String(id),minutes:0,
       licensed:this.client.ownsApp(id,{excludeShared:true,excludeExpiring:true})});
     return [...rows.values()].slice(0,1000);
   }
@@ -177,11 +184,11 @@ class Worker {
       if(this.retired.has(a.gen+':'+a.command.id)||this.sessions.has(a.account)||(a.workerId&&a.workerId!==this.workerId&&new Date(a.leaseUntil)>this.now()))continue;
       const s=this.makeSession({assignment:a,api:this.api,workerId:this.workerId,now:this.now,log:this.log});
       this.sessions.set(a.account,s);this.lastLogin=this.now();
-      try{await s.start();}catch(e){this.log(a.account,'start_error_'+(Number.isInteger(e.status)?e.status:'local')+'_'+(e.reason||'unknown'));await s.finish('failed','worker_interrupted',{report:!!s.claimed});if(s.claimed)this.retire(a.gen+':'+a.command.id);this.sessions.delete(a.account);}
+      try{await s.start();}catch(e){this.log(a.account,'start_error_'+(Number.isInteger(e.status)?e.status:'local')+'_'+(e.reason||errorCode(e)||'unknown'));await s.finish('failed','worker_interrupted',{report:!!s.claimed});if(s.claimed)this.retire(a.gen+':'+a.command.id);this.sessions.delete(a.account);}
       break;
     }
     for(const s of this.sessions.values()){
-      try{await s.tick();}catch(e){this.log(s.assignment.account,'report_error_'+(Number.isInteger(e.status)?e.status:'transport')+'_'+(e.reason||'unknown'));await s.finish('failed','lease_lost',{report:false});}
+      try{await s.tick();}catch(e){this.log(s.assignment.account,'report_error_'+(Number.isInteger(e.status)?e.status:'transport')+'_'+(e.reason||errorCode(e)||'unknown'));await s.finish('failed','lease_lost',{report:false});}
     }
   }
   async stopSessions(reason='worker_interrupted'){

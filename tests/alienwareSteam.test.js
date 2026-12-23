@@ -83,3 +83,9 @@ test('expired worker leases become failed assignments without replay',async()=>{
  const status=await service.phoneStatus('OwnerOne');assert.equal(status.phase,'failed');
  assert.equal(status.lastError,'worker_interrupted');
 });
+
+test('initial connecting heartbeat accepts an empty result before Steam login',async()=>{
+ const lease=await claim();
+ const response=await service.report({...worker,commandId:lease.command.id,phase:'connecting',result:{}});
+ assert.equal(response.phase,'connecting');
+});

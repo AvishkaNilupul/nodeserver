@@ -10,7 +10,7 @@ function fixture({licensed=true}={}){
  class Client extends EventEmitter{
   constructor(){super();this.steamID={getSteamID64:()=>assignment.steamID};this.minutes=100;this.loggedOff=false;this.played=[];}
   logOn(){queueMicrotask(()=>{this.emit('loggedOn');this.emit('ownershipCached');});}
-  setPersona(){} ownsApp(){return licensed;}
+  setPersona(){} ownsApp(){return licensed;} getOwnedApps(){return licensed?[730]:[];}
   getUserOwnedApps(_id,_opts,cb){cb(null,{apps:[{appid:730,name:'Fixture',playtime_forever:this.minutes}]});}
   gamesPlayed(apps){this.played.push(apps);if(!apps.length&&this.played.some(a=>a.length))this.minutes=161;}
   logOff(){this.loggedOff=true;}
@@ -83,4 +83,27 @@ test('an interrupted local session cannot restart the same command after API rec
  }});
  await w.cycle();s.done=true;time+=30000;await w.cycle();time+=30000;await w.cycle();
  assert.equal(starts,1);assert.equal(w.sessions.size,0);
+});
+
+test('private API retries a transient transport failure without changing the command body',async()=>{
+ let calls=0;const seen=[];
+ const api=createApi({token:'x'.repeat(40),sleep:async()=>{},fetchImpl:async(_url,opts)=>{
+  calls++;seen.push(opts.body);if(calls===1)throw TypeError('fixture transport error');return{ok:true,status:200,json:async()=>({ok:true})};}});
+ await api('report',{account:'Owner',phase:'connecting'});
+ assert.equal(calls,2);assert.equal(seen[0],seen[1]);
+});
+
+test('inventory keeps licensed games even when public playtime omits them',async()=>{
+ const f=fixture();f.c.getOwnedApps=()=>[730,714010];await f.session.start();
+ await until(()=>f.session.phase==='playing');
+ assert.equal(f.session.games.find(g=>g.appId===714010).licensed,true);
+ await f.session.finish('failed','worker_interrupted');
+});
+
+test('cached ownership before verified Steam login cannot start play',async()=>{
+ const f=fixture();let calls=0;const original=f.c.getUserOwnedApps.bind(f.c);
+ f.c.getUserOwnedApps=(...args)=>{calls++;original(...args);};
+ f.c.logOn=()=>queueMicrotask(()=>{f.c.emit('ownershipCached');f.c.emit('loggedOn');f.c.emit('ownershipCached');});
+ await f.session.start();await until(()=>f.session.phase==='playing');assert.equal(calls,1);
+ await f.session.finish('failed','worker_interrupted');
 });
