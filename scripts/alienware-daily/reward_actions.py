@@ -1,5 +1,6 @@
 """Owner-approved Scion upgrade and current-season token redemption."""
 import json
+import os
 import re
 from datetime import datetime, timezone
 from html.parser import HTMLParser
@@ -102,12 +103,17 @@ class Store(HTMLParser):
             self.tokens = int(data.strip())
 
 
+def may_spend():
+    """A fail-safe device may hold an older spending journal, so it never spends."""
+    return os.environ.get('ALIENWARE_SPEND') != '0'
+
+
 def run(directory, opener, account, *, now=None):
     # Import lazily because the daily worker calls this module while running.
     import worker
     now = now or datetime.now(UTC)
     config_path = directory / 'reward-actions.json'
-    if not config_path.exists():
+    if not config_path.exists() or not may_spend():
         return {'status': 'disabled'}
     config = json.loads(config_path.read_text())
     if config.get('account') != account:
@@ -302,7 +308,7 @@ def run(directory, opener, account, *, now=None):
 def next_check(directory, default, now):
     """Wake at the opening time as well as on the normal daily schedule."""
     path = directory / 'reward-actions.json'
-    if not path.exists():
+    if not path.exists() or not may_spend():
         return default
     try:
         config = json.loads(path.read_text())

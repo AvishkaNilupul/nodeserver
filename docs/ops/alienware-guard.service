@@ -1,0 +1,20 @@
+# Runs on the Pi. Starts nothing by itself: it waits for the server's permission.
+# Replace USER. On the phone the same guard runs under PM2 instead.
+[Unit]
+Description=Alienware jobs (only with permission from the server)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+User=USER
+WorkingDirectory=/home/USER/alienware-daily
+ExecStart=/home/USER/alienware-daily/.venv/bin/python guard.py run
+Restart=always
+RestartSec=10
+TimeoutStopSec=45
+UMask=0077
+MemoryMax=1500M
+
+[Install]
+WantedBy=multi-user.target

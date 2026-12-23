@@ -21,9 +21,17 @@ class VisitError(Exception):
     pass
 
 
+class RegionRedirect(VisitError):
+    """The site offered its regional address (eu., ...) and set its region cookie."""
+
+
 class SameOriginRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        if urlsplit(urljoin(req.full_url, newurl))[:2] != urlsplit(ORIGIN)[:2]:
+        old, new = urlsplit(req.full_url), urlsplit(urljoin(req.full_url, newurl))
+        if new[:2] != urlsplit(ORIGIN)[:2]:
+            if (new.scheme == "https" and re.fullmatch(r"[a-z]{2,4}\.alienwarearena\.com", new.netloc)
+                    and new.path == old.path):
+                raise RegionRedirect("unexpected_redirect")
             raise VisitError("unexpected_redirect")
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
@@ -317,6 +325,15 @@ def complete_simple_quests(opener, html, account):
 
 
 def request_html(opener, path):
+    try:
+        return read_html(opener, path)
+    except RegionRedirect:
+        # Outside some countries the first request of a week only sets the region
+        # cookie. The sign-in lives on the main address, so ask there once more.
+        return read_html(opener, path)
+
+
+def read_html(opener, path):
     with opener.open(Request(ORIGIN + path, headers={"User-Agent": "AlienwareDailyVisit/1.0"}), timeout=25) as response:
         if response.status != 200:
             raise VisitError("http_error")

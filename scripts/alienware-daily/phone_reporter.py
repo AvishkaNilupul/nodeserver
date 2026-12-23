@@ -14,18 +14,20 @@ from datetime import datetime, timezone
 from worker import private_json
 
 HOUR = 3600
+# The guard sets this; the same code runs on the main device and the fail-safe.
+DEVICE = os.environ.get("ALIENWARE_DEVICE", "phone")
 ATTENTION = {
     "session_expired_or_challenge": "Alienware login expired or requires verification. Refresh this account's cookies.",
     "session_cookie_missing": "Alienware session cookie is missing. Restore this account's cookies.",
     "twitch_session_expired_or_rejected": "Twitch rejected its saved session. Refresh this account's Twitch session.",
     "tracker_permission_required": "Arena Rewards Tracker needs its Twitch user-ID sharing permission restored.",
     "wrong_twitch_identity": "The saved Twitch session belongs to a different account. Check its configuration.",
-    "twitch_no_credit": "Video played for 15 minutes without new Twitch ARP below the cap. Playback stopped; the phone will retry.",
-    "playback_progress_stale": "The phone's playback progress stopped updating for 10 minutes. Check the worker and network.",
+    "twitch_no_credit": f"Video played for 15 minutes without new Twitch ARP below the cap. Playback stopped; the {DEVICE} will retry.",
+    "playback_progress_stale": f"The {DEVICE}'s playback progress stopped updating for 10 minutes. Check the worker and network.",
     "bonus_action_unverified": "A birthday claim or free pass enrollment needs verification. Check its reported status; no dates or access settings were changed.",
-    "worker_phase_stalled": "The phone worker stopped progressing through its current step. Check the process and network.",
+    "worker_phase_stalled": f"The {DEVICE} worker stopped progressing through its current step. Check the process and network.",
     "reward_spend_unverified": "An upgrade or token exchange has an uncertain result. Its spend is paused to prevent duplicates.",
-    "reward_action_unavailable": "The reward action could not be checked. The phone will retry; its saved spend journal is preserved.",
+    "reward_action_unavailable": f"The reward action could not be checked. The {DEVICE} will retry; its saved spend journal is preserved.",
     "twitch_counter_unavailable": "The Twitch ARP counter is unavailable. Credit cannot be verified.",
 }
 
@@ -71,7 +73,7 @@ def report(snapshot, recovered=False):
     quests = snapshot.get("dailyQuests", [])
     pending = [q for q in quests if q.get("status") not in ("already_complete", "completed_verified")]
     lines = [
-        f"Alienware ARP {'recovered' if recovered else 'phone report'} — {snapshot['account']}",
+        f"Alienware ARP {'recovered' if recovered else DEVICE + ' report'} — {snapshot['account']}",
         f"Redeemable: {snapshot['redeemableArp']} ARP ({change(snapshot.get('balanceChange'))} since previous check)",
         f"Lifetime: {snapshot['lifetimeArp']}; earned since tracking: {change(snapshot.get('earnedSinceTracking'))}",
         f"Login ARP recorded today: {snapshot.get('dailyLoginArp', 0)}; quest/game ARP: {snapshot.get('dailyQuestArp', 0)}",
@@ -117,19 +119,19 @@ def report(snapshot, recovered=False):
     available = [item for item in opportunities.get('items', [])
                  if item.get('kind') != 'daily' and item.get('status') not in ('complete', 'automatic', 'scheduled')]
     if opportunities.get('status') == 'unavailable':
-        lines.append('Earning opportunities could not be checked; the phone will recheck.')
+        lines.append(f'Earning opportunities could not be checked; the {DEVICE} will recheck.')
     if available:
         lines.append('Other earning opportunities: ' + '; '.join(
             item['title'] + ' (' + item.get('status', 'check').replace('_', ' ') + ')'
             for item in available[:6]))
-    for field, label in (("timeOnSite", "Site time"), ("twitchPlayback", "Phone Twitch playback")):
+    for field, label in (("timeOnSite", "Site time"), ("twitchPlayback", f"{DEVICE[0].upper() + DEVICE[1:]} Twitch playback")):
         source = snapshot.get(field, {})
         if source.get("status") in ("failed", "request_failed", "heartbeat_rejected", "no_live_channels", "budget_reached", "earning_stalled"):
-            lines.append(f"{label}: {source['status']} — phone will retry if the daily cap is incomplete.")
+            lines.append(f"{label}: {source['status']} — {DEVICE} will retry if the daily cap is incomplete.")
             if source.get("error") in ATTENTION:
                 lines.append(ATTENTION[source["error"]])
-    lines.extend([f"Checked: {snapshot['checkedAt']}", f"Next phone visit: {snapshot['nextAttemptAt']}",
-                  "Alienware checks and Telegram reports run on the phone; Steam sessions run on the server."])
+    lines.extend([f"Checked: {snapshot['checkedAt']}", f"Next {DEVICE} visit: {snapshot['nextAttemptAt']}",
+                  f"Alienware checks and Telegram reports run on the {DEVICE}; Steam sessions run on the server."])
     return "\n".join(lines)[:4000]
 
 
@@ -213,7 +215,7 @@ def tick(state, snapshot, account, send, *, now=None, playback=None):
         failure = "missing_or_invalid_worker_state"
     if failure:
         if not state.get("failureAlerted") or state.get("failureCode") != failure or now - state.get("lastFailureSent", 0) >= 6 * HOUR:
-            detail = ATTENTION.get(failure, "The phone will retry. Interactive sign-in may be needed.")
+            detail = ATTENTION.get(failure, f"The {DEVICE} will retry. Interactive sign-in may be needed.")
             converted = snapshot.get("rewardActions", {}).get("store", {}).get("totalArpConverted", 0)
             if converted:
                 detail += f"\nVerified token conversions so far: {converted} ARP."
@@ -268,7 +270,7 @@ def main():
                 sync = server_sync.publish(directory, args.account)
                 if sync.get("status") == "unavailable" and sync.get("failureCount", 0) >= 3:
                     if not state.get("serverSyncAlerted"):
-                        if send_telegram(config, f"Alienware dashboard sync needs attention — {args.account}\nThe phone is running but could not update the server page. It will retry."):
+                        if send_telegram(config, f"Alienware dashboard sync needs attention — {args.account}\nThe {DEVICE} is running but could not update the server page. It will retry."):
                             state["serverSyncAlerted"] = True
                 elif sync.get("status") in ("synced", "heartbeat") and state.get("serverSyncAlerted"):
                     if send_telegram(config, f"Alienware dashboard sync recovered — {args.account}"):

@@ -1,0 +1,19 @@
+# Runs on the server. Keeps Alienware on the main device, or on the fail-safe.
+# Private settings (hosts, key paths): /var/lib/alienware-failover/config.json
+[Unit]
+Description=Alienware main device and fail-safe
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+WorkingDirectory=/var/www/redeemer/nodeserver
+StateDirectory=alienware-failover
+StateDirectoryMode=0700
+ExecStart=/usr/bin/env node scripts/alienware-failover.js
+Restart=always
+RestartSec=10
+MemoryMax=200M
+
+[Install]
+WantedBy=multi-user.target

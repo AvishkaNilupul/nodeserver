@@ -241,5 +241,51 @@ class WorkerTests(unittest.TestCase):
             self.assertEqual(delta.total_seconds(),3600)
 
 
+
+class RegionRedirectTest(unittest.TestCase):
+    """The Pi leaves through a country that the site sends to eu. first."""
+
+    def opener(self, location, always=False):
+        import email
+        import http.cookiejar
+        import io
+        from urllib.request import BaseHandler, HTTPCookieProcessor, build_opener
+        from urllib.response import addinfourl
+        seen = self.seen = []
+
+        class Site(BaseHandler):
+            handler_order = 100
+
+            def https_open(self, request):
+                seen.append((request.full_url, request.get_header("Cookie")))
+                bounced = always or "home_site" not in (request.get_header("Cookie") or "")
+                headers = (f"Location: {location}\nSet-Cookie: home_site=eu.alienwarearena.com; "
+                           "Domain=.alienwarearena.com; Path=/; Max-Age=604800\n\n") if bounced else "X: y\n\n"
+                answer = addinfourl(io.BytesIO(b"page"), email.message_from_string(headers), request.full_url, 302 if bounced else 200)
+                answer.msg = "answer"
+                return answer
+        self.jar = http.cookiejar.CookieJar()
+        return build_opener(Site(), worker.SameOriginRedirect(), HTTPCookieProcessor(self.jar))
+
+    def test_the_region_offer_is_answered_by_asking_again(self):
+        opener = self.opener("https://eu.alienwarearena.com/control-center")
+        self.assertEqual(worker.request_html(opener, "/control-center"), "page")
+        self.assertEqual([url for url, _ in self.seen], ["https://www.alienwarearena.com/control-center"] * 2)
+        worker.request_html(opener, "/control-center")
+        self.assertEqual(len(self.seen), 3)
+
+    def test_it_asks_only_once_more(self):
+        with self.assertRaisesRegex(worker.VisitError, "unexpected_redirect"):
+            worker.request_html(self.opener("https://eu.alienwarearena.com/control-center", always=True), "/control-center")
+        self.assertEqual(len(self.seen), 2)
+
+    def test_other_places_are_still_refused_at_once(self):
+        for place in ("https://eu.alienwarearena.com/login", "https://eu.alienwarearena.com.evil.example/control-center",
+                      "http://eu.alienwarearena.com/control-center", "https://example.com/control-center"):
+            with self.assertRaisesRegex(worker.VisitError, "unexpected_redirect"):
+                worker.request_html(self.opener(place), "/control-center")
+            self.assertEqual(len(self.seen), 1, place)
+
+
 if __name__ == "__main__":
     unittest.main()
