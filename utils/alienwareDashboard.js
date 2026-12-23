@@ -9,7 +9,7 @@ const SNAPSHOT_FIELDS = new Set([
   "status", "error", "loginId", "streakDay", "calendarDay", "calendarReward", "redeemableArp", "lifetimeArp",
   "timeOnSiteArp", "timeOnSiteCap", "twitchArp", "twitchMinutes", "twitchUnderCap", "twitchUpdatedAt",
   "dailyLoginArp", "dailyQuestArp", "earnedSinceTracking", "netBalanceChangeSinceTracking",
-  "battlePass", "rewardActions", "bonusActions", "dailyQuests", "twitchPlayback", "timeOnSite",
+  "battlePass", "rewardActions", "bonusActions", "dailyQuests", "twitchPlayback", "timeOnSite", "opportunities",
 ]);
 const NESTED_FIELDS = new Set([
   "status", "path", "tokens", "arpCredited", "claimed", "milestone", "title", "scion", "store", "opensAt",
@@ -19,6 +19,28 @@ const NESTED_FIELDS = new Set([
 ]);
 function fail(message, status = 400) { const error = new Error(message); error.status = status; throw error; }
 function text(value, limit) { if (typeof value !== "string" || value.length > limit) fail("Invalid text field"); return value; }
+const OPPORTUNITY_PATH = /^\/(?:quests\/\d+|steam\/quests\/[a-z0-9-]+|steam\/community-event\/[a-z0-9-]+|control-center\/battle-pass\/\d+|battle-store|member\/[\w-]+\/artifacts|ucf\/show\/\d+(?:\/[\w-]+)*)$/;
+function cleanOpportunities(value) {
+  if (!value || !["checked", "unavailable"].includes(value.status) || !Array.isArray(value.items) || value.items.length > 40) fail("Invalid opportunities");
+  const result = { status: value.status, items: [] };
+  if (value.checkedAt) {
+    if (!Number.isFinite(+new Date(value.checkedAt))) fail("Invalid opportunity timestamp");
+    result.checkedAt = new Date(value.checkedAt).toISOString();
+  } else if (value.status === "checked") fail("Missing opportunity timestamp");
+  const seen = new Set();
+  for (const item of value.items) {
+    if (!item || typeof item !== "object") fail("Invalid opportunity");
+    const id = text(item.id, 160), path = text(item.path, 300);
+    if (!/^[\w:-]+$/.test(id) || seen.has(id) || !OPPORTUNITY_PATH.test(path)) fail("Invalid opportunity identity or path");
+    if (!["daily", "steam", "steam_event", "battle_pass", "token_store"].includes(item.kind)) fail("Invalid opportunity kind");
+    if (!["complete", "ready", "needs_interaction", "requires_playtime", "in_progress", "check_eligibility", "automatic", "scheduled"].includes(item.status)) fail("Invalid opportunity status");
+    if (item.rewardArp !== null && (!Number.isInteger(item.rewardArp) || item.rewardArp < 0 || item.rewardArp > 10000)) fail("Invalid opportunity reward");
+    seen.add(id);
+    result.items.push({ id, path, kind: item.kind, status: item.status, title: text(item.title, 200),
+      note: text(item.note, 300), rewardArp: item.rewardArp });
+  }
+  return result;
+}
 function cleanNested(value, depth = 0) {
   if (depth > 5) fail("Status nesting too deep");
   if (value === null || typeof value === "boolean") return value;
@@ -59,7 +81,7 @@ function validatePayload(body, allowedAccounts, now = new Date()) {
   if (!body.snapshot || typeof body.snapshot !== "object" || Array.isArray(body.snapshot)) fail("Missing phone status");
   result.snapshot = {};
   for (const [key, value] of Object.entries(body.snapshot)) {
-    if (SNAPSHOT_FIELDS.has(key)) result.snapshot[key] = cleanNested(value);
+    if (SNAPSHOT_FIELDS.has(key)) result.snapshot[key] = key === "opportunities" ? cleanOpportunities(value) : cleanNested(value);
   }
   if (result.snapshot.account !== result.account) fail("Snapshot account mismatch");
   if (!Array.isArray(body.keys) || body.keys.length > 500) fail("Invalid key inventory");
@@ -77,7 +99,7 @@ function validatePayload(body, allowedAccounts, now = new Date()) {
 }
 function publicAccount(row) {
   const snapshot = {};
-  for (const [key, value] of Object.entries(row.snapshot || {})) if (SNAPSHOT_FIELDS.has(key)) snapshot[key] = cleanNested(value);
+  for (const [key, value] of Object.entries(row.snapshot || {})) if (SNAPSHOT_FIELDS.has(key)) snapshot[key] = key === "opportunities" ? cleanOpportunities(value) : cleanNested(value);
   return { account: row.account, email: secretBox.decrypt(row.emailEncrypted), twitchLogin: row.twitchLogin || "",
     phoneReportedAt: row.phoneReportedAt, lastHeartbeatAt: row.lastHeartbeatAt, snapshot,
     keys: (row.keys || []).map(k => ({ giveawayId: k.giveawayId, title: k.title, codeHint: k.codeHint,

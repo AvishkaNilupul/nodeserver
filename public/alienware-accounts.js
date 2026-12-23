@@ -17,12 +17,38 @@
     return body;
   }
   function detail(list, title, value) { list.append(el("dt", title), el("dd", value)); }
+  function earningOpportunities(snapshot) {
+    const data = snapshot.opportunities;
+    if (!data) return null;
+    if (data.status !== "checked") return el("p", "Earning opportunities could not be checked.", "quiet");
+    const pending = (data.items || []).filter(item => !["complete", "automatic", "scheduled"].includes(item.status));
+    const panel = el("details", undefined, "opportunity-panel");
+    panel.append(el("summary", pending.length + " earning opportunities to check"));
+    panel.append(el("small", "Checked " + date(data.checkedAt)));
+    const list = el("ul");
+    for (const item of pending) {
+      if (!/^\/(?:quests\/\d+|steam\/quests\/[a-z0-9-]+|steam\/community-event\/[a-z0-9-]+|ucf\/show\/\d+(?:\/[\w-]+)*)$/.test(item.path)) continue;
+      const row = el("li"), link = el("a", item.title);
+      link.href = "https://www.alienwarearena.com" + item.path;
+      link.target = "_blank"; link.rel = "noopener noreferrer";
+      const reward = typeof item.rewardArp === "number" ? item.rewardArp + " ARP if completed · " : "";
+      row.append(link, el("small", reward + label(item.status)), el("small", item.note));
+      list.append(row);
+    }
+    if (!pending.length) list.append(el("li", "No additional unfinished quests found."));
+    panel.append(list);
+    return panel;
+  }
   function renderAccounts() {
-    const container = $("accounts"); container.replaceChildren();
+    const container = $("accounts");
+    const expanded = new Set([...container.querySelectorAll(".account")]
+      .filter(card => card.querySelector(".opportunity-panel")?.open).map(card => card.dataset.account));
+    container.replaceChildren();
     for (const account of accounts) {
       const s = account.snapshot || {};
       const fresh = account.lastHeartbeatAt && Date.now() - +new Date(account.lastHeartbeatAt) < 15 * 60000;
       const card = el("article", undefined, "account"), head = el("div", undefined, "account-head"), title = el("div");
+      card.dataset.account = account.account;
       title.append(el("h3", account.account), el("div", account.email || "Email not synced yet", "email"));
       head.append(title, el("span", fresh ? (s.status === "running" ? "Running · " + label(s.phase) : "Phone connected") : "Sync is stale", "badge" + (fresh ? "" : " stale")));
       const body = el("div", undefined, "account-body"), balance = el("div", num(s.redeemableArp), "balance");
@@ -44,6 +70,11 @@
       detail(list, "Birthday gift", label(s.bonusActions?.birthday?.status));
       detail(list, "Next phone run", date(s.nextAttemptAt));
       body.append(stats, list);
+      const opportunities = earningOpportunities(s);
+      if (opportunities) {
+        if (opportunities.tagName === "DETAILS") opportunities.open = expanded.has(account.account);
+        body.append(opportunities);
+      }
       card.append(head, body, el("div", "Last successful Arena check: " + date(s.lastSuccessAt || s.checkedAt), "account-foot"));
       container.append(card);
     }
