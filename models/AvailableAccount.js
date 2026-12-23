@@ -62,6 +62,11 @@ const availableAccountSchema = new mongoose.Schema(
             // "held" is written by utils/poolStock.holdForStock when a pool
             // check finds farmed-but-unclaimed drops on an available account.
             // It MUST be listed here for the same reason as "spent" above.
+            // "cycle_closed" is written by utils/noclaimLedgerCycle when a
+            // recycle closes a no-claim sale cycle. Missing until 2026-12-17:
+            // the first automatic run left 59 accounts the pool checker could
+            // not save. tests/poolUsageEventEnum.test.js keeps this list in
+            // step with every event the code records.
             enum: [
               "claimed",
               "released",
@@ -72,6 +77,7 @@ const availableAccountSchema = new mongoose.Schema(
               "spent",
               "deleted",
               "held",
+              "cycle_closed",
             ],
           },
           game: { type: String, default: "" },
