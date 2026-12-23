@@ -38,6 +38,8 @@ const { isRealSale } = req("./utils/marketClaimTags");
 const { releaseSetForAccounts } = req("./utils/dropReservation");
 const DIR = process.argv[2];
 const APPLY = process.argv.includes("--apply");
+// --limit N: trial run, clears N products and releases nothing.
+const LIMIT = process.argv.includes("--limit") ? Number(process.argv[process.argv.indexOf("--limit") + 1]) : 0;
 const TAG = "digiseller";
 const PACE_MS = 2100; // Digiseller trips "seller-limit" near 60 calls a minute
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -45,15 +47,26 @@ const log = (...a) => console.log(new Date().toISOString().slice(11, 19), ...a);
 const split = (v) => String(v || "").split(",").map((x) => x.trim()).filter(Boolean);
 
 async function goodsList() {
+  // Digiseller shuffles products with equal sales between pages, so one read
+  // repeats some and misses others (seen 2026-12-23: 415-497 unique of 581).
+  // Merge reads until the unique count reaches the row count.
   const goods = new Map();
+  let rows = 0;
   const id = axios.interceptors.response.use((r) => {
-    if (r.data && Array.isArray(r.data.rows)) for (const g of r.data.rows) goods.set(String(g.id_goods), g);
+    if (r.data && Array.isArray(r.data.rows)) for (const g of r.data.rows) { rows++; goods.set(String(g.id_goods), g); }
     return r;
   });
-  const v = await mp.digisellerProductVisible("0");
-  axios.interceptors.response.eject(id);
-  if (v === null || !goods.size) throw new Error("could not read the Plati goods list");
-  return goods;
+  try {
+    for (let i = 0; i < 8; i++) {
+      rows = 0;
+      const v = await mp.digisellerProductVisible("0");
+      if (v !== null && rows && goods.size >= rows) return goods;
+      await wait(6000);
+    }
+  } finally {
+    axios.interceptors.response.eject(id);
+  }
+  throw new Error("could not read the whole Plati goods list");
 }
 
 (async () => {
@@ -63,10 +76,16 @@ async function goodsList() {
   const db = mongoose.connection.db;
   const C = (n) => db.collection(n);
   const O = (x) => new mongoose.Types.ObjectId(x);
+  // A product that once gave back fewer units than it held is never proof of
+  // anything again, even though it reads as empty on the next run.
+  const notFull = new Set();
+  for (const f of fs.readdirSync(DIR).filter((x) => /^cleared_.*\.log$/.test(x)))
+    for (const l of fs.readFileSync(path.join(DIR, f), "utf8").split("\n")) if (/NOT FULL/.test(l)) notFull.add(l.split(" ")[0]);
   const goods = await goodsList();
   const stock = (g) => Number(g.num_in_stock) || 0;
   if ([...goods.values()].some((g) => Number(g.visible) > 0)) throw new Error("a Plati product is on sale — stop");
-  const todo = [...goods.keys()].filter((id) => stock(goods.get(id)) > 0 && !hold[id]);
+  let todo = [...goods.keys()].filter((id) => stock(goods.get(id)) > 0 && !hold[id]);
+  if (LIMIT) todo = todo.slice(0, LIMIT);
   const kept = [...goods.keys()].filter((id) => stock(goods.get(id)) > 0 && hold[id]);
   log(`${APPLY ? "APPLY" : "DRY RUN"}: ${goods.size} products, none on sale; clear ${todo.length} (${todo.reduce((n, id) => n + stock(goods.get(id)), 0)} units); keep ${kept.length} (${kept.reduce((n, id) => n + stock(goods.get(id)), 0)} units)`);
 
@@ -101,6 +120,7 @@ async function goodsList() {
       if (!rs.length) h = "set has no Plati row";
       else if (rs.some((r) => !goods.has(String(r.externalId)))) h = "product no longer on Plati";
       else if (rs.some((r) => Number(goods.get(String(r.externalId)).cnt_sell) > 0)) h = "a product of this set had a sale";
+      else if (rs.some((r) => notFull.has(String(r.externalId)))) h = "product gave back fewer units than it held";
       else if (rs.some((r) => stock(goods.get(String(r.externalId))) > 0 && !cleared.has(String(r.externalId)))) h = "product not cleared in full";
       else if (rs.some((r) => (r.units || []).some((u) => String(u.accountId) === a && u.deliveredAt))) h = "unit marked delivered";
       else if (!acc.has(a)) h = "account row missing";
@@ -136,17 +156,19 @@ async function goodsList() {
         break;
       } catch (e) {
         const why = String((e && e.message) || e).replace(/token=[^&\s]+/g, "token=…").slice(0, 200);
-        if (attempt < 4 && /seller-limit|requests per minute/i.test(why)) { await wait(65000); continue; }
+        if (attempt < 4 && /seller-limit|requests per minute|\b429\b|too many/i.test(why)) { await wait(65000); continue; }
         failures.push({ id, why });
         streak++;
         break;
       }
     }
+    if (!cleared.has(id)) notFull.add(id);
     fs.appendFileSync(path.join(DIR, `cleared_${ts}.log`), `${id} want ${want} ${cleared.has(id) ? "ok" : "NOT FULL"}\n`);
     if (streak >= 5) { log("STOP: 5 failures in a row"); break; }
     if ((i + 1) % 25 === 0) log(`${i + 1}/${todo.length} products, ${units} units removed, ${failures.length} not full`);
     await wait(PACE_MS);
   }
+  if (LIMIT) { log("TRIAL DONE", JSON.stringify({ products: cleared.size, units, failures })); return mongoose.disconnect(); }
   // Re-plan from fresh data: sales or listings may have moved meanwhile.
   const now = await plan(cleared);
   const sets = new Map();
