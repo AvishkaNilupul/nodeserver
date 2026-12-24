@@ -8,7 +8,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const { normalizeCampaign } = require("../utils/soop/normalize");
 const { signOf, takes, rankOf } = require("../utils/soop/gameIdentity");
-const { createDropAlert, message } = require("../utils/soop/dropAlert");
+const { createDropAlert, message, eventMessage } = require("../utils/soop/dropAlert");
 const { runSession } = require("../utils/soopWorker");
 const farmBots = require("../utils/soop/farmBots");
 
@@ -123,7 +123,7 @@ test("a session picks the renamed event, and ignores another game", async () => 
 // ---- the alert --------------------------------------------------------------
 
 const NOW = Date.parse("2026-12-24T06:00:00Z");
-function alerts(rows, { bots, fail = 0, history = [] } = {}) {
+function alerts(rows, { bots, fail = 0, failOn = null, history = [] } = {}) {
   const sent = [];
   const stamped = [];
   let t = NOW;
@@ -139,16 +139,56 @@ function alerts(rows, { bots, fail = 0, history = [] } = {}) {
     now: () => t,
     send: async (text) => {
       if (fail-- > 0) throw new Error("no");
+      if (failOn && failOn.test(text)) {
+        failOn = null;
+        throw new Error("no");
+      }
       sent.push(text);
     },
   });
   return { pass: a.pass, sent, stamped, later: (n) => (t += n) };
 }
 
-test("an ordinary Overwatch drop and a known game say nothing", async () => {
-  const x = alerts([camp({ gameNo: "12" }), camp({ gameNo: "18" })], { history: ["18"] });
+test("a known game says nothing", async () => {
+  const x = alerts([camp({ gameNo: "18" })], { history: ["18"] });
   await x.pass();
   assert.deepEqual(x.sent, []);
+});
+
+test("an Overwatch event is announced once, with what is needed to get ready", async () => {
+  const x = alerts([
+    camp({
+      gameNo: "12", title: "2026 WORLD FINALS DAY 3", live: false,
+      startDate: "2026-12-30 12:30:00", endDate: "2026-12-31 06:00:00",
+      itemList: ["A", "B", "C", "D", "E"].map((n, i) => ({ itemName: n, itemType: "1", giveTerm: String(30 + 60 * i) })),
+    }),
+  ]);
+  await x.pass();
+  await x.pass();
+  assert.equal(x.sent.length, 1);
+  assert.equal(x.stamped.length, 1);
+  const text = x.sent[0];
+  assert.match(text, /^SOOP farm: a new Overwatch event is listed\n/);
+  assert.match(text, /Starts 30 Dec, 12:30 JST \(in 6 days\), ends 31 Dec, 06:00 JST/);
+  assert.match(text, /5 rewards for 4 h 30 min of watching: A, B, C, D and 1 more/);
+  assert.match(text, /4 of 4 accounts will farm it/);
+});
+
+test("an event and an odd drop go out as two messages, and one failing does not lose or repeat the other", async () => {
+  const rows = [camp({ gameNo: "12" }), camp({ gameNo: "902" })];
+  const x = alerts(rows);
+  await x.pass();
+  assert.equal(x.sent.length, 2);
+  assert.match(x.sent[0], /already running/);
+  assert.match(x.sent[1], /need[s]? a look/);
+
+  const y = alerts(rows, { failOn: /needs a look/ });
+  await assert.rejects(y.pass());
+  assert.deepEqual(y.stamped, [rows[0].dropsIdx]);
+  y.later(11 * 60000);
+  await y.pass();
+  assert.equal(y.sent.length, 2);
+  assert.equal(y.sent.filter((t) => /new Overwatch event/.test(t)).length, 1);
 });
 
 test("a renamed Overwatch drop, a blocked one and an unknown game are each said once", async () => {
@@ -186,4 +226,5 @@ test("the Telegram filter never mutes it", () => {
   const { classify } = require("../utils/telegramFilter");
   if (typeof classify !== "function") return;
   assert.equal(classify(message([{ c: camp(), kind: "unknown", takers: 1, total: 4 }])), "pass");
+  assert.equal(classify(eventMessage([{ c: camp({ gameNo: "12" }), takers: 4, total: 4 }], NOW)), "pass");
 });
