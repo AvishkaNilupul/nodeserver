@@ -8,7 +8,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const { normalizeCampaign } = require("../utils/soop/normalize");
 const { signOf, takes, rankOf } = require("../utils/soop/gameIdentity");
-const { createDropAlert, message, eventMessage } = require("../utils/soop/dropAlert");
+const { createDropAlert, message, eventMessage, randomMessage } = require("../utils/soop/dropAlert");
 const { runSession } = require("../utils/soopWorker");
 const farmBots = require("../utils/soop/farmBots");
 
@@ -126,11 +126,16 @@ const NOW = Date.parse("2026-12-24T06:00:00Z");
 function alerts(rows, { bots, fail = 0, failOn = null, history = [] } = {}) {
   const sent = [];
   const stamped = [];
+  const stamps = { dropAlertAt: new Set(), randomAlertAt: new Set() };
   let t = NOW;
+  const open = (r) => !stamps[r.guaranteed ? "dropAlertAt" : "randomAlertAt"].has(r.dropsIdx);
   const SoopCampaign = {
-    find: () => ({ select: () => ({ lean: async () => rows.filter((r) => !stamped.includes(r.dropsIdx)).map((r) => ({ dropsIdx: r.dropsIdx, createdAt: new Date(NOW - 60000) })) }) }),
+    find: () => ({ select: () => ({ lean: async () => rows.filter(open).map((r) => ({ dropsIdx: r.dropsIdx, giveCon: r.giveCon, createdAt: new Date(NOW - 60000) })) }) }),
     exists: async (q) => history.includes(q.gameNo),
-    updateMany: async (q) => void stamped.push(...q.dropsIdx.$in),
+    updateMany: async (q, u) => {
+      stamped.push(...q.dropsIdx.$in);
+      for (const id of q.dropsIdx.$in) stamps[Object.keys(u.$set)[0]].add(id);
+    },
   };
   const a = createDropAlert({
     models: { SoopCampaign },
@@ -222,9 +227,53 @@ test("a message Telegram did not take is tried again, after a pause", async () =
   assert.equal(x.sent.length, 1);
 });
 
+test("a random Overwatch event is said once, as skipped; other games' random events are not", async () => {
+  const x = alerts([
+    camp({ gameNo: "12", giveCon: "none", title: "OWCS 커피 드롭스", startDate: "2026-12-30 12:30:00", endDate: "2026-12-31 06:00:00", itemList: [{ itemName: "Genji skin", itemType: "1", giveTerm: "0" }] }),
+    camp({ gameNo: "18", giveCon: "none" }),
+    camp({ gameNo: "902", giveCon: "draw" }),
+  ]);
+  await x.pass();
+  await x.pass();
+  assert.equal(x.sent.length, 1);
+  assert.match(x.sent[0], /^SOOP farm: an Overwatch event with random rewards listed\n/);
+  assert.match(x.sent[0], /Starts 30 Dec, 12:30 JST \(in 6 days\), ends 31 Dec, 06:00 JST/);
+  assert.match(x.sent[0], /Reward: Genji skin/);
+  assert.match(x.sent[0], /The farm skips it/);
+  assert.equal(x.stamped.length, 1);
+});
+
+test("a random event found by another sign, and one without items, still read well", async () => {
+  const x = alerts([camp({ gameNo: null, giveCon: "draw", broadIdList: OW, itemList: [] }), camp({ gameNo: "12", giveCon: "none" })]);
+  await x.pass();
+  assert.equal(x.sent.length, 1);
+  assert.match(x.sent[0], /^SOOP farm: 2 Overwatch events with random rewards listed/);
+  assert.match(x.sent[0], /Reward: not given/);
+  assert.match(x.sent[0], /The farm skips these/);
+  assert.doesNotMatch(x.sent[0], /undefined|NaN|Infinity/);
+});
+
+test("a random event SOOP turns into a guaranteed one is announced as an event too", async () => {
+  const rows = [camp({ gameNo: "12", giveCon: "none" })];
+  const x = alerts(rows);
+  await x.pass();
+  rows[0] = { ...rows[0], giveCon: "term", guaranteed: true };
+  await x.pass();
+  await x.pass();
+  assert.equal(x.sent.length, 2);
+  assert.match(x.sent[1], /a new Overwatch event is listed/);
+});
+
+test("no bot farms a random Overwatch event", () => {
+  const c = camp({ gameNo: "12", giveCon: "none" });
+  assert.equal(takes(ONLY, c), false);
+  assert.equal(takes(ALL, c), false);
+});
+
 test("the Telegram filter never mutes it", () => {
   const { classify } = require("../utils/telegramFilter");
   if (typeof classify !== "function") return;
   assert.equal(classify(message([{ c: camp(), kind: "unknown", takers: 1, total: 4 }])), "pass");
   assert.equal(classify(eventMessage([{ c: camp({ gameNo: "12" }), takers: 4, total: 4 }], NOW)), "pass");
+  assert.equal(classify(randomMessage([{ c: camp({ gameNo: "12", giveCon: "none" }) }], NOW)), "pass");
 });
