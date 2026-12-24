@@ -7,7 +7,7 @@ this profile's extension storage; Twitch passwords stay in memory during the job
 
 The dashboard queues at most ten logins per request. Start/pause there. Each job
 checks custody, holds the pool account, performs ordinary Twitch sign-in, validates
-and encrypts the resulting jar on the server, and clears Twitch browser cookies.
+and encrypts the resulting jar on the server, and closes its private window.
 Rejected usernames, unsupported-browser sign-in responses, login timeouts,
 closed login tabs and CAPTCHA/email challenges skip that account after its tab
 and cookies are cleared. The reason stays in
@@ -37,9 +37,21 @@ server provides queued credentials, checks its ownership/assignment records,
 holds the account and stores the encrypted jar. The capture/reuse lab has no Pi
 or remote bot-host SSH dependency.
 
-Before each sign-in the companion resets Twitch local/session storage and reloads
-the login page. Use this dedicated profile for capture; its Twitch preferences
-and sign-in state are deliberately temporary.
+Version 0.3.2 uses a new Incognito window for every account. Enable **Allow in
+Incognito** for both Twitch Capture and the existing Nord bridge in this dedicated
+profile. Close other private windows in this profile before starting. Chrome
+shares private cookies across private windows; the companion refuses to borrow
+another window's session or close an operator-added tab.
+
+Before credentials are submitted, the companion checks Nord country/connection,
+the existing server exit checkpoint, and an independent IP read from the actual
+private window through the existing scoped server endpoint. The pairing key is
+used transiently in an isolated extension script, never in page storage or URLs. It repeats these checks while a login is
+active and before saving. A mismatch or lost VPN stops the run. Cookies are read
+only from that private tab's exact cookie store. Closing the final owned private
+window removes its cookies/cache/storage; remaining private windows prevent a
+successful cleanup result. Regular-profile Twitch cookies are untouched by new
+captures. Historical interrupted regular jobs retain their original cleanup path.
 
 Failures have bounded outcomes. Cookie removal has two attempts followed by an
 empty-jar check. Cleanup failure stops local dispatch and pauses the server queue.

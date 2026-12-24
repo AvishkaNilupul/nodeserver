@@ -31,6 +31,13 @@ function fixture() {
   });
   vm.runInContext(
     fs.readFileSync(
+      path.join(__dirname, "../extensions/twitch-capture/private-session.js"),
+      "utf8",
+    ),
+    context,
+  );
+  vm.runInContext(
+    fs.readFileSync(
       path.join(__dirname, "../extensions/twitch-capture/background.js"),
       "utf8",
     ),
@@ -129,6 +136,13 @@ async function rotationFixture(alwaysFail = false, lostReply = false) {
   });
   vm.runInContext(
     fs.readFileSync(
+      path.join(__dirname, "../extensions/twitch-capture/private-session.js"),
+      "utf8",
+    ),
+    context,
+  );
+  vm.runInContext(
+    fs.readFileSync(
       path.join(__dirname, "../extensions/twitch-capture/background.js"),
       "utf8",
     ),
@@ -136,6 +150,24 @@ async function rotationFixture(alwaysFail = false, lostReply = false) {
   );
   await new Promise(setImmediate); // Drain the initial unpaired startup tick.
   key = "fixture_pairing_key";
+  // Fault tests below exercise capture/commit recovery with a private-session
+  // adapter. Real Chrome window/store/probe behavior has its own fixture suite.
+  vm.runInContext(
+    `
+    privateCapture.open = async (_ip, record) => {
+      const value = { windowId: 7, probeTabId: 41, tabId: null, cookieStoreId: "private" };
+      await record(value); return value;
+    };
+    privateCapture.verify = async () => {};
+    privateCapture.close = async (context) => {
+      let failure;
+      try { await closeCaptureTab(context?.tabId); } catch (error) { failure = error; }
+      await clearCookies();
+      if (failure) throw failure;
+    };
+  `,
+    context,
+  );
   return { context, results, connects: () => connects, probes: () => probes };
 }
 test("rotation tolerates sockets dropped by proxy switching and verifies two stable exit reads", async () => {
@@ -216,7 +248,7 @@ test("capture closes only its created tab before final cookie cleanup", async ()
     'capture({id:"fixture_job",nonce:"fixture_nonce",login:"fixture",password:"synthetic_password"},"198.51.100.1")',
     f.context,
   );
-  assert.deepEqual(events, ["clear", "remove:42", "clear"]);
+  assert.deepEqual(events, ["remove:42", "clear"]);
   assert.match(vm.runInContext("lastStatus", f.context), /Saved fixture/);
 });
 test("login preparation clears only the target page storage and subscribes before reloading", async () => {
@@ -471,7 +503,7 @@ test("a failed login notification is sent once before local review blocks furthe
 test("failed final cleanup blocks all later credential polls", async () => {
   const f = await captureFaultFixture();
   vm.runInContext(
-    'let clears=0;clearCookies=async()=>{if(++clears>1)throw Error("cookie_cleanup_failed")}',
+    'clearCookies=async()=>{throw Error("cookie_cleanup_failed")}',
     f.context,
   );
   await vm.runInContext(captureCall, f.context);
@@ -533,7 +565,7 @@ test("failed tab closure still attempts cookie cleanup and prevents the next log
     throw new Error("browser unavailable");
   };
   await vm.runInContext(captureCall, f.context);
-  assert.equal(f.events.filter((x) => x === "clear").length, 2);
+  assert.equal(f.events.filter((x) => x === "clear").length, 1);
   assert.equal(f.saved.halt.reason, "capture_cleanup_failed");
   await vm.runInContext("tick()", f.context);
   assert.equal(f.requests.filter((r) => r.url.endsWith("/poll")).length, 0);
@@ -595,7 +627,6 @@ test("account failure is reported only after verified cleanup and then continues
   assert.equal(body.cleanupVerified, true);
   assert.equal(body.reason, "username_rejected");
   assert.deepEqual(f.events, [
-    "clear",
     "create",
     "close:42",
     "clear",
@@ -614,7 +645,7 @@ test("cleanup failure cannot publish a skippable outcome", async () => {
     throw new Error("username_rejected");
   };
   vm.runInContext(
-    'let clearCalls=0;clearCookies=async()=>{if(++clearCalls>1)throw Error("cookie_cleanup_failed")}',
+    'clearCookies=async()=>{throw Error("cookie_cleanup_failed")}',
     f.context,
   );
   await vm.runInContext(captureCall, f.context);
@@ -684,4 +715,74 @@ test("an uncertain local disconnect stops dispatch after cleanup and never finis
     f.requests.filter((x) => x.url.endsWith("/local/finish")).length,
     0,
   );
+});
+
+test("private exit failure prevents sending credentials and does not upload a jar", async () => {
+  const f = await captureFaultFixture();
+  f.context.privateProofFails = true;
+  vm.runInContext(
+    'privateCapture.verify=async()=>{throw Error("private_exit_mismatch")}',
+    f.context,
+  );
+  await vm.runInContext(captureCall, f.context);
+  assert.equal(f.events.filter((x) => x === "submit").length, 0);
+  assert.equal(f.requests.filter((x) => x.url.endsWith("/capture")).length, 0);
+  assert.equal(f.requests.filter((x) => x.url.endsWith("/failed")).length, 1);
+});
+
+test("capture polls only its explicitly selected private cookie store", async () => {
+  const f = await captureFaultFixture();
+  f.context.storeReads = [];
+  vm.runInContext(
+    'cookies=async(storeId)=>{storeReads.push(storeId);return [{name:"login",value:"fixture"},{name:"auth-token",value:"synthetic_auth"}]}',
+    f.context,
+  );
+  await vm.runInContext(captureCall, f.context);
+  assert.ok(f.context.storeReads.length >= 2);
+  assert.ok(f.context.storeReads.every((storeId) => storeId === "private"));
+});
+
+test("an active login stops when heartbeat observes a lost VPN or changed exit", async () => {
+  const f = await captureFaultFixture();
+  vm.runInContext(
+    'running=true;active={id:"fixture_job",vpnRequired:true,vpnCountry:"JP",expectedIp:"198.51.100.9"}',
+    f.context,
+  );
+  await vm.runInContext("tick()", f.context);
+  assert.equal(
+    vm.runInContext("active.failure", f.context),
+    "capture_vpn_not_ready",
+  );
+  assert.equal(f.events.filter((x) => x === "submit").length, 0);
+});
+
+test("a late failure from a previous heartbeat cannot stop the next account", async () => {
+  const f = await captureFaultFixture();
+  let rejectProbe;
+  f.context.fetch = () =>
+    new Promise((_resolve, reject) => {
+      rejectProbe = reject;
+    });
+  vm.runInContext(
+    'running=true;active={id:"old_job",vpnRequired:true}',
+    f.context,
+  );
+  const heartbeat = vm.runInContext("tick()", f.context);
+  await new Promise(setImmediate);
+  vm.runInContext('active={id:"new_job",vpnRequired:true}', f.context);
+  rejectProbe(new TypeError("network unavailable"));
+  await heartbeat;
+  assert.equal(vm.runInContext("active.id", f.context), "new_job");
+  assert.equal(vm.runInContext("active.failure", f.context), undefined);
+});
+
+test("unknown capture errors retain the failure stage without reflecting raw error contents", async () => {
+  const f = await captureFaultFixture();
+  f.context.chrome.scripting.executeScript = async () => {
+    throw Error("untrusted error body");
+  };
+  await vm.runInContext(captureCall, f.context);
+  const detail = vm.runInContext("lastCaptureError", f.context);
+  assert.match(detail, /capture_failed during preparing login page/);
+  assert.ok(!detail.includes("untrusted error body"));
 });

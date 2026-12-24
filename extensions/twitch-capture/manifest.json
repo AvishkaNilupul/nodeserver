@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Twitch Capture",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "Capture queued owner-controlled Twitch sessions into the encrypted server vault, with an IP checkpoint between accounts.",
   "permissions": ["cookies", "storage", "alarms", "scripting", "tabs"],
   "host_permissions": [
@@ -15,5 +15,6 @@
   "action": {
     "default_title": "Twitch Capture",
     "default_popup": "popup.html"
-  }
+  },
+  "incognito": "spanning"
 }

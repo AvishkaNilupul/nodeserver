@@ -1,7 +1,26 @@
 "use strict";
 if (typeof importScripts === "function")
-  importScripts("nord.js", "connections.js", "local-disconnect.js");
+  importScripts(
+    "nord.js",
+    "connections.js",
+    "local-disconnect.js",
+    "private-session.js",
+  );
 const SERVER = "https://redeemhub.lets.game";
+const privateCapture = createPrivateCapture(
+  chrome,
+  withDeadline,
+  tabLoaded,
+  async () => {
+    const { pairingKey } = await withDeadline(
+      chrome.storage.local.get("pairingKey"),
+      "local_state_unavailable",
+    );
+    return pairingKey;
+  },
+);
+let lastPrivateCheck = "";
+let lastCaptureError = "";
 let heartbeatBusy = false;
 let rotationActive = false;
 let lastNordStatus = null;
@@ -191,10 +210,13 @@ async function rotateVpn(rotation, initialIp) {
     rotationActive = false;
   }
 }
-async function cookies() {
+async function cookies(storeId) {
   return (
     await withDeadline(
-      chrome.cookies.getAll({ domain: "twitch.tv" }),
+      chrome.cookies.getAll({
+        domain: "twitch.tv",
+        ...(storeId ? { storeId } : {}),
+      }),
       "cookie_access_failed",
     )
   ).filter((c) =>
@@ -234,7 +256,11 @@ async function closeCaptureTab(id) {
       throw new Error("capture_cleanup_failed");
   }
 }
-async function cleanupCapture(id) {
+async function cleanupCapture(id, privateContext, isPrivate = false) {
+  if (isPrivate) {
+    await privateCapture.close(privateContext);
+    return;
+  }
   let failure;
   try {
     await closeCaptureTab(id);
@@ -250,9 +276,18 @@ async function cleanupCapture(id) {
 }
 async function recoverLocal(manual = false) {
   const saved = await withDeadline(
-    chrome.storage.session.get(["active", "halt"]),
+    chrome.storage.session.get(["active", "halt", "privateProbe"]),
     "local_state_unavailable",
   );
+  if (saved.privateProbe) {
+    try {
+      await privateCapture.close(saved.privateProbe);
+      await chrome.storage.session.remove("privateProbe");
+    } catch {
+      await stopLocal("private_session_cleanup_failed");
+      return false;
+    }
+  }
   const halt = localStop || saved.halt;
   const marker = saved.active;
   if (!halt && !marker) return true;
@@ -267,7 +302,12 @@ async function recoverLocal(manual = false) {
   const id = halt?.id || marker?.id;
   try {
     // Cleanup does not replay the login or release a server hold after interruption.
-    await cleanupCapture(marker?.tabId);
+    if (marker)
+      await cleanupCapture(
+        marker.tabId,
+        marker.privateContext,
+        marker.isPrivate === true,
+      );
     if (id && (await apiRead("/jobs/" + id + "/checkpoint")).job.active) {
       await stopLocal("capture_interrupted", id);
       return false;
@@ -349,9 +389,20 @@ async function prepareLoginTab(id) {
 }
 async function capture(job, initialIp) {
   // A fresh page must not inherit the previous account's client-side auth state.
-  active = { id: job.id, nonce: job.nonce, tabId: null, challenge: false };
+  active = {
+    id: job.id,
+    nonce: job.nonce,
+    tabId: null,
+    challenge: false,
+    vpnRequired: job.vpnRequired,
+    vpnCountry: job.vpnCountry,
+    expectedIp: initialIp,
+  };
+  lastCaptureError = "";
   lastStatus = "Signing in: " + job.login;
   let tab,
+    privateContext = null,
+    captureStage = "checking VPN",
     saveAttempted = false,
     failureReason = null,
     localFlow = false,
@@ -359,7 +410,7 @@ async function capture(job, initialIp) {
   try {
     await withDeadline(
       chrome.storage.session.set({
-        active: { id: job.id, login: job.login },
+        active: { id: job.id, login: job.login, isPrivate: true },
       }),
       "local_state_unavailable",
     );
@@ -374,21 +425,38 @@ async function capture(job, initialIp) {
       )
         throw new Error("capture_vpn_not_ready");
     }
-    await clearCookies();
+    const recordPrivate = async (context) => {
+      privateContext = context;
+      active.privateContext = context;
+      await withDeadline(
+        chrome.storage.session.set({
+          active: {
+            id: job.id,
+            login: job.login,
+            isPrivate: true,
+            privateContext: { ...context },
+          },
+        }),
+        "local_state_unavailable",
+      );
+    };
+    captureStage = "opening private window";
+    privateContext = await privateCapture.open(initialIp, recordPrivate);
+    captureStage = "checking private exit";
+    await privateCapture.verify(privateContext, initialIp);
+    active.privateReady = true;
     tab = await withDeadline(
       chrome.tabs.create({
+        windowId: privateContext.windowId,
         url: "https://www.twitch.tv/login",
         active: true,
       }),
       "login_tab_unavailable",
     );
+    privateContext.tabId = tab.id;
     active.tabId = tab.id;
-    await withDeadline(
-      chrome.storage.session.set({
-        active: { id: job.id, login: job.login, tabId: tab.id },
-      }),
-      "local_state_unavailable",
-    );
+    await recordPrivate(privateContext);
+    captureStage = "preparing login page";
     await tabLoaded(tab.id);
     await prepareLoginTab(tab.id);
     await withDeadline(
@@ -399,6 +467,19 @@ async function capture(job, initialIp) {
       "login_tab_unavailable",
       15000,
     );
+    if (job.vpnRequired) {
+      const nord = await nordStatus();
+      if (
+        !nord?.connected ||
+        nord.connecting ||
+        nord.busy ||
+        nord.countryCode !== job.vpnCountry ||
+        (await exitIp()) !== initialIp
+      )
+        throw new Error("capture_vpn_not_ready");
+    }
+    await privateCapture.verify(privateContext, initialIp);
+    if (active.failure) throw new Error(active.failure);
     await withDeadline(
       chrome.tabs.sendMessage(tab.id, {
         type: "capture_login",
@@ -408,12 +489,13 @@ async function capture(job, initialIp) {
       "login_tab_unavailable",
     );
     job.password = "";
+    captureStage = "waiting for sign-in";
     let captured;
     const deadline = Date.now() + 100000;
     for (let i = 0; i < 100 && Date.now() < deadline; i++) {
       if (active.challenge) throw new Error("login_challenge");
       if (active.failure) throw new Error(active.failure);
-      const current = await cookies();
+      const current = await cookies(privateContext.cookieStoreId);
       const login = current
         .find((c) => c.name === "login")
         ?.value?.toLowerCase();
@@ -421,14 +503,28 @@ async function capture(job, initialIp) {
       if (login && login !== job.login) throw new Error("login_failed");
       if (login === job.login && auth) {
         await wait(2500);
-        captured = await cookies();
+        captured = await cookies(privateContext.cookieStoreId);
         break;
       }
       await wait(1000);
     }
     if (!captured) throw new Error("login_timeout");
+    captureStage = "checking final VPN exit";
+    if (job.vpnRequired) {
+      const nord = await nordStatus();
+      if (
+        !nord?.connected ||
+        nord.connecting ||
+        nord.busy ||
+        nord.countryCode !== job.vpnCountry
+      )
+        throw new Error("capture_vpn_not_ready");
+    }
+    await privateCapture.verify(privateContext, initialIp);
+    if (active.failure) throw new Error(active.failure);
     const finalIp = await exitIp();
     if (finalIp !== initialIp) throw new Error("capture_exit_changed");
+    captureStage = "saving session";
     saveAttempted = true;
     const result = await api(
       "/jobs/" + job.id + "/capture",
@@ -456,6 +552,13 @@ async function capture(job, initialIp) {
         result.cookieCount +
         " cookies. Ready for the next VPN checkpoint.";
   } catch (e) {
+    const safeCaptureReason =
+      /^(?:private|incognito|capture_vpn|cookie_access|login_tab|local_state)_[a-z_]+$/.test(
+        e.message || "",
+      )
+        ? e.message
+        : "capture_failed";
+    lastCaptureError = safeCaptureReason + " during " + captureStage;
     if (localFlow) {
       const detail =
         /^(?:local|graphql|transport|integrity|publisher|sold|custody|session|token|identity|invalid|missing)_[a-z0-9_]{1,100}$/.test(
@@ -501,13 +604,15 @@ async function capture(job, initialIp) {
     job.password = "";
     let cleaned = false;
     try {
-      await cleanupCapture(tab?.id);
+      await cleanupCapture(tab?.id, privateContext, true);
       cleaned = true;
     } catch (error) {
       await stopLocal(
-        ["capture_cleanup_failed", "local_state_unavailable"].includes(
-          error.message,
-        )
+        [
+          "capture_cleanup_failed",
+          "private_session_cleanup_failed",
+          "local_state_unavailable",
+        ].includes(error.message)
           ? error.message
           : "cookie_cleanup_failed",
         job.id,
@@ -562,20 +667,131 @@ async function capture(job, initialIp) {
     active = null;
   }
 }
+async function testPrivateWindow() {
+  if (running || active || rotationActive) {
+    lastPrivateCheck = "Companion busy. Try the private check when idle.";
+    return false;
+  }
+  running = true;
+  let context = null,
+    success = false;
+  lastPrivateCheck = "Checking private window and VPN…";
+  try {
+    const saved = await chrome.storage.session.get([
+      "active",
+      "halt",
+      "privateProbe",
+    ]);
+    if (saved.active || saved.halt)
+      throw new Error("private_session_needs_review");
+    if (saved.privateProbe) {
+      await privateCapture.close(saved.privateProbe);
+      await chrome.storage.session.remove("privateProbe");
+    }
+    const nord = await nordStatus();
+    if (!nord?.connected || nord.connecting || nord.busy)
+      throw new Error("capture_vpn_not_ready");
+    const ip = await exitIp();
+    context = await privateCapture.open(ip, async (value) => {
+      context = value;
+      await chrome.storage.session.set({ privateProbe: { ...value } });
+    });
+    await privateCapture.verify(context, ip);
+    const finalNord = await nordStatus();
+    if (
+      !finalNord?.connected ||
+      finalNord.connecting ||
+      finalNord.busy ||
+      finalNord.countryCode !== nord.countryCode ||
+      (await exitIp()) !== ip
+    )
+      throw new Error("capture_vpn_not_ready");
+    lastPrivateCheck =
+      "Private window VPN verified · " +
+      nord.countryCode +
+      ". No account login.";
+    success = true;
+  } catch (error) {
+    const detail =
+      /^(?:private|incognito|capture_vpn|cookie_access|login_tab)_[a-z_]+$/.test(
+        error.message || "",
+      )
+        ? error.message
+        : "private_check_failed";
+    const chromeDetail = String(error.message || "")
+      .replace(/https?:\/\/[^\s]+/g, "[page]")
+      .slice(0, 180);
+    console.warn(
+      "Private preflight (no credentials):",
+      error.name,
+      chromeDetail,
+    );
+    lastPrivateCheck =
+      "Private check stopped: " +
+      detail.replaceAll("_", " ") +
+      (detail === "private_check_failed" ? " · " + chromeDetail : "") +
+      ". No account login.";
+  } finally {
+    try {
+      await privateCapture.close(context);
+      await chrome.storage.session.remove("privateProbe");
+    } catch (error) {
+      success = false;
+      const cleanupDetail = String(error.message || "")
+        .replace(/https?:\/\/[^\s]+/g, "[page]")
+        .slice(0, 180);
+      console.warn(
+        "Private cleanup diagnostic (no credentials):",
+        error.name,
+        cleanupDetail,
+      );
+      lastPrivateCheck +=
+        "\nPrivate window cleanup needs review: " +
+        cleanupDetail +
+        ". No account login.";
+      await stopLocal("private_session_cleanup_failed");
+    }
+    running = false;
+  }
+  return success;
+}
 async function tick(manualRecovery = false) {
   if (running) {
     if ((active || rotationActive) && !heartbeatBusy) {
       heartbeatBusy = true;
+      const current = active;
       try {
         const ip = await exitIp();
+        const nord = await nordStatus();
+        if (current?.vpnRequired) {
+          if (
+            !nord?.connected ||
+            nord.connecting ||
+            nord.busy ||
+            nord.countryCode !== current.vpnCountry ||
+            ip !== current.expectedIp
+          )
+            current.failure = "capture_vpn_not_ready";
+          if (current.privateReady && current.privateContext?.cookieStoreId) {
+            try {
+              await privateCapture.verify(
+                current.privateContext,
+                current.expectedIp,
+              );
+            } catch {
+              current.failure = "capture_vpn_not_ready";
+            }
+          }
+        }
         await api("/poll", {
           heartbeat: true,
           exitIp: ip,
           version: chrome.runtime.getManifest().version,
-          nord: await nordStatus(),
+          nord,
         });
       } catch {
-        /* The capture's main request owns its error handling. */
+        if (active === current && current?.vpnRequired)
+          current.failure = "capture_vpn_not_ready";
       } finally {
         heartbeatBusy = false;
       }
@@ -652,6 +868,8 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
   if (message.type === "status") {
     respond({
       status: lastStatus,
+      privateCheck: lastPrivateCheck,
+      captureError: lastCaptureError,
       running,
       active: !!active,
       nord: lastNordStatus,
@@ -668,6 +886,10 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
       respond({ ok: true });
       tick();
     });
+    return true;
+  }
+  if (message.type === "private_check") {
+    testPrivateWindow().then((ok) => respond({ ok }));
     return true;
   }
   if (message.type === "check") {

@@ -8,7 +8,11 @@ async function update() {
     (d.nord?.connected
       ? "Nord bridge: " + d.nord.countryCode
       : "Nord bridge unavailable or disconnected.") +
-    (d.rotation ? "\n" + d.rotation : "");
+    (d.rotation ? "\n" + d.rotation : "") +
+    (d.privateCheck ? "\n" + d.privateCheck : "") +
+    (d.captureError
+      ? "\nCapture detail: " + d.captureError.replaceAll("_", " ")
+      : "");
 }
 document.getElementById("pair").onclick = async () => {
   const input = document.getElementById("key");
@@ -23,6 +27,10 @@ document.getElementById("pair").onclick = async () => {
 };
 document.getElementById("check").onclick = async () => {
   await chrome.runtime.sendMessage({ type: "check" });
+  await update();
+};
+document.getElementById("privateCheck").onclick = async () => {
+  await chrome.runtime.sendMessage({ type: "private_check" });
   await update();
 };
 update();
