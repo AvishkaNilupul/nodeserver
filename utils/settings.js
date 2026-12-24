@@ -301,6 +301,10 @@ const AUTO_FARM_DEFAULTS = {
   // 2026-10-03: a settings file that loses the key (or a fresh install) must
   // not quietly start feeding a blocked market again.
   platiEnabled: false,
+  // The Plati store (utils/platiStore): its own switch, on purpose apart from
+  // platiEnabled, which would let every older automatic lister onto Plati too.
+  // Merged over utils/platiStore/plan.js DEFAULTS; { enabled: true } is enough.
+  platiStore: { enabled: false },
   ggselCategoryId: "",
   // GGSel on/off for every AUTOMATIC lister — same reach and meaning as
   // platiEnabled above: OFF = no new offer and no new product goes to GGSel;

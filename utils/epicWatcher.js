@@ -101,6 +101,15 @@ function fmtWindow(o) {
   return f(o.startDate) + " → " + f(o.endDate);
 }
 
+// Sends a "game is live" message with the number of accounts that still need
+// it, and returns the fields to store. claimNotifiedAt keeps the claimer from
+// sending a second message about the same game.
+async function sendLive(o, text, now) {
+  const note = await require("./epicClaimer").claimNote(o).catch(() => "");
+  const out = await sendTelegram(text + note).catch(() => null);
+  return { liveNotifiedAt: now, ...(note && out && out.sent ? { claimNotifiedAt: now } : {}) };
+}
+
 let inFlight = null;
 let timer = null;
 function nextDelay(offers, now = Date.now()) {
@@ -160,39 +169,38 @@ async function performRunOnce(opts) {
     );
 
     for (const o of !notify || seeding ? [] : fresh) {
-      await sendTelegram(
+      const text =
         "🕹 Epic free game " +
-          (o.upcoming ? "announced" : "LIVE now") +
-          " — " +
-          o.title +
-          (o.originalPrice ? " (worth " + o.originalPrice + ")" : "") +
-          "\nFree " +
-          fmtWindow(o) +
-          (o.url ? "\n" + o.url : ""),
-      ).catch(() => {});
+        (o.upcoming ? "announced" : "LIVE now") +
+        " — " +
+        o.title +
+        (o.originalPrice ? " (worth " + o.originalPrice + ")" : "") +
+        "\nFree " +
+        fmtWindow(o) +
+        (o.url ? "\n" + o.url : "");
+      let marks = {};
+      if (o.upcoming) await sendTelegram(text).catch(() => {});
+      else marks = await sendLive(o, text, now);
       await EpicFreebie.updateOne(
         { offerId: o.offerId },
-        {
-          $set: {
-            notifiedAt: now,
-            ...(o.upcoming ? {} : { liveNotifiedAt: now }),
-          },
-        },
+        { $set: { notifiedAt: now, ...marks } },
       ).catch(() => {});
     }
 
     for (const o of !notify || seeding ? [] : wentLive) {
-      await sendTelegram(
+      const marks = await sendLive(
+        o,
         "🕹 Epic free game is LIVE — " +
           o.title +
           (o.originalPrice ? " (worth " + o.originalPrice + ")" : "") +
           "\nClaim it before " +
           (o.endDate ? new Date(o.endDate).toISOString().slice(0, 10) : "?") +
           (o.url ? "\n" + o.url : ""),
-      ).catch(() => {});
+        now,
+      );
       await EpicFreebie.updateOne(
         { offerId: o.offerId },
-        { $set: { liveNotifiedAt: now } },
+        { $set: marks },
       ).catch(() => {});
     }
 
@@ -223,7 +231,7 @@ async function performRunOnce(opts) {
       wentLive: wentLive.length,
     };
     // A giveaway just went live (or a brand-new one appeared already live):
-    // kick the account claimer so claim links go out immediately.
+    // kick the account claimer so claims start immediately.
     if (notify && !seeding && (wentLive.length || fresh.some((o) => !o.upcoming))) {
       const epicClaimer = require("./epicClaimer");
       epicClaimer.runOnce().catch(() => {});

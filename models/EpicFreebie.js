@@ -17,6 +17,9 @@ const epicFreebieSchema = new mongoose.Schema(
     lastSeenAt: { type: Date, default: Date.now },
     notifiedAt: { type: Date, default: null },
     liveNotifiedAt: { type: Date, default: null },
+    // Last Telegram message that said how many accounts still need this game.
+    // Stored, so a restart does not send it again.
+    claimNotifiedAt: { type: Date, default: null },
   },
   { timestamps: true },
 );

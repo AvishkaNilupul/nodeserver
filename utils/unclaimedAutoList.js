@@ -2141,6 +2141,7 @@ async function publishDigisellerProduct(set, units, game, drops, price, img, cat
         attributes: settings.getAutoFarm().platiAttributes || [],
       },
     ],
+    imagePath: img,
   });
   let contentIds = [];
   try {
@@ -2173,7 +2174,6 @@ async function publishDigisellerProduct(set, units, game, drops, price, img, cat
     await mp.digisellerDelist(r.externalId).catch(() => {});
     throw err;
   }
-  if (img) await mp.digisellerUploadImage(r.externalId, img).catch(() => {});
   const row = await MarketplaceListing.create({
     set: set._id,
     marketplace: "digiseller",

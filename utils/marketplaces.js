@@ -1376,7 +1376,32 @@ function digisellerFloorPrice(priceUsd) {
 // Create a "unique product with fixed price". Returns { externalId, url, price }
 // — `price` is what was actually charged, which may have been lifted to the
 // platform floor, so the caller records what Plati really has.
-async function digisellerPublish({ title, description, priceUsd, categories }) {
+//
+// Two rules Plati's administrator set for this seller account (it was blocked
+// 2026-09-14, and we promised both in writing on 2026-12-23), enforced here so
+// no caller can skip them:
+//   - "Возврат платежа" stays OFF: with it on, a buyer can take the account
+//     AND refund himself without the seller.
+//   - every product has a picture. It is uploaded before the caller can add any
+//     content, and a product without content cannot be bought, so a failed
+//     upload never leaves a picture-less product on sale: the empty product is
+//     switched off and this throws.
+//
+// `titleRu` / `descriptionRu` are optional native Russian texts (most Plati
+// buyers read Russian). Without them the title is the same in both languages
+// and the description is machine-translated, as before.
+async function digisellerPublish({
+  title,
+  titleRu,
+  description,
+  descriptionRu,
+  priceUsd,
+  categories,
+  imagePath,
+}) {
+  if (!digisellerPictureReady(imagePath)) {
+    throw new Error("Plati needs a picture on every product — none was given");
+  }
   const token = await digisellerToken();
   const price = digisellerFloorPrice(priceUsd);
   // Digiseller rejects products that aren't placed in a marketplace catalog
@@ -1401,18 +1426,22 @@ async function digisellerPublish({ title, description, priceUsd, categories }) {
     throw new Error("Pick a Plati catalog category first");
   }
   const desc = String(description || "").slice(0, 5000);
-  const descRu = (await translateEnToRu(desc)).slice(0, 5000);
+  const descRu = String(descriptionRu || (await translateEnToRu(desc))).slice(0, 5000);
+  let created;
   try {
     const r = await axios.post(
       DS_API + "/product/create/uniquefixed?token=" + encodeURIComponent(token),
       {
         content_type: "text",
-        name: dsLocales(String(title).slice(0, 200)),
+        name: dsLocales(
+          String(title).slice(0, 200),
+          titleRu ? String(titleRu).slice(0, 200) : null,
+        ),
         price: { price, currency: "USD" },
         description: dsLocales(desc, descRu),
         categories: cats,
         address_required: false,
-        guarantee: { enabled: true, value: 3 },
+        guarantee: { enabled: false },
       },
       { headers: { "Content-Type": "application/json" }, timeout: 30000 },
     );
@@ -1429,7 +1458,7 @@ async function digisellerPublish({ title, description, priceUsd, categories }) {
         "no product id in response: " + JSON.stringify(d).slice(0, 300),
       );
     }
-    return {
+    created = {
       externalId: String(productId),
       url: "https://plati.market/itm/" + productId,
       price,
@@ -1439,6 +1468,31 @@ async function digisellerPublish({ title, description, priceUsd, categories }) {
     };
   } catch (e) {
     throw dsApiError("Digiseller create", e);
+  }
+  try {
+    await digisellerUploadImage(created.externalId, imagePath);
+  } catch (e) {
+    let off = "it was switched off";
+    try {
+      await digisellerDelist(created.externalId);
+    } catch (err) {
+      off = "switching it off failed too (" + err.message + ")";
+    }
+    throw new Error(
+      "Plati product " + created.externalId + " got no picture, so it was not" +
+        " listed; it is empty and " + off + ": " + e.message,
+    );
+  }
+  return created;
+}
+
+function digisellerPictureReady(imagePath) {
+  if (!imagePath) return false;
+  try {
+    const st = fs.statSync(imagePath);
+    return st.isFile() && st.size > 0;
+  } catch {
+    return false;
   }
 }
 
@@ -1602,6 +1656,29 @@ async function digisellerRemoveContent(productId, contentId) {
     return { removed: true };
   } catch (e) {
     throw dsApiError("Digiseller remove content", e);
+  }
+}
+
+// Remove EVERY undelivered unit of a product. Returns how many Digiseller
+// deleted. This is the only way to take out units whose content id was never
+// recorded; the units' logins are NOT returned, so the caller must already know
+// which accounts are in the product.
+async function digisellerClearContent(productId) {
+  const token = await digisellerToken();
+  try {
+    const r = await axios.get(DS_API + "/product/content/delete/all", {
+      params: { productid: Number(productId), token },
+      timeout: 60000,
+    });
+    const d = r.data || {};
+    if (String(d.retval) !== "0") throw new Error(dsErrorText(d));
+    const deleted = Number(d.content && d.content.deleted_count);
+    if (!Number.isFinite(deleted)) {
+      throw new Error("no deleted_count in the answer");
+    }
+    return { deleted };
+  } catch (e) {
+    throw dsApiError("Digiseller clear content", e);
   }
 }
 
@@ -1789,12 +1866,19 @@ async function digisellerProductStock(productId) {
 // `visible` field is 1 for a live product and negative for a disabled one.
 // Returns true/false, or null when the state could not be read — callers must
 // treat null as "unknown", never as "it is down".
-async function digisellerProductVisible(productId, { maxPages = 15 } = {}) {
+//
+// The list shuffles rows between pages (2026-12-23: one full read of 581
+// products returned only 415-497 different ones), so "not on any page" proves
+// nothing on its own. Reads are merged until every product the list says it
+// has was seen; if that never happens the answer is null.
+async function digisellerProductVisible(productId, { maxPages = 15, maxReads = 4 } = {}) {
   const want = String(productId);
+  const seen = new Set();
+  let total = 0;
   try {
     const keys = requireKeys("digiseller");
     const token = await digisellerToken();
-    for (let page = 1; page <= maxPages; page++) {
+    for (let n = 0, page = 1; n < maxPages * maxReads; n++) {
       const r = await axios.post(
         DS_API + "/seller-goods?token=" + encodeURIComponent(token),
         {
@@ -1814,16 +1898,58 @@ async function digisellerProductVisible(productId, { maxPages = 15 } = {}) {
       const rows = Array.isArray(d.rows) ? d.rows : [];
       const hit = rows.find((p) => String(p && p.id_goods) === want);
       if (hit) return Number(hit.visible) > 0;
-      if (!rows.length || page >= Number(d.pages || 1)) break;
+      for (const p of rows) if (p && p.id_goods != null) seen.add(String(p.id_goods));
+      total = Number(d.cnt_goods) || 0;
+      if (total ? seen.size >= total : !rows.length) return false;
+      page = !rows.length || page >= Math.min(maxPages, Number(d.pages || 1)) ? 1 : page + 1;
     }
-    // Not in the seller's own list at all — it cannot be on sale.
-    return false;
+    return null;
   } catch (e) {
     console.error(
       "digiseller visibility unreadable for product " + productId + ": " +
         (e.response ? "HTTP " + e.response.status : e.message),
     );
     return null;
+  }
+}
+
+// Sales of this seller since `since`, newest page first merged: which product,
+// which delivery unit (`contentId`, the id digisellerAddContent returned) and
+// what was paid. This is the only place Plati says WHICH unit it handed out.
+// The answer also carries the buyer's e-mail, IP and the unit's text; none of
+// that leaves this function. Digiseller allows 4 of these calls a minute.
+async function digisellerSales({ since, until = new Date(), maxPages = 3 } = {}) {
+  const token = await digisellerToken();
+  // The API reads and answers in Moscow time (UTC+3, no daylight saving).
+  const msk = (d) => new Date(+new Date(d) + 3 * 3600e3).toISOString().slice(0, 19).replace("T", " ");
+  const out = [];
+  try {
+    for (let page = 1; page <= maxPages; page++) {
+      const r = await axios.post(
+        DS_API + "/seller-sells/v2?token=" + encodeURIComponent(token),
+        { date_start: msk(since), date_finish: msk(until), returned: 0, page, rows: 1000 },
+        { headers: { "Content-Type": "application/json", Accept: "application/json" }, timeout: 30000 },
+      );
+      const d = r.data || {};
+      if (String(d.retval) !== "0") throw new Error(dsErrorText(d));
+      for (const x of Array.isArray(d.rows) ? d.rows : []) {
+        out.push({
+          invoiceId: String(x.invoice_id || ""),
+          productId: String(x.product_id || ""),
+          contentId: String(x.product_entry_id || ""),
+          paidAt: new Date(String(x.date_pay || "").replace(" ", "T") + "+03:00"),
+          amountIn: Number(x.amount_in) || 0,
+          amountOut: Number(x.amount_out) || 0,
+          returned: Number(x.returned) === 1,
+        });
+      }
+      if (page >= Number(d.pages || 1)) return out;
+    }
+    // A cut-off read would hide a sold unit, and a hidden sale is a unit that
+    // could be sold twice.
+    throw new Error("more sales than " + maxPages + " pages; read a shorter period");
+  } catch (e) {
+    throw dsApiError("Digiseller sales", e);
   }
 }
 
@@ -7843,6 +7969,8 @@ module.exports = {
   digisellerFloorPrice,
   DS_MIN_PRICE_USD,
   digisellerUploadImage,
+  digisellerClearContent,
+  digisellerSales,
   digisellerAddContent,
   digisellerRemoveContent,
   digisellerProductStock,
