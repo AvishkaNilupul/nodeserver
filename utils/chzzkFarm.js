@@ -32,6 +32,9 @@ const { getTransport } = require("./chzzk/http");
 const { createJarStore } = require("./chzzk/jarStore");
 const { runSession, AbortError } = require("./chzzk/worker");
 const { isAuthError, isEgressError } = require("./chzzk/errors");
+const { createEventAlert } = require("./chzzk/eventAlert");
+const { isWanted } = require("./chzzk/games");
+const { createTelegramSend } = require("./soop/loginAlert");
 const views = require("./chzzk/views");
 
 const DEFAULTS = {
@@ -51,6 +54,8 @@ const DEFAULTS = {
   codesIntervalMs: 3 * 60 * 60_000,
   alertStartMs: 10_000,
   alertIntervalMs: 60_000,
+  eventAlertStartMs: 90_000,    // after the first discovery
+  eventAlertIntervalMs: 5 * 60_000,
   supervisorIntervalMs: 30_000,
   switchCacheMs: 30_000,
   countriesEnv: "CHZZK_COUNTRIES",
@@ -90,6 +95,13 @@ class Farm {
       timers: deps.timers || realTimers,
     };
     this.timings = { ...DEFAULTS, ...(deps.timings || {}) };
+    this.eventAlert = createEventAlert({
+      Campaign: this.deps.Campaign,
+      Account: this.deps.Account,
+      activity: this.deps.activity,
+      now: this.deps.now,
+      send: createTelegramSend({ telegram: this.deps.telegram }),
+    });
     this.started = false;
     this.transport = null;
     this.workers = new Map(); // accountId -> { controller, promise, since }
@@ -97,6 +109,7 @@ class Farm {
     // finished yet (its last request + WATCH_ENDED). No new worker starts for
     // that login until it has, so one login never runs two workers.
     this.stopping = new Map();
+    this.asleep = new Set(); // accountIds with no event left to farm
     this.pickMemo = new Map(); // campaignNo -> { pickedAt, streams, cursor }
     // accountId -> jar store shared by every client of that login, so a
     // cookie Naver renews on one call is sent by all of them next.
@@ -131,6 +144,7 @@ class Farm {
     this._schedule("cookie-save", this.timings.cookieSaveRetryMs, this.timings.cookieSaveRetryMs, () => this._retryJarSaves());
     this._schedule("codes", this.timings.codesStartMs, this.timings.codesIntervalMs, () => this._codesSweep());
     this._schedule("alert", this.timings.alertStartMs, this.timings.alertIntervalMs, () => this._alertPass());
+    this._schedule("event-alert", this.timings.eventAlertStartMs, this.timings.eventAlertIntervalMs, () => this.eventAlert.pass());
     this._schedule("supervisor", this.timings.supervisorIntervalMs, this.timings.supervisorIntervalMs, () => this._supervise());
   }
 
@@ -692,11 +706,28 @@ class Farm {
     for (const id of [...this.workers.keys()]) {
       if (!alive.has(id)) this._stopWorker(id);
     }
+    // A login with no event left to farm sleeps: no worker until there is one.
+    // Discovery, the codes sweep and cookie renewal have timers of their own.
+    // Only an idle worker is stopped, never one that is still watching.
+    const open = await this._openEvents();
+    this.asleep = new Set(live.filter((a) => !open.some((no) => !isDoneFor(a, no))).map((a) => String(a._id)));
     for (const acc of live) {
       const id = String(acc._id);
-      if (this.workers.has(id) || this.stopping.has(id)) continue;
+      const w = this.workers.get(id);
+      if (this.asleep.has(id)) {
+        if (w && w.current && w.current.state === "idle") this._stopWorker(id);
+        continue;
+      }
+      if (w || this.stopping.has(id)) continue;
       this._spawnWorker(acc);
     }
+  }
+
+  // Numbers of the running events the farm takes (utils/chzzk/games.js).
+  async _openEvents() {
+    const now = this.deps.now();
+    const rows = await this.deps.Campaign.find({ enabled: { $ne: false }, endAt: { $gt: new Date(now) } }).lean();
+    return rows.filter((c) => isWanted(c) && isCampaignFarmable({ ...c, enabled: true }, now)).map((c) => c.campaignNo);
   }
 
   // Tell one worker to stop; it leaves the list now and sits in `stopping`
@@ -719,9 +750,8 @@ class Farm {
     // VERIFIED mark counts: v1 (before 2026-10-23 PM) wrote done:true for
     // campaigns that had never been credited, so those are re-checked.
     const doneSet = new Set();
-    const progress = accountDoc.progress || {};
-    for (const [no, p] of Object.entries(progress)) {
-      if (p && p.done && p.verified) doneSet.add(Number(no));
+    for (const no of Object.keys(accountDoc.progress || {})) {
+      if (isDoneFor(accountDoc, no)) doneSet.add(Number(no));
     }
     const campaignsStore = this._campaignsStoreFor(id, doneSet);
     const client = this._clientFor(accountDoc);
@@ -813,7 +843,7 @@ class Farm {
     return {
       list: async () => {
         const rows = await this.deps.Campaign.find({ enabled: { $ne: false } }).lean();
-        return rows.map((c) => ({
+        return rows.filter(isWanted).map((c) => ({
           campaignNo: c.campaignNo,
           title: c.title,
           categoryType: c.categoryType,
@@ -968,6 +998,7 @@ class Farm {
     return accounts.map((a) => views.accountView(a, {
       ...ctx,
       worker: this.workers.get(String(a._id)) || null,
+      asleep: this.asleep.has(String(a._id)),
       codes: codesByAcc.get(String(a._id)) || 0,
     }));
   }
@@ -1030,6 +1061,12 @@ class Farm {
     }, startMs);
     this.timerHandles.push(first);
   }
+}
+
+// Only a verified mark counts (see _spawnWorker).
+function isDoneFor(account, no) {
+  const p = (account.progress || {})[no];
+  return !!(p && p.done && p.verified);
 }
 
 function msOf(d) {

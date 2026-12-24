@@ -3,6 +3,7 @@
 // calling, so nothing here can ever see a cookie or a code.
 
 const { isCampaignFarmable, isFarmableReward, CODE_TYPES } = require("./normalize");
+const { isWanted } = require("./games");
 
 const HOUR = 3600_000;
 const DAY = 24 * HOUR;
@@ -42,6 +43,7 @@ function campaignWhy(c, now) {
   if (!rewards.some(isCode)) return "In-game rewards only (no codes)";
   if (!rewards.some(isFarmableReward)) return "Every code is gone";
   if (!isCampaignFarmable({ ...c, enabled: true }, now)) return "Not farmable";
+  if (!isWanted(c)) return "Not a game that sells (add it by number to farm it)";
   return "";
 }
 
@@ -61,16 +63,17 @@ function progressView(progress) {
   return out;
 }
 
-function whyIdle(a, { switchOn, egressOk }) {
+function whyIdle(a, { switchOn, egressOk, asleep }) {
   if (a.sold) return "Sold";
   if (a.paused) return "Paused";
   if (a.status === "not_logged_in") return "Logged out — re-import its cookie";
   if (!switchOn) return "Farm is switched off";
   if (!egressOk) return "Egress is down";
+  if (asleep) return "Asleep until a game that sells has an event";
   return "Starting…";
 }
 
-function accountView(a, { worker, codes = 0, switchOn, egressOk, now }) {
+function accountView(a, { worker, codes = 0, switchOn, egressOk, asleep = false, now }) {
   const running = !!worker;
   const imported = ms(a.cookieAt);
   const dead = a.status === "not_logged_in" ? ms(a.unusableSince) : null;
@@ -86,7 +89,7 @@ function accountView(a, { worker, codes = 0, switchOn, egressOk, now }) {
     paused: !!a.paused,
     note: a.note || "",
     running,
-    why: running ? "" : whyIdle(a, { switchOn, egressOk }),
+    why: running ? "" : whyIdle(a, { switchOn, egressOk, asleep }),
     current: running ? (worker.current || null) : null,
     progress: progressView(a.progress),
     codes,
