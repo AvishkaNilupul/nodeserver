@@ -32,6 +32,8 @@ const soopCampaignSchema = new mongoose.Schema(
     broadIdList: { type: Array, default: [] },
     itemList: { type: Array, default: [] },
     seenAt: { type: Date, default: Date.now },
+    // When the owner was told about it (utils/soop/dropAlert.js).
+    dropAlertAt: { type: Date, default: null },
   },
   { timestamps: true },
 );

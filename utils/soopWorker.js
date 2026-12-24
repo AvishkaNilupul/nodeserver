@@ -6,6 +6,7 @@
 // interruptible through `signal`, so a stop takes effect at once, and every
 // decision is reported through `onEvent` as a plain sentence the panel can show.
 const { isAuthError, isEgressError } = require("./soop/errors");
+const { takes, firstGame, rankOf } = require("./soop/gameIdentity");
 
 const DEFAULT_TIMINGS = {
   pollMs: 60000, // how often the mission counter is read while farming
@@ -211,11 +212,8 @@ async function runSession(opts) {
   // SOOP can flag a campaign live hours before its window opens; nothing is
   // counted until the start, so it is not farmable before then.
   const started = (c) => !c.startAt || new Date(c.startAt).getTime() - 120000 <= clock.now();
-  // 0 for the bot's priority game, 1 for everything else.
-  const rank = (c) =>
-    plan.priorityGameNo && String(c.gameNo) === String(plan.priorityGameNo) ? 0 : 1;
-  const matches = (c) =>
-    c.guaranteed && wanted(c) && (plan.mode === "auto" || String(c.gameNo) === String(plan.gameNo));
+  const rank = (c) => rankOf(plan, c); // lowest first (soop/gameIdentity.js)
+  const matches = (c) => takes(plan, c) && wanted(c);
 
   // -> { camp, channel } | { wait: detail, startAt? } | { finished } | { ended }
   async function choose(client) {
@@ -279,10 +277,13 @@ async function runSession(opts) {
   // live, with a channel really on air? (Without the channel check an account
   // would bounce between the two every poll.) -> the campaign, or null
   async function priorityLive(client, current) {
-    if (!plan.priorityGameNo || plan.mode === "campaign" || rank(current) === 0) return null;
+    if (!firstGame(plan) || plan.mode === "campaign" || rank(current) === 0) return null;
     const list = await campaigns().catch(() => null);
     if (!list) return null;
-    for (const c of list.filter((x) => matches(x) && rank(x) === 0 && x.live && started(x) && !isDone(x))) {
+    const better = list
+      .filter((x) => matches(x) && rank(x) < rank(current) && x.live && started(x) && !isDone(x))
+      .sort((a, b) => rank(a) - rank(b));
+    for (const c of better) {
       if (await pickChannel(client, c, clock.now).catch(() => null)) return c;
     }
     return null;

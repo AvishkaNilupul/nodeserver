@@ -19,6 +19,8 @@ const { createActivityLog } = require("./soop/activity");
 const { createInventoryService } = require("./soop/inventory");
 const { createHealthService } = require("./soop/health");
 const { createLoginAlert } = require("./soop/loginAlert");
+const { createDropAlert } = require("./soop/dropAlert");
+const { takes } = require("./soop/gameIdentity");
 const { createAutoClaimer } = require("./soop/autoClaim");
 const { createMetrics } = require("./soop/metrics");
 const { isAuthError, plainMessage } = require("./soop/errors");
@@ -60,6 +62,8 @@ const PAGE_SCAN_MS = 300000;
 const PRIME_PACE_MS = 3000;
 // How often the login alert looks for logins that stopped being able to farm.
 const LOGIN_ALERT_MS = 60000;
+// How often new campaigns are looked over for one a bot may be missing.
+const DROP_ALERT_MS = 5 * 60000;
 // Automatic claiming (./soop/autoClaim.js). A reward is claimed right after the
 // read that follows its step; SOOP hands one out a minute or two after the
 // step, so a read that found nothing new looks again this much later, twice.
@@ -159,6 +163,11 @@ class SoopFarm {
     });
     this.metrics = createMetrics();
     this.loginAlert = createLoginAlert({ activity: this.activity });
+    this.dropAlert = createDropAlert({
+      activity: this.activity,
+      campaigns: () => this.store.all(),
+      bots: () => [...this.bots.values()].filter((b) => b.active),
+    });
     this.autoClaim = createAutoClaimer({
       inventory: this.inventory,
       activity: this.activity,
@@ -206,6 +215,7 @@ class SoopFarm {
     this._every(SWITCH_LOOK_MS, () => this._followSwitch());
     this._every(PROGRESS_FLUSH_MS, () => this._flushProgress());
     this._every(LOGIN_ALERT_MS, () => this.loginAlert.pass());
+    this._every(DROP_ALERT_MS, () => this.dropAlert.pass());
     this._every(this.timings.claimSweepMs ?? CLAIM_SWEEP_MS, () => this._claimSweep());
     // The health service only sweeps on its interval, and this process restarts
     // more often than that — so check every login once, shortly after boot.
@@ -719,7 +729,7 @@ class SoopFarm {
         const hit =
           bot.mode === "campaign"
             ? String(c.dropsIdx) === String(bot.dropsIdx)
-            : c.guaranteed && (bot.mode === "auto" || String(c.gameNo) === String(bot.gameNo));
+            : takes(bot, c);
         if (hit) botIds.set(c.dropsIdx, [...(botIds.get(c.dropsIdx) || []), bot.id]);
       }
     }

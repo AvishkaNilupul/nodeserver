@@ -5,6 +5,7 @@ const SoopAccount = require("../../models/SoopAccount");
 const SoopFarmTask = require("../../models/SoopFarmTask");
 const { canFarm } = require("./farmViews");
 const { goalOf } = require("../soopWorker");
+const { takes, rankOf } = require("./gameIdentity");
 
 // How often the watcher re-reads the campaign list while bots are asleep.
 const WATCH_SOON_MS = 60000; // a campaign starts within 15 minutes
@@ -160,10 +161,9 @@ module.exports = {
     }
     return list.filter(
       (c) =>
-        c.guaranteed &&
+        takes(bot, c) &&
         (c.steps || []).length > 0 &&
-        (!bot.codesOnly || !c.needsLink) &&
-        (bot.mode === "auto" || String(c.gameNo) === String(bot.gameNo)),
+        (!bot.codesOnly || !c.needsLink),
     );
   },
 
@@ -187,7 +187,7 @@ module.exports = {
     const todo = open.filter((c) => !reached(c));
     if (!todo.length) return { ...ref(open[0]), detail: "Everything is farmed — sleeping until the next campaign" };
     // A campaign that left SOOP's list has no trustworthy live flag: try it.
-    const rank = (c) => (bot.priorityGameNo && String(c.gameNo) === String(bot.priorityGameNo) ? 0 : 1);
+    const rank = (c) => rankOf(bot, c);
     // Listed-and-live before delisted (whose state is only a guess), then the priority game.
     const guess = (c) => (c.filter === "unlisted" ? 1 : 0);
     // SOOP can flag a campaign live hours before its window opens; it is not farmable until then.
