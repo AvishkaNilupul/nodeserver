@@ -115,13 +115,16 @@ async function buildCodeCover(
   { marketplace = "eldorado", setImage = require("./setImage"), sharp = require("sharp") } = {},
 ) {
   if (
-    !["eldorado", "playerauctions"].includes(marketplace) ||
+    !["eldorado", "playerauctions", "digiseller"].includes(marketplace) ||
     !setImage?.loadImage ||
     !setImage?.writeCoverFile
   )
     return "";
   const layout = codeLayout(product, images);
   if (!layout) return "";
+  // Plati has no older cover of its own to fall back to: when no item picture
+  // can be loaded, its tiles carry the item names.
+  if (marketplace === "digiseller") layout.namesOnly = true;
   // createCover catches errors and retains the original market-specific fallback.
   return require("./listingArt/render").render(layout, marketplace, setImage, sharp);
 }

@@ -578,7 +578,13 @@ async function publishVault(name, { set, body, title, description, priceUsd, cov
       });
       await mp.ggselEnableAutoselling(r.externalId).catch(() => {});
     } else {
-      r = await mp.digisellerPublish({ title, description, priceUsd, categories: dsCategories });
+      r = await mp.digisellerPublish({
+        title,
+        description,
+        priceUsd,
+        categories: dsCategories,
+        imagePath: cover,
+      });
     }
   } catch (e) {
     await releaseIds(ids, name + " publish failed");
@@ -620,11 +626,6 @@ async function publishVault(name, { set, body, title, description, priceUsd, cov
       };
     }
     fed = feed.fed;
-    if (cover) {
-      await mp.digisellerUploadImage(r.externalId, cover).catch((e) =>
-        console.error("noclaim plati image upload failed:", e.message),
-      );
-    }
   }
   let row;
   try {

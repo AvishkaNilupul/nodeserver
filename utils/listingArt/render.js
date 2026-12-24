@@ -193,7 +193,7 @@ async function thumbnail(ref, loadImage, sharp) {
     return "";
   }
 }
-async function strip({ tiles, event, kind }, accent, loadImage, sharp) {
+async function strip({ tiles, event, kind, namesOnly }, accent, loadImage, sharp) {
   if (tiles.every((t) => t.tier)) return tiles.map(tierCard).join("");
   const visible = visibleTiles(tiles, event ? 18 : 10);
   const cache = new Map();
@@ -204,7 +204,7 @@ async function strip({ tiles, event, kind }, accent, loadImage, sharp) {
     await Promise.all(batch.map((t) => cache.get(t.ref)));
   }
   const pictures = await Promise.all(visible.map((t) => cache.get(t.ref)));
-  if (kind === "code" && !pictures.some(Boolean)) return "";
+  if (kind === "code" && !namesOnly && !pictures.some(Boolean)) return "";
   const rows = visible.length > (event ? 6 : 5) ? 2 : 1;
   const cols = Math.ceil(visible.length / rows),
     gap = 10;
