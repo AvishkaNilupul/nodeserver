@@ -253,6 +253,20 @@ test("a random event found by another sign, and one without items, still read we
   assert.doesNotMatch(x.sent[0], /undefined|NaN|Infinity/);
 });
 
+test("a random promotion for many games is not called Overwatch; one mainly for Overwatch is", async () => {
+  const cates = (...nos) => nos.map((cateNo) => ({ cateNo, cateName: cateNo }));
+  const many = camp({ gameNo: "321", giveCon: "draw", title: "N커넥터 전용 드롭스 5회차", cateList: cates("00040004", "00040005", "00040058") });
+  const main = camp({ gameNo: null, giveCon: "none", title: "커피 드롭스", cateList: cates("00040058", "00040005") });
+  const x = alerts([many]);
+  await x.pass();
+  assert.deepEqual(x.sent, []);
+  const y = alerts([main]);
+  await y.pass();
+  assert.equal(y.sent.length, 1);
+  // A guaranteed drop with Overwatch anywhere in its list is still farmed.
+  assert.equal(takes(ONLY, camp({ gameNo: "321", cateList: cates("00040004", "00040058") })), true);
+});
+
 test("a random event SOOP turns into a guaranteed one is announced as an event too", async () => {
   const rows = [camp({ gameNo: "12", giveCon: "none" })];
   const x = alerts(rows);

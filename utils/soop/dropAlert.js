@@ -128,8 +128,10 @@ function createDropAlert({ models, send, activity, campaigns, bots, now = Date.n
     const count = (list) => new Set(list.flatMap((b) => b.accountIds)).size;
     const takers = count(active.filter(able));
     const base = { c, takers, total: count(active) };
+    // Random events: the main category only. A Nexon promotion for viewers of 34
+    // games, Overwatch among them, is not an Overwatch event (2026-12-24).
+    if (!c.guaranteed) return signOf({ ...c, cateNos: [] }, OVERWATCH) ? { ...base, kind: "random" } : null;
     const sign = signOf(c, OVERWATCH);
-    if (!c.guaranteed) return sign ? { ...base, kind: "random" } : null;
     if (sign) {
       if (!takers) return { ...base, kind: "blocked" };
       return { ...base, kind: sign === "number" ? "event" : "renamed" };
