@@ -13,6 +13,7 @@
 // (../soopFarm.js) all decide through here, so they cannot disagree.
 
 const OVERWATCH = "12";
+const CALL_OF_DUTY = "445"; // Modern Warfare 4's number, the only one SOOP has used (2026-10-17)
 
 const SIGNS = {
   [OVERWATCH]: {
@@ -20,6 +21,13 @@ const SIGNS = {
     channels: ["owesports"], // the official channel: on every campaign that lists channels
     words: /over\s*watch|오버\s*워치|옵치|OWCS|OWWC/i,
     title: /\bOW2?\b/, // capitals only, and only in the title
+  },
+  // No bot is set to it; the owner is told about its drops (./dropAlert.js).
+  [CALL_OF_DUTY]: {
+    cateNos: ["00040426", "00040108", "00360103"], // Modern Warfare 4, Call of Duty, Mobile
+    channels: [],
+    words: /call\s*of\s*duty|콜\s*오브\s*듀티|콜옵|war\s*zone|워존|black\s*ops|블랙\s*옵스|modern\s*warfare|모던\s*워페어/i,
+    title: /\bCOD\b|\bMW\s?4\b|\bBO\s?7\b/,
   },
 };
 
@@ -53,4 +61,4 @@ function rankOf(plan, c) {
   return sign === "number" ? 0 : sign ? 1 : 2;
 }
 
-module.exports = { OVERWATCH, signOf, takes, firstGame, rankOf };
+module.exports = { OVERWATCH, CALL_OF_DUTY, signOf, takes, firstGame, rankOf };

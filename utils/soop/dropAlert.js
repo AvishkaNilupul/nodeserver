@@ -3,17 +3,20 @@
 // there is time to get ready, and any drop most accounts may be missing. SOOP
 // has listed events 2 to 10 days ahead.
 //
-// Five cases, each said once per campaign. The first four are guaranteed drops:
+// Six cases, each said once per campaign. All but the last are guaranteed drops:
 //   event    an Overwatch event the bots will farm by themselves
 //   blocked  an Overwatch drop no running bot can take
 //   renamed  an Overwatch drop SOOP filed under another number: it is farmed,
 //            but the code shop files codes by that number
 //   unknown  a game never seen before that one-game bots skip: it could be
 //            Overwatch under a name nobody has taught ./gameIdentity.js
+//   cod      a Call of Duty drop, which the Overwatch-only accounts skip. Its
+//            number was stored for a voucher raffle in October 2026, so
+//            "unknown" would never fire for it (owner asked 2026-12-25)
 //   random   an Overwatch event that promises no reward for watching. No bot
 //            farms those (they gave vouchers and coffee so far); the owner
 //            decides if one ever holds a game item
-const { OVERWATCH, signOf, takes } = require("./gameIdentity");
+const { OVERWATCH, CALL_OF_DUTY, signOf, takes } = require("./gameIdentity");
 const { createTelegramSend } = require("./loginAlert");
 
 // Only campaigns first seen this recently: nothing old is announced on a start.
@@ -52,12 +55,13 @@ function watchTime(minutes) {
 function describeEvent({ c, takers, total }, now) {
   const names = (c.items || []).map((i) => i.name).filter(Boolean);
   const start = c.startAt ? `Starts ${jst(c.startAt)} (${until(c.startAt, now)})` : "Start not given";
+  const steps = c.steps || [];
   return [
     `• ${nameOf(c)}`,
     `  ${start}${c.endAt ? `, ends ${jst(c.endAt)}` : ""}`,
-    `  ${names.length} reward${names.length === 1 ? "" : "s"} for ${watchTime(Math.max(...c.steps))} of watching: ` +
-      names.slice(0, 4).join(", ") + (names.length > 4 ? ` and ${names.length - 4} more` : ""),
-    `  ${takers} of ${accounts(total)} will farm it.`,
+    `  ${names.length} reward${names.length === 1 ? "" : "s"}${steps.length ? ` for ${watchTime(Math.max(...steps))} of watching` : ""}: ` +
+      (names.slice(0, 4).join(", ") || "not given") + (names.length > 4 ? ` and ${names.length - 4} more` : ""),
+    takers || !c.needsLink ? `  ${takers} of ${accounts(total)} will farm it.` : "  No account will farm it: it needs a linked game account.",
   ].join("\n");
 }
 
@@ -68,6 +72,18 @@ function eventMessage(found, now) {
     `SOOP farm: ${found.length === 1 ? "a new Overwatch event is" : found.length + " new Overwatch events are"} listed`,
     ...lines,
     "The farm joins by itself. Ask Claude for a readiness check before it starts.",
+  ].join("\n");
+}
+
+function codMessage(found, now) {
+  const lines = found.slice(0, SHOWN).map((f) => describeEvent(f, now));
+  if (found.length > SHOWN) lines.push(`…and ${found.length - SHOWN} more.`);
+  return [
+    `SOOP farm: ${found.length === 1 ? "a new Call of Duty drop is" : found.length + " new Call of Duty drops are"} listed`,
+    ...lines,
+    found.every((f) => f.takers >= f.total)
+      ? "The farm joins by itself."
+      : "The other accounts are not set to farm Call of Duty. If you want more on it, ask Claude before it starts.",
   ].join("\n");
 }
 
@@ -136,6 +152,8 @@ function createDropAlert({ models, send, activity, campaigns, bots, now = Date.n
       if (!takers) return { ...base, kind: "blocked" };
       return { ...base, kind: sign === "number" ? "event" : "renamed" };
     }
+    // The main category only, as for random events above.
+    if (signOf({ ...c, cateNos: [] }, CALL_OF_DUTY)) return { ...base, kind: "cod" };
     if (takers >= base.total) return null; // every account farms it anyway
     // An hour's grace: the days of one event are listed minutes apart.
     return (await seenBefore(c.gameNo, new Date(ms(row.createdAt) - 3600 * 1000))) ? null : { ...base, kind: "unknown" };
@@ -170,9 +188,11 @@ function createDropAlert({ models, send, activity, campaigns, bots, now = Date.n
     for (const key of fine) settled.add(key);
     const events = found.filter((f) => f.kind === "event");
     const random = found.filter((f) => f.kind === "random");
-    const odd = found.filter((f) => f.kind !== "event" && f.kind !== "random");
+    const cod = found.filter((f) => f.kind === "cod");
+    const odd = found.filter((f) => !["event", "random", "cod"].includes(f.kind));
     // Apart, so an event is never buried among drops to look at.
     if (events.length) await tell(events, eventMessage(events, at), at);
+    if (cod.length) await tell(cod, codMessage(cod, at), at);
     if (odd.length) await tell(odd, message(odd), at);
     if (random.length) await tell(random, randomMessage(random, at), at, "randomAlertAt");
     return { sent: found.length };
@@ -205,4 +225,4 @@ function createDropAlert({ models, send, activity, campaigns, bots, now = Date.n
   return { pass };
 }
 
-module.exports = { createDropAlert, message, eventMessage, randomMessage, FRESH_MS };
+module.exports = { createDropAlert, message, eventMessage, codMessage, randomMessage, FRESH_MS };
