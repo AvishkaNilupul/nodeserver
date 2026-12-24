@@ -8,7 +8,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const { normalizeCampaign } = require("../utils/soop/normalize");
 const { signOf, takes, rankOf } = require("../utils/soop/gameIdentity");
-const { createDropAlert, message, eventMessage } = require("../utils/soop/dropAlert");
+const { createDropAlert, message, eventMessage, codMessage, randomMessage } = require("../utils/soop/dropAlert");
 const { runSession } = require("../utils/soopWorker");
 const farmBots = require("../utils/soop/farmBots");
 
@@ -126,11 +126,16 @@ const NOW = Date.parse("2026-12-24T06:00:00Z");
 function alerts(rows, { bots, fail = 0, failOn = null, history = [] } = {}) {
   const sent = [];
   const stamped = [];
+  const stamps = { dropAlertAt: new Set(), randomAlertAt: new Set() };
   let t = NOW;
+  const open = (r) => !stamps[r.guaranteed ? "dropAlertAt" : "randomAlertAt"].has(r.dropsIdx);
   const SoopCampaign = {
-    find: () => ({ select: () => ({ lean: async () => rows.filter((r) => !stamped.includes(r.dropsIdx)).map((r) => ({ dropsIdx: r.dropsIdx, createdAt: new Date(NOW - 60000) })) }) }),
+    find: () => ({ select: () => ({ lean: async () => rows.filter(open).map((r) => ({ dropsIdx: r.dropsIdx, giveCon: r.giveCon, createdAt: new Date(NOW - 60000) })) }) }),
     exists: async (q) => history.includes(q.gameNo),
-    updateMany: async (q) => void stamped.push(...q.dropsIdx.$in),
+    updateMany: async (q, u) => {
+      stamped.push(...q.dropsIdx.$in);
+      for (const id of q.dropsIdx.$in) stamps[Object.keys(u.$set)[0]].add(id);
+    },
   };
   const a = createDropAlert({
     models: { SoopCampaign },
@@ -222,9 +227,129 @@ test("a message Telegram did not take is tried again, after a pause", async () =
   assert.equal(x.sent.length, 1);
 });
 
+test("a random Overwatch event is said once, as skipped; other games' random events are not", async () => {
+  const x = alerts([
+    camp({ gameNo: "12", giveCon: "none", title: "OWCS 커피 드롭스", startDate: "2026-12-30 12:30:00", endDate: "2026-12-31 06:00:00", itemList: [{ itemName: "Genji skin", itemType: "1", giveTerm: "0" }] }),
+    camp({ gameNo: "18", giveCon: "none" }),
+    camp({ gameNo: "902", giveCon: "draw" }),
+  ]);
+  await x.pass();
+  await x.pass();
+  assert.equal(x.sent.length, 1);
+  assert.match(x.sent[0], /^SOOP farm: an Overwatch event with random rewards listed\n/);
+  assert.match(x.sent[0], /Starts 30 Dec, 12:30 JST \(in 6 days\), ends 31 Dec, 06:00 JST/);
+  assert.match(x.sent[0], /Reward: Genji skin/);
+  assert.match(x.sent[0], /The farm skips it/);
+  assert.equal(x.stamped.length, 1);
+});
+
+test("a random event found by another sign, and one without items, still read well", async () => {
+  const x = alerts([camp({ gameNo: null, giveCon: "draw", broadIdList: OW, itemList: [] }), camp({ gameNo: "12", giveCon: "none" })]);
+  await x.pass();
+  assert.equal(x.sent.length, 1);
+  assert.match(x.sent[0], /^SOOP farm: 2 Overwatch events with random rewards listed/);
+  assert.match(x.sent[0], /Reward: not given/);
+  assert.match(x.sent[0], /The farm skips these/);
+  assert.doesNotMatch(x.sent[0], /undefined|NaN|Infinity/);
+});
+
+test("a random promotion for many games is not called Overwatch; one mainly for Overwatch is", async () => {
+  const cates = (...nos) => nos.map((cateNo) => ({ cateNo, cateName: cateNo }));
+  const many = camp({ gameNo: "321", giveCon: "draw", title: "N커넥터 전용 드롭스 5회차", cateList: cates("00040004", "00040005", "00040058") });
+  const main = camp({ gameNo: null, giveCon: "none", title: "커피 드롭스", cateList: cates("00040058", "00040005") });
+  const x = alerts([many]);
+  await x.pass();
+  assert.deepEqual(x.sent, []);
+  const y = alerts([main]);
+  await y.pass();
+  assert.equal(y.sent.length, 1);
+  // A guaranteed drop with Overwatch anywhere in its list is still farmed.
+  assert.equal(takes(ONLY, camp({ gameNo: "321", cateList: cates("00040004", "00040058") })), true);
+});
+
+test("a random event SOOP turns into a guaranteed one is announced as an event too", async () => {
+  const rows = [camp({ gameNo: "12", giveCon: "none" })];
+  const x = alerts(rows);
+  await x.pass();
+  rows[0] = { ...rows[0], giveCon: "term", guaranteed: true };
+  await x.pass();
+  await x.pass();
+  assert.equal(x.sent.length, 2);
+  assert.match(x.sent[1], /a new Overwatch event is listed/);
+});
+
+test("Call of Duty is known by its number, categories and names", () => {
+  assert.equal(signOf(camp({ gameNo: "445" }), "445"), "number");
+  for (const cateNo of ["00040426", "00040108", "00360103"]) assert.equal(signOf(camp({ cateNo, cateName: "x" }), "445"), "category");
+  for (const title of ["콜 오브 듀티: 모던 워페어 4 드롭스", "콜옵 드롭스", "Call of Duty Mobile", "워존 컵", "Warzone Cup", "블랙 옵스 7", "COD NEXT", "MW4 시즌 1"]) {
+    assert.equal(signOf(camp({ title }), "445"), "name", title);
+  }
+  for (const title of ["DELTA FORCE RISE SERIES 2026 DAY 2", "서든어택 챔피언십 시즌2", "PUBG UNITED 2026", "code 이벤트", "OWCS 코리아"]) {
+    assert.equal(signOf(camp({ title }), "445"), null, title);
+  }
+  // Knowing it changes nothing for the bots that run.
+  assert.equal(takes(ONLY, camp({ gameNo: "445" })), false);
+  assert.equal(takes(ALL, camp({ gameNo: "445" })), true);
+});
+
+test("a guaranteed Call of Duty drop is announced once, though its number is known", async () => {
+  const x = alerts(
+    [
+      camp({
+        gameNo: "445", title: "콜 오브 듀티: 모던 워페어 4 드롭스", live: false,
+        startDate: "2026-12-30 12:30:00", endDate: "2026-12-31 06:00:00",
+        itemList: [{ itemName: "Ghost Helmet", itemType: "1", giveTerm: "90" }],
+      }),
+      camp({ gameNo: "18" }),
+    ],
+    { history: ["445", "18"] },
+  );
+  await x.pass();
+  await x.pass();
+  assert.equal(x.sent.length, 1);
+  assert.equal(x.stamped.length, 1);
+  assert.match(x.sent[0], /^SOOP farm: a new Call of Duty drop is listed\n/);
+  assert.match(x.sent[0], /Starts 30 Dec, 12:30 JST \(in 6 days\), ends 31 Dec, 06:00 JST/);
+  assert.match(x.sent[0], /1 reward for 1 h 30 min of watching: Ghost Helmet/);
+  assert.match(x.sent[0], /1 of 4 accounts will farm it/);
+  assert.match(x.sent[0], /The other accounts are not set to farm Call of Duty/);
+});
+
+test("a Call of Duty drop is announced even when all or none of the accounts can farm it", async () => {
+  const all = alerts([camp({ gameNo: "445" })], { bots: [{ ...ALL, accountIds: ["a"] }] });
+  await all.pass();
+  assert.match(all.sent[0], /1 of 1 account will farm it\.\nThe farm joins by itself\./);
+  const none = alerts([camp({ gameNo: "445", ingameGiveYn: "Y", itemList: [] })]);
+  await none.pass();
+  assert.match(none.sent[0], /No account will farm it: it needs a linked game account/);
+  assert.match(none.sent[0], /0 rewards: not given/);
+  assert.doesNotMatch(none.sent[0], /undefined|NaN|Infinity/);
+});
+
+test("random Call of Duty drops and promotions for many games are not announced", async () => {
+  const cateList = [{ cateNo: "00040004", cateName: "x" }, { cateNo: "00040426", cateName: "콜 오브 듀티: 모던 워페어 4" }];
+  const x = alerts([camp({ gameNo: "445", giveCon: "none" }), camp({ gameNo: "321", title: "N커넥터 드롭스", cateList })], { history: ["445", "321"] });
+  await x.pass();
+  assert.deepEqual(x.sent, []);
+});
+
+test("an Overwatch, a Call of Duty and an odd drop go out as three messages", async () => {
+  const x = alerts([camp({ gameNo: "902" }), camp({ gameNo: "445" }), camp({ gameNo: "12" })]);
+  await x.pass();
+  assert.deepEqual(x.sent.map((t) => /Overwatch event|Call of Duty|needs a look/.exec(t)[0]), ["Overwatch event", "Call of Duty", "needs a look"]);
+});
+
+test("no bot farms a random Overwatch event", () => {
+  const c = camp({ gameNo: "12", giveCon: "none" });
+  assert.equal(takes(ONLY, c), false);
+  assert.equal(takes(ALL, c), false);
+});
+
 test("the Telegram filter never mutes it", () => {
   const { classify } = require("../utils/telegramFilter");
   if (typeof classify !== "function") return;
   assert.equal(classify(message([{ c: camp(), kind: "unknown", takers: 1, total: 4 }])), "pass");
   assert.equal(classify(eventMessage([{ c: camp({ gameNo: "12" }), takers: 4, total: 4 }], NOW)), "pass");
+  assert.equal(classify(codMessage([{ c: camp({ gameNo: "445" }), takers: 1, total: 4 }], NOW)), "pass");
+  assert.equal(classify(randomMessage([{ c: camp({ gameNo: "12", giveCon: "none" }) }], NOW)), "pass");
 });

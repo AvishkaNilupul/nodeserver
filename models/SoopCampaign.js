@@ -34,6 +34,9 @@ const soopCampaignSchema = new mongoose.Schema(
     seenAt: { type: Date, default: Date.now },
     // When the owner was told about it (utils/soop/dropAlert.js).
     dropAlertAt: { type: Date, default: null },
+    // The same for an Overwatch event with random rewards. Kept apart: if SOOP
+    // turns it into a guaranteed one, that is still announced.
+    randomAlertAt: { type: Date, default: null },
   },
   { timestamps: true },
 );
