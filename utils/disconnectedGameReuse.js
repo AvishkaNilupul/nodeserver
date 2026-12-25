@@ -58,6 +58,31 @@ function indexRows(rows, keys) {
 const lookup = (index, keys) => [
   ...new Set(keys.flatMap((k) => index.get(k) || [])),
 ];
+// A context's pool rows by id and by login, positions in list order. Callers
+// ask once per account and per game; walking thousands of rows each time held
+// the whole server for up to 7.5 s (2026-12-25). Kept beside the list, never in
+// the context, and dropped with it.
+const poolIndexes = new WeakMap();
+function poolIndex(pools) {
+  let index = poolIndexes.get(pools);
+  if (!index) {
+    const at = pools.map((_, i) => i);
+    index = {
+      byId: indexRows(at, (i) => ["id:" + String(pools[i]._id)]),
+      byLogin: indexRows(at, (i) => [
+        "login:" + loginKey(pools[i].usernameLower || pools[i].username),
+      ]),
+    };
+    poolIndexes.set(pools, index);
+  }
+  return index;
+}
+// The context's row for a pool id: the first one, as Array.find gave.
+function poolById(ctx, poolId) {
+  if (!ctx) return undefined;
+  const at = poolIndex(ctx.pools).byId.get("id:" + String(poolId));
+  return at && ctx.pools[at[0]];
+}
 const botKeys = (b) => [
   b.clientSecret && "token:" + b.clientSecret,
   b.login && "login:" + loginKey(b.login),
@@ -484,16 +509,20 @@ async function forCandidates(candidates) {
       POOL_FIELDS,
     )
     .lean();
+  const at = candidates.map((_, i) => i);
+  const bySecret = indexRows(at, (i) => [candidates[i].clientSecret]);
+  const byLogin = indexRows(at, (i) => ["login:" + loginKey(candidates[i].login)]);
   const knownUserIds = new Map(
     pools.map((p) => [
       id(p._id),
-      candidates
-        .filter(
-          (c) =>
-            (c.clientSecret && c.clientSecret === p.clientSecret) ||
-            loginKey(c.login) === loginKey(p.usernameLower || p.username),
-        )
-        .map((c) => c.twitchId)
+      [
+        ...new Set([
+          ...(bySecret.get(p.clientSecret) || []),
+          ...(byLogin.get("login:" + loginKey(p.usernameLower || p.username)) || []),
+        ]),
+      ]
+        .sort((a, b) => a - b)
+        .map((i) => candidates[i].twitchId)
         .filter(Boolean),
     ]),
   );
@@ -502,13 +531,14 @@ async function forCandidates(candidates) {
   return ctx;
 }
 function candidatePool(ctx, cand) {
-  const matches = (ctx?.pools || []).filter(
-    (p) =>
-      (cand.poolAccountId && id(p._id) === id(cand.poolAccountId)) ||
-      loginKey(p.usernameLower || p.username) === loginKey(cand.login),
-  );
-  if (matches.length !== 1) return null;
-  const p = matches[0];
+  if (!ctx?.pools) return null;
+  const index = poolIndex(ctx.pools);
+  const matches = new Set([
+    ...((cand.poolAccountId && index.byId.get("id:" + id(cand.poolAccountId))) || []),
+    ...(index.byLogin.get("login:" + loginKey(cand.login)) || []),
+  ]);
+  if (matches.size !== 1) return null;
+  const p = ctx.pools[[...matches][0]];
   // A different config/live identity must not borrow a pool row's proof.
   if (
     (cand.twitchId && p.twitchId && id(cand.twitchId) !== id(p.twitchId)) ||
@@ -618,6 +648,7 @@ module.exports = {
   verifiedFromRows,
   POOL_FIELDS,
   loadEvidence,
+  poolById,
   evidenceFor,
   matchesEvidence,
   farmExclusion,
