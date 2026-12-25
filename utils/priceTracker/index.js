@@ -189,15 +189,16 @@ function* reportSteps(input, { now = null, fees = {}, sizing = {}, gameCaps = {}
   const ledger = buildLedger(input);
   yield;
   const prepared = A.prepare({ listings: input.listings, sets: input.sets, sales: ledger.sales });
+  yield;
   const venues = A.venueSummary({ sales: ledger.sales, prepared, now: t, fees });
   yield;
-  const advice = A.advise({ sales: ledger.sales, prepared, now: t, fees });
+  const advice = yield* A.adviseSteps({ sales: ledger.sales, prepared, now: t, fees });
   yield;
   const board = A.setBoard({ sales: ledger.sales, prepared, now: t, fees });
   yield;
   const curves = advice.curves;
   const ctx = { sales: ledger.sales, now: t, tr: advice.tr, fees, curves };
-  const games = G.gameBoard({
+  const games = yield* G.gameBoardSteps({
     ledger, prepared, research: input.research || [], tasks: input.tasks || [],
     signals: input.signals || [], connected: input.connected || [], now: t, fees, ctx, sizing, gameCaps,
     noClaimGames, shelfCaps, reuseOnlyGames,

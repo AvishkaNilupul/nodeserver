@@ -22,6 +22,7 @@ const { identify } = require("./setIdentity");
 const { median, quantile, band, wilson, DAY, round2 } = require("./stats");
 const { MARKETS, VENUES, feeFor, netOf, floorFor } = require("./venues");
 const pricing = require("../pricing");
+const { finish } = require("../breathe");
 
 const idStr = (x) => (x == null ? "" : String(x).toLowerCase());
 const ts = (d) => {
@@ -291,6 +292,8 @@ function buildTranslator(sales, now, windowDays = WINDOW_DAYS) {
   const allPriced = perOrder(windowed(sales, now, windowDays));
   const level2 = new Map();
   for (const mk of MARKETS) level2.set(mk, median(allPriced.filter((s) => s.market === mk).map((s) => s.priceUsd)));
+  const ordersOn = new Map(); // market -> how many of them
+  for (const s of allPriced) ordersOn.set(s.market, (ordersOn.get(s.market) || 0) + 1);
 
   const pairs = new Map();
   function pairRatio(from, to) {
@@ -320,8 +323,8 @@ function buildTranslator(sales, now, windowDays = WINDOW_DAYS) {
     }
     const a = level2.get(from);
     const b = level2.get(to);
-    const nFrom = allPriced.filter((s) => s.market === from).length;
-    const nTo = allPriced.filter((s) => s.market === to).length;
+    const nFrom = ordersOn.get(from) || 0;
+    const nTo = ordersOn.get(to) || 0;
     if (a > 0 && b > 0 && nFrom >= 10 && nTo >= 10) {
       const ratio = Math.min(CLAMP[1], Math.max(CLAMP[0], b / a));
       return { price: price * ratio, ratio, basis: "venue medians (" + nFrom + " vs " + nTo + " sales)", n: 0 };
@@ -468,6 +471,51 @@ function globalP75Of(ctx) {
   return ctx._globalP75;
 }
 
+// The exact-set sales of a build by set content and by size band, in sale order.
+// recommend() asked for both by walking every sale, once per live listing.
+function exactSalesOf(ctx) {
+  if (!ctx._exactSales) {
+    const bySet = new Map();
+    const byBand = new Map();
+    const add = (map, key, s) => {
+      if (!map.has(key)) map.set(key, []);
+      map.get(key).push(s);
+    };
+    for (const s of pricedOf(ctx)) {
+      if (!s.exact) continue;
+      add(bySet, s.contentKey, s);
+      add(byBand, s.bandKey, s);
+    }
+    ctx._exactSales = { bySet, byBand };
+  }
+  return ctx._exactSales;
+}
+
+// What the shared pricing engine says for a game on a market when nothing
+// comparable has sold: priceListing() over evidenceFromLedger(), the same answer
+// for less work. The evidence depends only on (market, game), and is the same for
+// every game with no sale at all; rebuilding and re-sorting ~2,800 prices per
+// listing and per game held the server for ~13 s an hour (measured 2026-12-25).
+// The engine sorts every list it is given, so handing them over sorted changes
+// nothing but the time it takes.
+function enginePriceOf(ctx, { market, gameKey, itemCount }) {
+  if (!ctx._engine) ctx._engine = { games: null, evidence: new Map(), prices: new Map() };
+  const E = ctx._engine;
+  if (!E.games) E.games = new Set(pricedOf(ctx).map((s) => s.gameKey));
+  const game = gameKey && E.games.has(gameKey) ? gameKey : "";
+  const evKey = JSON.stringify([market, game]);
+  const key = JSON.stringify([market, game, itemCount]);
+  if (!E.prices.has(key)) {
+    if (!E.evidence.has(evKey)) {
+      const ev = evidenceFromLedger(ctx.sales, ctx.now, { market, gameKey: game }, pricedOf(ctx));
+      for (const k of ["platformGame", "game", "platform", "global"]) ev[k].sort((a, b) => a - b);
+      E.evidence.set(evKey, ev);
+    }
+    E.prices.set(key, pricing.priceListing({ evidence: E.evidence.get(evKey), itemCount, marketplace: market }));
+  }
+  return E.prices.get(key);
+}
+
 /**
  * What should this exact offer cost on this market?
  *
@@ -476,13 +524,13 @@ function globalP75Of(ctx) {
  *                         floorUsd, setMinUsd, venueMinUsd, ageDays, origin, soldHere }
  */
 function recommend(ctx, q) {
-  const { sales, now, tr } = ctx;
+  const { tr } = ctx;
   const market = q.market;
   const id = q.id;
   const reasons = [];
-  const priced = pricedOf(ctx);
-  const sameSet = id.exact && id.contentKey ? priced.filter((s) => s.exact && s.contentKey === id.contentKey) : [];
-  const bandSales = id.bandKey && !id.bandKey.endsWith("|?") ? priced.filter((s) => s.bandKey === id.bandKey && s.exact) : [];
+  const exactSales = exactSalesOf(ctx);
+  const sameSet = (id.exact && id.contentKey && exactSales.bySet.get(id.contentKey)) || [];
+  const bandSales = (id.bandKey && !id.bandKey.endsWith("|?") && exactSales.byBand.get(id.bandKey)) || [];
 
   let anchor = 0;
   let basis = "none";
@@ -553,8 +601,7 @@ function recommend(ctx, q) {
     // Last resort: the existing engine, fed from THIS ledger so there is one
     // source of evidence, not two.
     try {
-      const ev = evidenceFromLedger(sales, now, { market, gameKey: id.gameKey }, pricedOf(ctx));
-      const r = pricing.priceListing({ evidence: ev, itemCount: id.countForBand || 1, marketplace: market });
+      const r = enginePriceOf(ctx, { market, gameKey: id.gameKey, itemCount: id.countForBand || 1 });
       if (r && r.price > 0) {
         anchor = r.price;
         basis = "engine (" + r.basis + ")";
@@ -669,9 +716,16 @@ function curvesFor({ prepared, now, origin = "auto" }) {
  * because manual and no-claim prices are the owner's (feedback_manual_listings_
  * never_repriced) and Digiseller is blocked.
  */
-function advise({ sales, prepared, now, fees }) {
+function advise(input) {
+  return finish(adviseSteps(input));
+}
+
+// The same, in steps the server can pause between.
+function* adviseSteps({ sales, prepared, now, fees }) {
   const tr = buildTranslator(sales, now);
+  yield;
   const curves = curvesFor({ prepared, now });
+  yield;
   const ctx = { sales, now, tr, fees, curves };
   const rows = [];
   // Exact sets live at 2+ distinct prices on one market. When the owner made any
@@ -687,8 +741,10 @@ function advise({ sales, prepared, now, fees }) {
     rungs.get(k).add(Number(r.l.price));
     if (r.l.origin !== "auto") handMade.add(k);
   }
+  let asked = 0;
   for (const r of prepared.rows) {
     if (r.l.status !== "active") continue;
+    if (++asked % 50 === 0) yield;
     const set = r.l.set ? prepared.setById.get(idStr(r.l.set)) : null;
     const lk = r.market + "|" + r.id.contentKey;
     const ladderN = r.id.exact && handMade.has(lk) ? (rungs.get(lk) || new Set()).size : 0;
@@ -746,5 +802,7 @@ module.exports = {
   setBoard,
   recommend,
   advise,
+  adviseSteps,
   evidenceFromLedger,
+  enginePriceOf,
 };
