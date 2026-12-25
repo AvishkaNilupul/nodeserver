@@ -40,6 +40,8 @@ const chzzkCampaignSchema = new mongoose.Schema(
     source: { type: String, default: "scan" },
     lastSeenAt: { type: Date, default: null },
     refreshedAt: { type: Date, default: null },
+    // When the owner was told about it (utils/chzzk/eventAlert.js).
+    eventAlertAt: { type: Date, default: null },
   },
   { timestamps: true, minimize: false },
 );
