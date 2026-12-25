@@ -40,6 +40,16 @@ const MANIFEST_PASS_MAX = 40;
 // this much shorter fuse instead.
 const RETRY_MS = 10 * 60 * 1000;
 
+// Owner 2026-12-25: Telegram only for campaigns of these games. Every other
+// campaign is still catalogued, so bot waking and auto-farm are unaffected.
+// Matched on Twitch's game name ("Rainbow Six Siege", "Escape from Tarkov:
+// Arena"); the campaign's own name counts only when Twitch sends no game.
+const ALERT_GAMES = /\b(?:rainbow six|overwatch|rocket league|escape from tarkov)\b/i;
+
+function wantsAlert(o) {
+  return ALERT_GAMES.test(o.game || o.name || "");
+}
+
 const state = {
   started: false,
   running: false,
@@ -234,7 +244,7 @@ async function runOnce() {
       { $set: { active: false, status: "EXPIRED" } },
     );
 
-    for (const o of seeding ? [] : fresh) {
+    for (const o of seeding ? [] : fresh.filter(wantsAlert)) {
       await sendTelegram(
         "🟣 Twitch Drops: new campaign — " +
           o.name +
@@ -252,7 +262,7 @@ async function runOnce() {
       ).catch(() => {});
     }
 
-    for (const o of seeding ? [] : wentLive) {
+    for (const o of seeding ? [] : wentLive.filter(wantsAlert)) {
       const doc = await TwitchCampaign.findOne({
         campaignId: o.campaignId,
       }).lean();
@@ -281,8 +291,8 @@ async function runOnce() {
           active +
           " active and " +
           upcoming +
-          " upcoming drop campaign(s). You'll get a ping for every new " +
-          "campaign and when an upcoming one goes live.",
+          " upcoming drop campaign(s). You'll get a ping for new Rainbow Six, " +
+          "Overwatch, Rocket League and Tarkov campaigns, and when one goes live.",
       ).catch(() => {});
     }
 
@@ -342,4 +352,4 @@ function start() {
   if (t.unref) t.unref();
 }
 
-module.exports = { start, runOnce, status };
+module.exports = { start, runOnce, status, wantsAlert };
