@@ -38,6 +38,7 @@ const { DEFAULTS, marketsForGame } = require("./config");
 const { createLabeler, cleanLabel } = require("./labels");
 const { startingPriceUsd } = require("./startingPrice");
 const { isVoucher } = require("./vouchers");
+const { paced } = require("../breathe");
 
 const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
@@ -478,16 +479,24 @@ function createPlanner(deps = {}) {
     if (!games.length && !sellNew) return out;
     const off = Object.keys(known).filter((k) => !(known[k] && known[k].sell === true));
     const query = sellNew ? { gameNo: { $nin: off } } : { gameNo: { $in: games } };
-    const rows = await leanOf(CodeStock().find(query, ROW_FIELDS));
+    const rows = await leanOf(paced(CodeStock().find(query, ROW_FIELDS)));
 
     // Store credit (Nexon Cash, gift cards, …) is not a reward of the game its
     // stream was on: never drafted. The codes stay in stock (vouchers.js).
+    // Thousands of codes share a few hundred reward names, so each pair of
+    // names is read against the ~26 voucher patterns once.
     let vouchers = 0;
     const byGroup = new Map();
+    const voucherNames = new Map();
+    const namesVoucher = (r) => {
+      const k = JSON.stringify([text(r.nameRaw), text(r.name)]);
+      if (!voucherNames.has(k)) voucherNames.set(k, isVoucher(r.nameRaw, r.name));
+      return voucherNames.get(k);
+    };
     for (const r of rows || []) {
       const key = text(r.groupKey);
       if (!key) continue;
-      if (isVoucher(r.nameRaw, r.name)) {
+      if (namesVoucher(r)) {
         vouchers += 1;
         continue;
       }

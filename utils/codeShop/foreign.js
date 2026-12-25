@@ -31,6 +31,7 @@
 // stock row, any status, ours included (held.js asks it before a release).
 
 const slots = require("./slots");
+const { paced } = require("../breathe");
 
 const HISTORY_MAX = 20;
 const BATCH = 500;
@@ -156,9 +157,9 @@ function createForeignGuard(deps = {}) {
 
     // Stock rows first, then which of them are ours: a unit units.build
     // finishes in between is then already known as ours.
-    const listed = await SuppliedAccount.find(SCAN_FILTER, { _id: 1, offer: 1, status: 1, updatedAt: 1 })
-      .sort({ _id: 1 })
-      .lean();
+    const listed = await paced(
+      SuppliedAccount.find(SCAN_FILTER, { _id: 1, offer: 1, status: 1, updatedAt: 1 }).sort({ _id: 1 }),
+    ).lean();
     const ours = new Set((await CodeStock.distinct("unit", { unit: { $ne: null } })).map(String));
     const foreign = listed.filter((r) => !ours.has(String(r._id)));
     out.scanned = foreign.length;
@@ -183,7 +184,7 @@ function createForeignGuard(deps = {}) {
     // but sitting in another is held again for that one in this same run.
     out.released = await releaseLetGo(at);
 
-    const ledger = await CodeStock.find({ codeHash: { $gt: "" } }, { codeHash: 1, state: 1, unit: 1 }).lean();
+    const ledger = await paced(CodeStock.find({ codeHash: { $gt: "" } }, { codeHash: 1, state: 1, unit: 1 })).lean();
     const byHash = new Map(ledger.map((r) => [r.codeHash, r]));
 
     // Oldest stock row first: a code found in two of them is held for the first.

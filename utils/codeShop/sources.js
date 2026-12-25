@@ -16,6 +16,7 @@
 const { groupKeyOf } = require("./slots");
 const tiktok = require("./tiktok");
 const giveaways = require("./giveaways");
+const { paced } = require("../breathe");
 
 const CHZZK_PREFIX = "chzzk:";
 const CODE_TYPES = ["CODE_FIRST_COME", "CODE_LOTTERY"];
@@ -160,9 +161,11 @@ async function chzzkRows(deps) {
   const Campaign = chzzkModel(deps, "ChzzkCampaign");
   if (!Reward) return [];
   const rewards = await leanOf(
-    Reward
-      .find({ hasCode: true, rewardType: { $in: CODE_TYPES } })
-      .select("accountId rewardNo campaignNo title rewardType categoryId campaignTitle earnedAt codeEndAt codeEnc"),
+    paced(
+      Reward
+        .find({ hasCode: true, rewardType: { $in: CODE_TYPES } })
+        .select("accountId rewardNo campaignNo title rewardType categoryId campaignTitle earnedAt codeEndAt codeEnc"),
+    ),
   );
   if (!rewards || !rewards.length) return [];
   const nos = [...new Set(rewards.map((r) => Number(r.campaignNo)).filter(Number.isFinite))];

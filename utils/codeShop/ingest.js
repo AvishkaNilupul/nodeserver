@@ -29,6 +29,7 @@ const crypto = require("node:crypto");
 const slots = require("./slots");
 const sources = require("./sources");
 const tiktok = require("./tiktok");
+const { breathe, paced, mapPaced } = require("../breathe");
 const { PROBLEMS: HELD_PROBLEMS, releasedWhy } = require("./held");
 
 // Bounded writes: one ledger read and at most this many writes per round trip.
@@ -471,22 +472,22 @@ function createIngest(deps = {}) {
     const out = { scanned: 0, added: 0, updated: 0, held: 0, skipped: 0, rehashed: 0, revived: 0 };
 
     const inventory = await leanOf(
-      model("SoopInventoryItem").find({ kind: "code", hasCode: true }).select(INV_FIELDS),
+      paced(model("SoopInventoryItem").find({ kind: "code", hasCode: true }).select(INV_FIELDS)),
     );
-    const rows = (inventory || []).map(describe);
+    const rows = await mapPaced(inventory || [], describe);
     out.scanned = rows.length;
 
     const sold = await soldLogins();
     if (sold.size) out.held += await holdSoldLogins(sold, at);
 
     const index = await campaignIndex(rows);
-    for (const row of rows) {
+    await mapPaced(rows, (row) => {
       const c = campaignOf(index, row);
       row.campaignIdx = c ? text(c.dropsIdx) : "";
       row.campaignTitle = (c && text(c.title)) || row.dropsName;
       row.campaignEndAt = c ? dateOf(c.endDate) : null;
       row.groupKey = slots.groupKeyOf({ gameNo: row.gameNo, campaignIdx: row.campaignIdx, campaignName: row.dropsName });
-    }
+    });
     // CHZZK rows arrive with their campaign already resolved ("chzzk-<no>"),
     // so they never match a SOOP campaign or share a SOOP group or slot.
     const sourceConfig = (await configOf().get()) || {};
@@ -505,6 +506,7 @@ function createIngest(deps = {}) {
 
     // Oldest first, so of two rows holding the same code the earlier one is
     // the one that sells. Plain code-unit order: the same on every server.
+    await breathe();
     const cmpText = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
     rows.sort((a, b) => {
       const x = msOf(a.earnedAt);
@@ -519,10 +521,12 @@ function createIngest(deps = {}) {
 
     // Ordinals over every scanned row (sold logins and unreadable codes too),
     // so a reward's slot never depends on what else got skipped this run.
+    await breathe();
     const ordinals = slots.assignOrdinals(rows);
-    for (const row of rows) {
+    await breathe();
+    await mapPaced(rows, (row) => {
       row.slotKey = row.explicitSlotKey || slots.slotKeyOf(row.groupKey, row.nameRaw, ordinals.get(`${row.loginId}|${row.itemKey}`));
-    }
+    });
 
     const live = [];
     for (const row of rows) {
@@ -536,7 +540,8 @@ function createIngest(deps = {}) {
 
     const ctx = { out, at, nowMs, seen: new Set(), tally: { expired: 0, byGame: {} }, changed: [] };
     for (const batch of chunks(live, BATCH)) await batchRun(batch, ctx);
-    const scannedIds = new Set(live.map((r) => identityOf(r.loginId, r.itemKey)));
+    const scannedIds = new Set(await mapPaced(live, (r) => identityOf(r.loginId, r.itemKey)));
+    await breathe();
     for (const id of codeCache.keys()) if (!scannedIds.has(id)) codeCache.delete(id);
 
     if (ctx.changed.length) await settleChanged(ctx.changed, at, out);

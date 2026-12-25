@@ -13,6 +13,7 @@
 const mongoose = require("mongoose");
 const { planUnits } = require("./allocate");
 const sources = require("./sources");
+const { paced } = require("../breathe");
 const { createUnits } = require("./units");
 
 const HOUR_MS = 3600 * 1000;
@@ -96,7 +97,7 @@ function createFill(deps = {}) {
     const soldLogins = await sources.soldLoginIds(deps);
     const stockQuery = { state: "in_stock", slotKey: { $in: slotKeys }, codeHash: { $gt: "" } };
     if (soldLogins.length) stockQuery.loginId = { $nin: soldLogins };
-    const free = await M("CodeStock").find(stockQuery, { slotKey: 1, useBy: 1, earnedAt: 1 }).lean();
+    const free = await paced(M("CodeStock").find(stockQuery, { slotKey: 1, useBy: 1, earnedAt: 1 })).lean();
     const { plans } = planUnits({
       products: products.map((p) => ({
         id: p._id,
