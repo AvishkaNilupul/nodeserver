@@ -181,7 +181,8 @@ function validPrice(p) {
 const inboxCache = new Map(); // email -> { at, value }
 
 // { ok, reason }. The mail page can serve Steam mail only for an inbox the Mac
-// pool records as used for Steam, and it must not be another site's inbox.
+// pool records as used for Steam. SOOP sharing is owner-approved; every
+// buyer read remains restricted to Steam senders by the proxy and reader.
 async function checkInbox(email, { fresh = false } = {}) {
   const key = String(email || "").toLowerCase();
   const hit = inboxCache.get(key);
@@ -195,7 +196,7 @@ async function checkInbox(email, { fresh = false } = {}) {
     const uses = (c.uses || c.sharedWith || []).map(String);
     if (c.status !== "live") value = { ok: false, reason: "the Mac mail pool doesn't know this inbox" };
     else if (!uses.includes("steam")) value = { ok: false, reason: "the Mac mail pool has no Steam use recorded for this inbox" };
-    else if (uses.some((u) => u !== "steam")) value = { ok: false, reason: "the inbox is also used for " + uses.filter((u) => u !== "steam").join(", ") };
+    else if (uses.some((u) => u !== "steam" && u !== "soop")) value = { ok: false, reason: "the inbox is also used for " + uses.filter((u) => u !== "steam" && u !== "soop").join(", ") };
     else value = { ok: true, reason: "" };
   } catch (e) {
     value = { ok: false, reason: "the Mac mail proxy is not answering", transient: true, error: (e && e.message) || String(e) };
