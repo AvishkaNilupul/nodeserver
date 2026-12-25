@@ -181,6 +181,12 @@ settings are changed. Device alerts retry failed deliveries, deduplicate for six
 hours, and send a recovery message once healthy. Missing/corrupt optional health
 configuration cannot break normal ARP reporting.
 
+That file only works while the phone is the active device. While it waits as the
+fail-safe, `guard.py status` adds its battery (really read every ten minutes) and
+`scripts/alienware-failover.js` on the server sends the alert: at <=30% and not
+charging, again every six hours, once it is back at 40%, and when the battery
+could not be read for an hour. `options.lowBattery` in its config.json changes 30.
+
 
 Private `bonus-actions.json` binds `account`, `autoStartFreePass` and
 `claimBirthdayGift`. Free enrollment discovers the current Control Center pass

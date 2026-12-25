@@ -28,6 +28,7 @@ const DEFAULTS = {
   bothDownMs: 10 * MIN,
   remindMs: 6 * HOUR,
   minFreeMb: 1024,
+  lowBattery: 30, // percent; the phone loses 2-3 an hour, so about 12 hours before it is empty
 };
 const MODES = ["auto", "main", "backup", "off"];
 const other = (role) => (role === "main" ? "backup" : "main");
@@ -50,6 +51,7 @@ const fresh = () => ({
   moving: null,
   holdMainUntil: 0,
   workFailSince: 0,
+  noBatterySince: 0,
   told: {},
   queue: [],
 });
@@ -253,6 +255,21 @@ function createFailover({ names, call, send, save, log = () => {}, saved = null,
     return finish();
   }
 
+  // Only the waiting device: the active phone's own reporter watches its battery
+  // (phone_health.py), and nothing runs there while it waits.
+  function battery(idle) {
+    const b = last[idle] && last[idle].json && last[idle].json.battery;
+    if (!b || !b.error) s.noBatterySince = 0;
+    else if (!s.noBatterySince) s.noBatterySince = now();
+    if (!b) return; // no battery, or no answer (that has its own message)
+    const name = cap(names[idle]);
+    problem(`battery-unread-${idle}`, !!b.error && now() - s.noBatterySince >= cfg.standbyDownMs, () => `⚠️ I cannot read the battery of ${names[idle]}, so I cannot warn you when it runs low.`, `✅ I can read the battery of ${names[idle]} again.`);
+    if (b.error) return;
+    if (!b.plugged && b.percent <= cfg.lowBattery) problem(`battery-${idle}`, true, () => `🔋 ${name} is at ${b.percent}% and not charging. Please plug it in: it is the second device for Alienware.`);
+    // Well above the limit, so a loose cable does not send a message each time.
+    else if (b.percent >= cfg.lowBattery + 10) problem(`battery-${idle}`, false, null, `✅ ${name} is charged again (${b.percent}%).`);
+  }
+
   async function finish() {
     const since = (role) => (s.failSince[role] ? now() - s.failSince[role] : 0);
     const bothDown = since("main") >= cfg.bothDownMs && since("backup") >= cfg.bothDownMs;
@@ -263,6 +280,7 @@ function createFailover({ names, call, send, save, log = () => {}, saved = null,
       const j = last[role] && last[role].json;
       if (j) problem(`disk-${role}`, j.freeMb < cfg.minFreeMb, () => `⚠️ ${cap(names[role])} has only ${j.freeMb} MB of storage left.`);
     }
+    battery(idle);
     save(s);
     while (s.queue.length) {
       if (!(await send(s.queue[0]).catch(() => false))) break; // tried again next time

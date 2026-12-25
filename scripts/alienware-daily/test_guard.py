@@ -130,6 +130,62 @@ class GuardTest(unittest.TestCase):
             self.refused("bad_config", g.config)
 
 
+class BatteryTest(unittest.TestCase):
+    make = GuardTest.make
+
+    def tool(self, body):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        path = Path(folder.name) / "battery-tool"
+        path.write_text(f"#!{sys.executable}\n{body}")
+        path.chmod(0o700)
+        return path
+
+    def test_what_the_tool_says(self):
+        say = "print('{\"percentage\": 28, \"plugged\": \"%s\"}')"
+        self.assertEqual(guard.read_battery(str(self.tool(say % "UNPLUGGED"))), {"percent": 28, "plugged": False})
+        self.assertEqual(guard.read_battery(str(self.tool(say % "PLUGGED_AC"))), {"percent": 28, "plugged": True})
+
+    def test_no_tool_means_no_battery_and_a_bad_answer_is_reported(self):
+        self.assertIsNone(guard.read_battery("no-such-battery-tool"))
+        for body in ("print('')", "print('[]')", "print('{}')", "print('{\"percentage\": null, \"plugged\": \"X\"}')", "raise SystemExit(1)"):
+            self.assertEqual(guard.read_battery(str(self.tool(body))), {"error": "unreadable"}, body)
+
+    def test_a_stuck_tool_is_ended_together_with_its_helper(self):
+        tool = self.tool("import pathlib, subprocess, time\n"
+                         "p = subprocess.Popen(['sleep', '60'])\n"
+                         "pathlib.Path(__file__).with_name('pid').write_text(str(p.pid))\n")  # it ends, the helper keeps the pipe
+        started = time.monotonic()
+        self.assertEqual(guard.read_battery(str(tool), timeout=2), {"error": "unreadable"})
+        self.assertLess(time.monotonic() - started, 10)
+        helper = int(tool.with_name("pid").read_text())
+        for _ in range(30):
+            try:
+                os.kill(helper, 0)
+            except ProcessLookupError:
+                return
+            time.sleep(0.1)
+        self.fail("the helper is still there")
+
+    def test_it_is_read_every_ten_minutes_and_after_a_restart(self):
+        g, reads = self.make(), []
+
+        def read():
+            reads.append(1)
+            return {"percent": len(reads), "plugged": False}
+
+        self.assertEqual([g.battery(read)["percent"] for _ in range(3)], [1, 1, 1])
+        self.clock += 601
+        self.assertEqual(g.battery(read)["percent"], 2)
+        self.boot = "boot-2"
+        self.assertEqual(g.battery(read)["percent"], 3)
+
+    def test_a_device_without_a_battery_writes_nothing(self):
+        g = self.make()
+        self.assertIsNone(g.battery(lambda: None))
+        self.assertFalse((g.home / "battery.json").exists())
+
+
 @unittest.skipUnless(LINUX, "needs Linux process control")
 class LiveGuardTest(unittest.TestCase):
     """The real service with stand-in jobs."""
@@ -192,7 +248,8 @@ class LiveGuardTest(unittest.TestCase):
     def test_permission_starts_and_stops_the_jobs(self):
         time.sleep(1)
         self.assertEqual(self.call("status")["accounts"][0]["worker"], False)
-        self.grant(1)
+        self.assertIn("battery", self.call("status"))
+        self.assertNotIn("battery", self.grant(1), "a grant does not wait for the battery")
         self.assertTrue(self.until(lambda: self.call("status")["accounts"][0]["worker"]))
         worker, decoder, spend = self.pids()
         self.assertEqual(spend, "0")

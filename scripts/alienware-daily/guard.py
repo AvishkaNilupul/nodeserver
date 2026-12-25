@@ -50,6 +50,8 @@ RESTART_SECONDS = 15
 MAX_SKEW_SECONDS = 120
 MAX_TTL_SECONDS = 3600
 MAX_STATE_BYTES = 40 * 1024 * 1024
+BATTERY_TOOL = "termux-battery-status"
+BATTERY_SECONDS = 600
 JOBS = {"worker": ("worker.py", "worker.lock"), "reporter": ("phone_reporter.py", "reporter.lock")}
 
 # What the other device needs to carry on. Anything not listed stays local.
@@ -93,6 +95,26 @@ def read_json(path, default=None):
         return json.loads(path.read_text())
     except (OSError, ValueError):
         return default
+
+
+def read_battery(tool=BATTERY_TOOL, timeout=10):
+    """None on a device without a battery. Never raises: the status must always answer."""
+    if not shutil.which(tool):
+        return None
+    process = None
+    try:
+        process = subprocess.Popen([tool], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                   stderr=subprocess.DEVNULL, start_new_session=True)
+        row = json.loads(process.communicate(timeout=timeout)[0])
+        return {"percent": int(row["percentage"]), "plugged": row["plugged"] != "UNPLUGGED"}
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        if process:
+            # The tool starts helpers of its own; a stuck one must not stay behind.
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(process.pid, signal.SIGKILL)
+            process.stdout.close()
+            process.wait()
+        return {"error": "unreadable"}
 
 
 class Guard:
@@ -207,6 +229,18 @@ class Guard:
                 "accounts": rows, "stamp": self.stamp(), "clock": self.wall(),
                 "freeMb": shutil.disk_usage(self.base).free // 1048576,
                 "copy": read_json(self.home / "copy.json")}
+
+    def battery(self, read=read_battery):
+        """Asked for every minute, really read every ten."""
+        path = self.home / "battery.json"
+        saved = read_json(path) or {}
+        if saved.get("bootId") == self.boot() and 0 <= self.clock() - saved.get("at", -1e9) < BATTERY_SECONDS:
+            return saved.get("battery")
+        battery = read()
+        if battery:
+            with contextlib.suppress(OSError):
+                write_private(path, json.dumps({"at": self.clock(), "bootId": self.boot(), "battery": battery}).encode())
+        return battery
 
     # ---- handing the accounts over -------------------------------------------
     def export_state(self):
@@ -380,7 +414,8 @@ def main():
             data = guard.export_state()
             sys.stdout.buffer.write(data)
             return None
-        answer = {"status": guard.status,
+        # Only here: a grant or a revoke must not wait for the battery tool.
+        answer = {"status": lambda: {**guard.status(), "battery": guard.battery()},
                   "grant": lambda: guard.grant(args.epoch, args.ttl, args.sent),
                   "revoke": lambda: guard.revoke(args.epoch),
                   "import": lambda: guard.import_state(sys.stdin.buffer.read(MAX_STATE_BYTES))}[args.command]()

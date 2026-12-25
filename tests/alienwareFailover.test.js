@@ -32,7 +32,7 @@ function device(world, name, { files = 0 } = {}) {
         d.files = Number(input.toString());
         out = { ok: true, json: d.json() };
       }
-    } else out = { ok: true, json: d.json() };
+    } else out = { ok: true, json: { ...d.json(), battery: d.battery || null } };
     // It did the work, but the answer got lost.
     return d.lose ? { ok: false, json: null, error: "no_answer_in_time" } : out;
   };
@@ -219,6 +219,63 @@ test("an undelivered message is sent later", async () => {
   online = true;
   await f.step("off");
   assert.equal(t.sent.length, 1);
+});
+
+test("the waiting phone's low battery is told once, then every six hours, and when it is charged", async () => {
+  const t = await settled();
+  const phone = t.devices.backup;
+  phone.battery = { percent: 31, plugged: false };
+  await t.run(5);
+  assert.deepEqual(t.sent, []);
+  phone.battery = { percent: 30, plugged: false };
+  await t.run(300);
+  assert.equal(t.sent.length, 1);
+  assert.match(t.sent[0], /The phone is at 30% and not charging/);
+  phone.battery = { percent: 16, plugged: false };
+  await t.run(70);
+  assert.equal(t.sent.length, 2);
+  assert.match(t.sent[1], /at 16%/);
+  for (let i = 0; i < 20; i++) { // a loose cable
+    phone.battery = { percent: 17, plugged: i % 2 === 0 };
+    await t.run(1);
+  }
+  assert.equal(t.sent.length, 2);
+  phone.battery = { percent: 40, plugged: true };
+  await t.run(5);
+  assert.equal(t.sent.length, 3);
+  assert.match(t.sent[2], /charged again \(40%\)/);
+});
+
+test("the battery is the active phone's own business, and says nothing false after a move", async () => {
+  const t = await settled();
+  t.devices.backup.battery = { percent: 20, plugged: false };
+  await t.run(2);
+  assert.equal(t.sent.length, 1);
+  await t.run(3, "backup");
+  assert.equal(t.devices.backup.running(), true);
+  await t.run(500, "backup");
+  assert.equal(t.sent.filter((x) => /charg/.test(x)).length, 1);
+});
+
+test("a battery that cannot be read for an hour is told, a short failure or no battery is not", async () => {
+  const t = await settled();
+  const phone = t.devices.backup;
+  phone.battery = { error: "unreadable" };
+  await t.run(50);
+  phone.battery = { percent: 80, plugged: false };
+  await t.run(1);
+  phone.battery = { error: "unreadable" };
+  await t.run(50);
+  phone.battery = null;
+  await t.run(100);
+  assert.deepEqual(t.sent, []);
+  phone.battery = { error: "unreadable" };
+  await t.run(65);
+  assert.equal(t.sent.length, 1);
+  assert.match(t.sent[0], /cannot read the battery of the phone/);
+  phone.battery = { percent: 80, plugged: false };
+  await t.run(2);
+  assert.match(t.sent[1], /can read the battery of the phone again/);
 });
 
 test("random outages, reboots, lost answers and server restarts never run both", async () => {
