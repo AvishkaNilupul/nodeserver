@@ -93,10 +93,7 @@ module.exports = {
     await this._watch(force);
     if (!force && Date.now() - (this.invTotalsAt || 0) < TOTALS_MS - TOTALS_SLACK_MS) return;
     this.invTotalsAt = Date.now();
-    this.invTotals = await this.inventory
-      .summary()
-      .then((s) => s.totals)
-      .catch(() => this.invTotals);
+    this.invTotals = await this.inventory.totals().catch(() => this.invTotals);
   },
 
   // One wake at a time. The timer ticks every 30 s and a wake behind a slow
