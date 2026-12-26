@@ -27,6 +27,7 @@
 
 const { DEFAULTS } = require("./config");
 const sources = require("./sources");
+const { paced } = require("../breathe");
 
 const HOUR_MS = 60 * 60 * 1000;
 const HISTORY_MAX = 20;
@@ -179,7 +180,7 @@ function createReconcile(deps = {}) {
     // Read first, so no row of a sold login can go back to stock this pass.
     const soldLogins = await soldLoginIds();
 
-    const rows = await CodeStock.find(
+    const rows = await paced(CodeStock.find(
       { state: { $in: ["in_unit", "sold"] }, unit: { $ne: null } },
       {
         _id: 1,
@@ -196,7 +197,7 @@ function createReconcile(deps = {}) {
         market: 1,
         orderId: 1,
       },
-    ).lean();
+    )).lean();
 
     const byUnit = new Map();
     for (const r of rows) {

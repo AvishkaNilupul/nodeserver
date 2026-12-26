@@ -480,7 +480,7 @@ function freeReason(holding, base, gameNorm) {
   // or an engine/manual listing holds it.
   if (pool.listed === true) return "ticked listed";
   const reuse = require("./disconnectedGameReuse");
-  const originalPool = b.reuseContext?.pools.find((p) => String(p._id) === String(h.poolAccountId));
+  const originalPool = reuse.poolById(b.reuseContext, h.poolAccountId);
   if (soldForGame(pool.soldGames, reuse.unsoldGames(originalPool, gameNorm, b.reuseContext))) return "sold for this game";
   if (SPENT_NOTE_RE.test(String(pool.claimedNote || "").trim())) return "spent";
   if (pool.status !== "claimed") return "pool not claimed";
@@ -1185,8 +1185,14 @@ async function buildBase() {
   ]);
 
   const reuse = require("./disconnectedGameReuse");
-  const knownUserIds = new Map(poolRows.map((p) => [String(p._id), holdings
-    .filter((h) => String(h.poolAccountId) === String(p._id)).map((h) => h.twitchId).filter(Boolean)]));
+  const twitchIdsByPool = new Map();
+  for (const h of holdings) {
+    if (!h.twitchId) continue;
+    const pid = String(h.poolAccountId);
+    if (!twitchIdsByPool.has(pid)) twitchIdsByPool.set(pid, []);
+    twitchIdsByPool.get(pid).push(h.twitchId);
+  }
+  const knownUserIds = new Map(poolRows.map((p) => [String(p._id), twitchIdsByPool.get(String(p._id)) || []]));
   const reuseContext = reuse.enabledGames().length ? await reuse.loadEvidence(poolRows, { knownUserIds }) : null;
   if (reuseContext) {
     await reuse.loadCampaigns(reuseContext);
