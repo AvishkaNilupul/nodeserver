@@ -1,0 +1,15 @@
+# Standby SOOP egress: a local SOCKS port that leaves through the backup host.
+# Replace BACKUP_USER@BACKUP_HOST and the key path on the server.
+[Unit]
+Description=SOOP backup egress (SOCKS through the backup host)
+After=network-online.target tailscaled.service
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=/usr/bin/ssh -N -D 127.0.0.1:1086 -i KEY_PATH -o BatchMode=yes -o ExitOnForwardFailure=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 BACKUP_USER@BACKUP_HOST
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

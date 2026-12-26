@@ -1,0 +1,26 @@
+# Puts the farm on the main egress, or on the best backup that works while it is down.
+# Each route is name:local SOCKS port:country it must exit in. BACKUP2 is optional.
+# Replace APP_DIR on the server. The app needs, in its .env:
+#   SOOP_PROXY_URL=socks5h://127.0.0.1:1087
+#   SOOP_SOCKS_PORT=1087
+#   SOOP_EGRESS_STATE_FILE=/var/lib/soop-egress/state.json
+[Unit]
+Description=SOOP egress switcher (main egress, with backups)
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+WorkingDirectory=APP_DIR
+Environment=SOOP_EGRESS_STATE_FILE=/var/lib/soop-egress/state.json
+Environment="SOOP_SWITCH_MAIN=Pi:1086:LK"
+Environment="SOOP_SWITCH_BACKUP=MacBook Air M1:1088:JP"
+Environment="SOOP_SWITCH_BACKUP2=phone:1080:JP"
+StateDirectory=soop-egress
+StateDirectoryMode=0700
+ExecStart=/usr/bin/env node scripts/soop-egress-switch.js
+Restart=always
+RestartSec=2
+MemoryMax=200M
+
+[Install]
+WantedBy=multi-user.target

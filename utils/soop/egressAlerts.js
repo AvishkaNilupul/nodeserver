@@ -8,7 +8,7 @@ const MIN = 60 * 1000;
 
 const DEFAULTS = Object.freeze({
   bothDownMs: 3 * MIN, // nothing left to farm through
-  backupDownMs: 30 * MIN, // the Pi restarts often; only a lasting outage matters
+  backupDownMs: 30 * MIN, // devices restart; only a lasting outage of a spare matters
   bothReminderMs: 60 * MIN,
   backupReminderMs: 24 * 60 * MIN,
 });
@@ -17,55 +17,68 @@ const minutes = (ms) => `${Math.max(1, Math.round(ms / MIN))} min`;
 
 function createAlerts({ names, send, saved = null, now = Date.now, limits = {} } = {}) {
   const L = { ...DEFAULTS, ...limits };
-  const s = { bothAt: 0, backupAt: 0, queue: [], ...(saved && typeof saved === "object" ? saved : {}) };
+  const s = { bothAt: 0, backupAt: 0, backup2At: 0, queue: [], ...(saved && typeof saved === "object" ? saved : {}) };
+  const roles = Object.keys(names); // best first
+  const spares = roles.filter((role) => role !== "main");
   if (!Array.isArray(s.queue)) s.queue = [];
   let sending = false;
 
   const downFor = (h) => (h.ok === false && h.failingSince != null ? now() - h.failingSince : 0);
 
   function plan(snap, moved) {
-    const { main, backup } = snap.health;
+    const { health, active } = snap;
+    const why = (role) => health[role].error || "no answer";
     const out = [];
-    if (moved && moved.to === "backup") {
+    if (moved && moved.why === "down" && moved.to !== "main") {
       out.push(
-        `SOOP connection: switched to the backup (${names.backup}).\n` +
-          `The ${names.main} stopped working (${main.error || "no answer"}). Farming continues through the ${names.backup}. ` +
+        `SOOP connection: switched to the ${moved.to === "backup2" ? "second backup" : "backup"} (${names[moved.to]}).\n` +
+          `The ${names[moved.from]} stopped working (${why(moved.from)}). Farming continues through the ${names[moved.to]}. ` +
           `It goes back by itself once the ${names.main} has been stable.`,
+      );
+    } else if (moved && moved.to === "main") {
+      out.push(
+        moved.why === "recovered"
+          ? `SOOP connection: back on the ${names.main}.\nIt has been stable again, so farming returned to it. The ${names[moved.from]} is on standby.`
+          : `SOOP connection: back on the ${names.main}.\nThe ${names[moved.from]} stopped working (${why(moved.from)}).`,
       );
     } else if (moved) {
       out.push(
-        moved.why === "recovered"
-          ? `SOOP connection: back on the ${names.main}.\nIt has been stable again, so farming returned to it. The ${names.backup} is on standby.`
-          : `SOOP connection: back on the ${names.main}.\nThe ${names.backup} stopped working (${backup.error || "no answer"}).`,
+        `SOOP connection: moved from the ${names[moved.from]} to the ${names[moved.to]}.\n` +
+          `The ${names[moved.to]} has been stable again and comes first. The ${names.main} is still not back.`,
       );
     }
 
-    const both = Math.min(downFor(main), downFor(backup));
-    if (both >= L.bothDownMs) {
+    const all = Math.min(...roles.map((role) => downFor(health[role])));
+    if (all >= L.bothDownMs) {
       if (!s.bothAt || now() - s.bothAt >= L.bothReminderMs) {
         s.bothAt = now();
         out.push(
-          `SOOP connection: BOTH are down (${minutes(both)}). Farming has stopped.\n` +
-            `${names.main}: ${main.error || "no answer"}\n${names.backup}: ${backup.error || "no answer"}`,
+          `SOOP connection: ${roles.length > 2 ? `ALL ${roles.length}` : "BOTH"} are down (${minutes(all)}). Farming has stopped.\n` +
+            roles.map((role) => `${names[role]}: ${why(role)}`).join("\n"),
         );
       }
-    } else if (s.bothAt && (main.ok || backup.ok)) {
+    } else if (s.bothAt && roles.some((role) => health[role].ok)) {
       s.bothAt = 0;
-      out.push(`SOOP connection: working again through the ${names[snap.active]}.`);
+      out.push(`SOOP connection: working again through the ${names[active]}.`);
     }
 
-    // The backup alone: farming is fine, but nothing would catch the main.
-    if (main.ok && downFor(backup) >= L.backupDownMs) {
-      if (!s.backupAt || now() - s.backupAt >= L.backupReminderMs) {
-        s.backupAt = now();
-        out.push(
-          `SOOP connection: the backup (${names.backup}) has been down for ${minutes(downFor(backup))}.\n` +
-            `Farming is fine on the ${names.main}, but there is no backup until it returns.`,
-        );
+    // A spare alone: farming is fine, but one device fewer would catch a failure.
+    for (const role of spares) {
+      const key = `${role}At`;
+      if (role !== active && health[active].ok && downFor(health[role]) >= L.backupDownMs) {
+        if (!s[key] || now() - s[key] >= L.backupReminderMs) {
+          s[key] = now();
+          const ready = roles.filter((r) => r !== active && health[r].ok).map((r) => names[r]);
+          out.push(
+            `SOOP connection: the backup (${names[role]}) has been down for ${minutes(downFor(health[role]))}.\n` +
+              `Farming is fine on the ${names[active]}, ` +
+              (ready.length ? `and the ${ready.join(" and the ")} can still take over.` : "but there is no backup until it returns."),
+          );
+        }
+      } else if (s[key] && health[role].ok) {
+        s[key] = 0;
+        out.push(`SOOP connection: the backup (${names[role]}) is ready again.`);
       }
-    } else if (s.backupAt && backup.ok) {
-      s.backupAt = 0;
-      out.push(`SOOP connection: the backup (${names.backup}) is ready again.`);
     }
     return out;
   }
