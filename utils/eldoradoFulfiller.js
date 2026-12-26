@@ -989,6 +989,14 @@ async function deliverOrder(order, { dryRun, unitGapMs }) {
       return out;
     };
 
+    // This claim is not tied to the order, so an attempt that fails after it
+    // leaves the accounts reserved and the next one reserves others. An order
+    // whose chat does not exist yet cannot be sent to, so nothing is claimed for
+    // it: same error, raised before the claim instead of after it.
+    if (!order.talkJsConversationId) {
+      throw new Error("Eldorado chat: order has no talkJsConversationId");
+    }
+
     const claimed = await unclaimedOnly(await claimAccountsForSet(set, qty));
     if (claimed.length < qty) {
       // Scoped to this set, never tag-wide (see claimAccountsForSet).
@@ -1501,6 +1509,39 @@ const ALERT_REASONS = new RegExp(
   "i",
 );
 const alertedOrders = new Set();
+
+// Eldorado mints an order's chat LAZILY: a freshly paid order has no
+// talkJsConversationId until the chat is first opened (see orderChatReady in
+// eldoradoFarmService.js). Until then there is nothing to post into, and the
+// next 60-second tick after it appears delivers. That is a wait, not a failure:
+// the four orders that hit it between 2026-12-18 and 2026-12-26 all delivered
+// 67-70 s after payment, and each had already paged "the bot cannot ship it".
+//
+// It pages once the wait passes CHAT_WAIT_PAGE_MS, counted from the payment.
+// Eldorado's delivery guarantee on these orders is 20 minutes, so that leaves
+// 15 to open the order page, which starts the chat.
+const CHAT_WAIT_PAGE_MS = 5 * 60 * 1000;
+const NO_CHAT_YET = /order has no talkJsConversationId/;
+const chatWaitSince = new Map(); // orderId -> ms the wait is counted from
+
+// Both halves on purpose: another error on an order that also has no chat yet
+// is a real one and still pages at once.
+function waitingForChat(order, err) {
+  return !order.talkJsConversationId && NO_CHAT_YET.test(String((err && err.message) || ""));
+}
+
+// How long this order has been paid. An order row without a readable date is
+// counted from the first tick that saw it. `first` is true on that tick only.
+function chatWait(order, now = Date.now()) {
+  const id = String(order.id || "");
+  const first = !chatWaitSince.has(id);
+  if (first) {
+    const paidAt = Date.parse(order.deliveryStartedDate || order.createdDate || "");
+    chatWaitSince.set(id, Number.isFinite(paidAt) ? Math.min(paidAt, now) : now);
+  }
+  return { first, ms: now - chatWaitSince.get(id) };
+}
+
 const LONG_DELIVERY_STUCK = /long delivery stuck/i;
 
 function alertsOperator(reason) {
@@ -1583,7 +1624,7 @@ async function holdShortOffer(listing, set, orderId, missed) {
 
 // Returns true only on the tick that actually paged, so the tick's new log line
 // (S3) rides this same once-per-order gate instead of inventing a second one.
-async function alertUnfulfillable(order, why, { handoverUnknown = false } = {}) {
+async function alertUnfulfillable(order, why, { handoverUnknown = false, chatNotOpen = false } = {}) {
   const id = String((order && (order.id || order.orderId)) || "");
   // Once per order — and once more for an order going out one message per
   // unit: whatever stops it then (stuck, or any other reason raised while this
@@ -1591,7 +1632,9 @@ async function alertUnfulfillable(order, why, { handoverUnknown = false } = {}) 
   // earlier page said, because the buyer may now hold part of the order.
   const partSent =
     LONG_DELIVERY_STUCK.test(String(why || "")) || longDeliveryProgress.has(id);
-  const key = partSent ? id + ":long-delivery" : id;
+  // A chat that never opened is its own page too: whatever stops the order once
+  // it does open must still be heard.
+  const key = partSent ? id + ":long-delivery" : chatNotOpen ? id + ":chat" : id;
   if (!id || alertedOrders.has(key)) return false;
   alertedOrders.add(key);
   await require("./telegram")
@@ -1607,7 +1650,7 @@ async function alertUnfulfillable(order, why, { handoverUnknown = false } = {}) 
               order.title)) ||
             "(title unknown)",
         ).slice(0, 120) + "\n" +
-        "Buyer: " + ((order && (order.buyerName || order.buyer)) || "?") + "\n\n" +
+        "Buyer: " + ((order && (order.buyerUsername || order.buyerName || order.buyer)) || "?") + "\n\n" +
         "Reason: " + String(why || "").slice(0, 300) + "\n\n" +
         // S3: a kill-switch refusal has a different remedy from a missing row.
         // The accounts are on the shelf and one toggle ships them, so the
@@ -1629,6 +1672,10 @@ async function alertUnfulfillable(order, why, { handoverUnknown = false } = {}) 
             "every minute. If it has to be finished by hand, look at the chat " +
             "first and send only the missing units — the delivery guarantee " +
             "is running."
+          : chatNotOpen
+          ? "Open this order's page on Eldorado: that starts the chat, and the bot " +
+            "delivers by itself within about a minute. Nothing has been sent yet, so " +
+            "do not send it by hand as well — the delivery guarantee is running."
           : handoverUnknown
           ? "Check the order state and the buyer's chat before a manual handover. The worker will retry."
           : "This one needs delivering by hand, and the delivery guarantee is running."),
@@ -1781,6 +1828,22 @@ async function deliverPaidOrders() {
         );
     } catch (e) {
       const orderId = String(order.id || "");
+      if (waitingForChat(order, e)) {
+        const wait = chatWait(order);
+        if (wait.first) {
+          console.log("eldorado deliver " + orderId + ": waiting for Eldorado to open the order chat");
+        }
+        if (!dryRun && wait.ms >= CHAT_WAIT_PAGE_MS) {
+          await alertUnfulfillable(
+            order,
+            "The order chat is still not open " + Math.floor(wait.ms / 60000) +
+              " minutes after payment, so there is nowhere to post the delivery.",
+            { chatNotOpen: true },
+          );
+        }
+        results.push({ orderId, waiting: "chat-not-open" });
+        continue;
+      }
       console.error("eldorado deliver failed for " + orderId + ":", e.message);
       if (!dryRun) {
         await alertUnfulfillable(order, "Unexpected delivery error. See the worker log for this order.", { handoverUnknown: true });
@@ -2266,6 +2329,8 @@ module.exports = {
   alertsOperator,
   alertUnfulfillable,
   alertedOrders,
+  CHAT_WAIT_PAGE_MS,
+  chatWaitSince,
   holdShortOffer,
   shortHeldOrders,
   // Exported for tests/eldoradoLongDelivery*.test.js: the figures a long
