@@ -13,11 +13,14 @@ const DEFAULTS = Object.freeze({
   backupReminderMs: 24 * 60 * MIN,
 });
 
+// `overflow`: the switcher that only carries the accounts the first one has no
+// room for (egressLanes.js). The first one reports the devices; this one speaks
+// only when its own first choice stays away.
 const minutes = (ms) => `${Math.max(1, Math.round(ms / MIN))} min`;
 
-function createAlerts({ names, send, saved = null, now = Date.now, limits = {} } = {}) {
+function createAlerts({ names, send, saved = null, overflow = false, now = Date.now, limits = {} } = {}) {
   const L = { ...DEFAULTS, ...limits };
-  const s = { bothAt: 0, backupAt: 0, backup2At: 0, queue: [], ...(saved && typeof saved === "object" ? saved : {}) };
+  const s = { bothAt: 0, backupAt: 0, backup2At: 0, mainAt: 0, queue: [], ...(saved && typeof saved === "object" ? saved : {}) };
   const roles = Object.keys(names); // best first
   const spares = roles.filter((role) => role !== "main");
   if (!Array.isArray(s.queue)) s.queue = [];
@@ -25,7 +28,23 @@ function createAlerts({ names, send, saved = null, now = Date.now, limits = {} }
 
   const downFor = (h) => (h.ok === false && h.failingSince != null ? now() - h.failingSince : 0);
 
+  function planOverflow({ health, active }) {
+    const down = downFor(health.main);
+    if (down >= L.backupDownMs) {
+      if (s.mainAt && now() - s.mainAt < L.backupReminderMs) return [];
+      s.mainAt = now();
+      return [
+        `SOOP connection: the ${names.main} has not been able to carry the extra accounts for ${minutes(down)} (${health.main.error || "no answer"}).\n` +
+          (health[active].ok ? `They farm through the ${names[active]} until it is back.` : "They farm with all the others until it is back."),
+      ];
+    }
+    if (!s.mainAt || active !== "main" || !health.main.ok) return [];
+    s.mainAt = 0;
+    return [`SOOP connection: the ${names.main} carries the extra accounts again.`];
+  }
+
   function plan(snap, moved) {
+    if (overflow) return planOverflow(snap);
     const { health, active } = snap;
     const why = (role) => health[role].error || "no answer";
     const out = [];

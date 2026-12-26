@@ -471,3 +471,36 @@ test("alerts: a backup that is only restarting stays quiet, a lasting outage doe
   await alerts.pass(p.snapshot());
   assert.match(sent[1], /ready again/);
 });
+
+test("alerts of the overflow switcher: silent for a blip and for its spares, one message for a lasting outage", async () => {
+  let t = 0;
+  const sent = [];
+  const alerts = createAlerts({ names: { main: "MacBook", backup: "phone", backup2: "Pi" }, overflow: true, now: () => t, send: async (x) => (sent.push(x), true) });
+  const ok = { ok: true, failingSince: null };
+  let downAt = 0;
+  const dead = () => ({ ok: false, failingSince: downAt, error: "timeout" });
+  const snap = (active, main = ok, backup = ok, backup2 = ok) => ({ active, health: { main, backup, backup2 } });
+
+  await alerts.pass(snap("backup", dead()), { from: "main", to: "backup", why: "down" });
+  await alerts.pass(snap("main"), { from: "backup", to: "main", why: "recovered" });
+  t += 60 * MIN;
+  await alerts.pass(snap("main", ok, dead(), dead()));
+  assert.deepEqual(sent, [], "the first switcher reports the devices");
+
+  downAt = t;
+  t += 29 * MIN;
+  await alerts.pass(snap("backup", dead()));
+  assert.equal(sent.length, 0);
+  t += 2 * MIN;
+  for (let i = 0; i < 5; i++) await alerts.pass(snap("backup", dead()));
+  assert.deepEqual(sent, ["SOOP connection: the MacBook has not been able to carry the extra accounts for 31 min (timeout).\nThey farm through the phone until it is back."]);
+  t += 25 * 60 * MIN;
+  await alerts.pass(snap("backup", dead(), dead(), dead()));
+  assert.match(sent[1], /They farm with all the others until it is back\.$/);
+
+  await alerts.pass(snap("backup"));
+  assert.equal(sent.length, 2, "works again, but the accounts are not back on it yet");
+  await alerts.pass(snap("main"), { from: "backup", to: "main", why: "recovered" });
+  await alerts.pass(snap("main"));
+  assert.deepEqual(sent.slice(2), ["SOOP connection: the MacBook carries the extra accounts again."]);
+});

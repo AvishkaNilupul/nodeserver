@@ -8,6 +8,7 @@
 //                        are down                              (none)
 //   SOOP_EGRESS_STATE_FILE   shared with the app               (/var/lib/soop-egress/state.json)
 //   SOOP_SWITCH_CHECK_MS     time between checks               (10000)
+//   SOOP_SWITCH_OVERFLOW=1   this one carries only the overflow accounts: it reports a lasting outage, nothing else
 //   SOOP_SWITCH_QUIET=1      log alerts instead of sending them (rehearsals)
 //
 //   --once   check every egress, print the result, change nothing
@@ -56,6 +57,7 @@ async function main() {
   const alerts = createAlerts({
     names: NAMES,
     saved: saved && saved.alerts,
+    overflow: process.env.SOOP_SWITCH_OVERFLOW === "1",
     send: async (text) => {
       if (quiet) {
         console.log("[alert] " + text.replace(/\n/g, " | "));
