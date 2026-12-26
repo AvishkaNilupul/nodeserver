@@ -14,6 +14,7 @@ const twitchOauth = require("./twitchOauthRefresher");
 const { makeClient, parseCookieInput, splitCookieExports, sharedGeo } = require("./soopClient");
 const { getTransport } = require("./soop/http");
 const { createEgressRouter } = require("./soop/egressRoute");
+const { createLanes, createMoveNotice } = require("./soop/egressLanes");
 const { createCampaignStore } = require("./soop/campaignStore");
 const { createActivityLog } = require("./soop/activity");
 const { createInventoryService } = require("./soop/inventory");
@@ -63,6 +64,7 @@ const PRIME_PACE_MS = 3000;
 // How often the login alert looks for logins that stopped being able to farm.
 const LOGIN_ALERT_MS = 60000;
 // How often new campaigns are looked over for one a bot may be missing.
+const LANE_NOTICE_MS = 30000;
 const DROP_ALERT_MS = 5 * 60000;
 // Automatic claiming (./soop/autoClaim.js). A reward is claimed right after the
 // read that follows its step; SOOP hands one out a minute or two after the
@@ -103,10 +105,15 @@ autoClaimSwitch.forget = () => {
 class SoopFarm {
   constructor() {
     // Logins in SOOP_PROXY_ALT_LOGINS get the alternate egress; everyone else
-    // keeps makeClient's defaults (the SOOP_PROXY_URL transport).
+    // keeps makeClient's defaults (the SOOP_PROXY_URL transport), or the second
+    // connection's when it was placed there (./soop/egressLanes.js).
     this.egressRouter = createEgressRouter();
     this.clientFactory = (cookies, o) =>
-      makeClient(cookies, { ...o, ...this.egressRouter.optionsFor(o && o.id) });
+      makeClient(cookies, {
+        ...o,
+        ...this.lanes.optionsFor(o && o.id, this.sessions.has(o && o.id)),
+        ...this.egressRouter.optionsFor(o && o.id),
+      });
     this.clock = { now: Date.now, sleep };
     this.timings = {}; // worker timing overrides (tests)
     this.egressEpoch = createEpochReader(); // null unless SOOP_EGRESS_STATE_FILE is set
@@ -130,6 +137,9 @@ class SoopFarm {
     this.scanCursor = 0;
     this.scanFailure = null;
     this.seenEpoch = null; // see _followSwitch
+    this.seenOverflowEpoch = null;
+    this.lanes = opts.lanes || createLanes(); // one or two connections at a time
+    this.laneNotice = opts.laneNotice || createMoveNotice();
     this.sleep = new Map(); // loginId -> { at, detail, dropsIdx, title, goal, coolUntil }
     this.primed = new Set(); // accounts whose mission counters were read once this boot
     this.primeChain = Promise.resolve();
@@ -212,6 +222,8 @@ class SoopFarm {
     this.health.start();
     this._every(RECONCILE_MS, () => this._reconcile());
     this.seenEpoch = this.egressEpoch();
+    this.seenOverflowEpoch = this.lanes.epoch();
+    if (this.lanes.enabled) this._every(LANE_NOTICE_MS, () => this.laneNotice.pass());
     this._every(SWITCH_LOOK_MS, () => this._followSwitch());
     this._every(PROGRESS_FLUSH_MS, () => this._flushProgress());
     this._every(LOGIN_ALERT_MS, () => this.loginAlert.pass());
@@ -257,12 +269,15 @@ class SoopFarm {
   // sleep because the old egress had failed, instead of after their cool-down.
   async _followSwitch() {
     const epoch = this.egressEpoch();
-    if (epoch === this.seenEpoch) return;
-    const first = this.seenEpoch == null;
+    const overflowEpoch = this.lanes.epoch();
+    const main = this.seenEpoch != null && epoch != null && epoch !== this.seenEpoch;
+    const overflow = this.seenOverflowEpoch != null && overflowEpoch != null && overflowEpoch !== this.seenOverflowEpoch;
     this.seenEpoch = epoch;
-    if (first || epoch == null) return;
+    this.seenOverflowEpoch = overflowEpoch;
+    if (!main && !overflow) return;
     for (const z of this.sleep.values()) z.coolUntil = 0;
-    this.activity.add({ level: "warn", kind: "session", msg: "The farm's connection switched — every account is rejoining" });
+    const who = !this.lanes.enabled ? "every account is" : main && overflow ? "every account is" : main ? "the accounts on it are" : "the extra accounts are";
+    this.activity.add({ level: "warn", kind: "session", msg: `The farm's ${main ? "" : "second "}connection switched — ${who} rejoining` });
     await this._watch(true);
   }
 
@@ -293,14 +308,18 @@ class SoopFarm {
 
   async ensureClient(id) {
     const cached = this.clients.get(id);
-    if (cached) return cached;
+    if (cached && !this.lanes.outdated(id, this.sessions.has(id))) return cached;
+    const client = await this._loadClient(id);
+    this.clients.set(id, client);
+    return client;
+  }
+
+  async _loadClient(id) {
     const doc = await SoopAccount.findOne({ loginId: id }).select("loginId cookies").lean();
     if (!doc) throw new Error("unknown account " + id);
     const cookies = JSON.parse(decrypt(doc.cookies) || "null");
     if (!Array.isArray(cookies)) throw new Error("stored cookie for " + id + " cannot be read");
-    const client = this.clientFactory(cookies, { id });
-    this.clients.set(id, client);
-    return client;
+    return this.clientFactory(cookies, { id });
   }
 
   // One or many Cookie-Editor exports. Each is proven logged in before it is stored.
@@ -401,6 +420,7 @@ class SoopFarm {
     for (const id of list) {
       await this._stopSession(id);
       this.clients.delete(id);
+      this.lanes.forget(id);
       this.progress.delete(id);
       for (const bot of this.bots.values()) {
         if (bot.accountIds.includes(id)) {
@@ -769,11 +789,60 @@ class SoopFarm {
         minutes: 0, goal: null, since: new Date(), lastEventAt: null, credited: null,
       },
     };
+    const use = this._laneUse();
+    s.lane = this.lanes.place(id, { main: use.main.watching, overflow: use.overflow.watching });
     this.sessions.set(id, s);
     this.sleep.delete(id);
     s.promise = this._run(s, bot).catch((err) => {
       console.error("[soop] session crashed:", id, err.message);
       if (this.sessions.get(id) === s) this.sessions.delete(id);
+    });
+    return true;
+  }
+
+  // Who is on which connection now, and how it goes there (./soop/egressLanes.js).
+  _laneUse(dropsIdx = null) {
+    const use = {
+      main: { watching: 0, joined: 0, counted: 0 },
+      overflow: { watching: 0, joined: 0, counted: 0 },
+    };
+    for (const { lane, view } of this.sessions.values()) {
+      const u = use[lane] || use.main;
+      u.watching += 1;
+      if (view.state !== "farming") continue;
+      u.joined += 1;
+      if (view.credited === true && String(view.dropsIdx) === String(dropsIdx)) u.counted += 1;
+    }
+    return use;
+  }
+
+  // A watching account cannot get through, or is not counted. True when it was
+  // moved to the other connection, with a client that leaves through it.
+  async _laneTrouble(s, kind, dropsIdx) {
+    if (!this.lanes.enabled || this.sessions.get(s.id) !== s) return false;
+    const move = this.lanes.trouble(s.id, kind, this._laneUse(dropsIdx));
+    if (!move) return false;
+    s.lane = move.to; // at once: the next account in trouble counts this one there
+    try {
+      const client = await this._loadClient(s.id);
+      if (this.sessions.get(s.id) !== s) return false;
+      this.clients.set(s.id, client);
+    } catch (err) {
+      this.lanes.undo(s.id, move);
+      s.lane = move.from;
+      console.error("[soop] could not move", s.id, "to the other connection:", err.message);
+      return false;
+    }
+    this.laneNotice.add(move);
+    this.activity.add({
+      level: "warn",
+      kind: "session",
+      accountId: s.id,
+      botId: s.botId,
+      dropsIdx,
+      msg:
+        `${s.id} moved from the ${move.fromDevice || "first connection"} to the ${move.toDevice || "second connection"}: ` +
+        (kind === "flat" ? "SOOP was not counting its minutes" : "it could not keep a connection"),
     });
     return true;
   }
@@ -791,7 +860,8 @@ class SoopFarm {
         progress: this._progressApi(s.id),
         onEvent: (ev) => this._onEvent(s, ev),
         signal: s.ctrl.signal,
-        egressEpoch: () => this.egressEpoch(),
+        egressEpoch: () => (this.lanes.laneOf(s.id) === "overflow" ? `overflow:${this.lanes.epoch()}` : this.egressEpoch()),
+        onTrouble: (kind, dropsIdx) => this._laneTrouble(s, kind, dropsIdx),
         clock: this.clock,
         timings: { parkAfterIdle: PARK_AFTER_IDLE, ...this.timings },
       });
@@ -1043,11 +1113,13 @@ class SoopFarm {
     const scan = this._scanView();
     const inv = this.inventory.status();
     const claims = await this._claimsWaiting();
+    const use = this._laneUse();
     return {
       now: new Date(this.clock.now()).toISOString(),
       started: this.started,
       egress,
       egressAlt: this.egressRouter.describe(),
+      egressLanes: this.lanes.describe({ main: use.main.watching, overflow: use.overflow.watching }),
       totals: views.totalsView(accounts, this.sessions, bots, (id) => !!botOf(id)),
       accounts: accounts.map((a) => {
         const z = this.sleep.get(a.loginId);

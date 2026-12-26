@@ -134,6 +134,10 @@ async function pickChannel(client, camp, now) {
 //   resolveCampaign(dropsIdx): a campaign that left the list, or null
 //   egressEpoch(): a number that changes when the farm moves to another egress,
 //     null when no switcher is in use (soop/egressFailover.js)
+//   onTrouble(kind, dropsIdx): "link" = could not get or keep a connection,
+//     "flat" = joined and nothing is counted. Resolves true when the account was
+//     moved to the farm's other connection (soop/egressLanes.js): getClient()
+//     then answers a new client and egressEpoch() another value
 //   progress: { get(dropsIdx) -> { max, done } | null, set(dropsIdx, patch) }
 // Resolves with { reason: "stopped" | "finished" | "ended" | "auth" | "error" | "idle" }.
 // "idle": nothing to farm for `parkAfterIdle` looks in a row — the farm's
@@ -149,6 +153,7 @@ async function runSession(opts) {
     onEvent = () => {},
     signal,
     egressEpoch = () => null,
+    onTrouble = async () => false,
   } = opts;
   const clock = { now: Date.now, sleep, ...(opts.clock || {}) };
   const T = { ...DEFAULT_TIMINGS, ...(opts.timings || {}) };
@@ -182,6 +187,11 @@ async function runSession(opts) {
   // A connection that just failed is about to be replaced by the switcher, so
   // the first few failures do not send the account to sleep.
   const linkMayReturn = () => egressEpoch() != null && ++linkFails <= T.linkTries;
+  // Asked before the wait, so an account that was moved rejoins within seconds.
+  const movedAway = async (kind, camp) => {
+    const moved = await Promise.resolve(onTrouble(kind, camp ? camp.dropsIdx : null)).catch(() => false);
+    return moved === true;
+  };
   const end = (reason, detail) => {
     emit({ k: "end", reason, detail: detail || "" });
     return { reason };
@@ -437,7 +447,8 @@ async function runSession(opts) {
           : "Could not read the campaign list — retrying",
         error: e.message,
       });
-      if (!(isEgressError(e) && linkMayReturn()) && park()) return end("idle", "Could not read the campaign list");
+      const moved = isEgressError(e) && (await movedAway("link"));
+      if (!moved && !(isEgressError(e) && linkMayReturn()) && park()) return end("idle", "Could not read the campaign list");
       await waitRetry(T.idleMs);
       continue;
     }
@@ -486,6 +497,13 @@ async function runSession(opts) {
       continue;
     }
     const ref = { dropsIdx: camp.dropsIdx, title: camp.title, channel, goal: goalOf(camp, plan.target) };
+    // A stream that says it carries no drops counts nothing on any connection.
+    if (out.notCrediting && !out.saysNoDrops && (await movedAway("flat", camp))) {
+      backoff = 0;
+      emit({ k: "state", state: "waiting", detail: "SOOP is not counting minutes here — trying the other connection", ...ref });
+      await waitRetry(T.retryMs);
+      continue;
+    }
     if (out.notCrediting) {
       // Minutes were flowing and then stopped: most likely the broadcast ended,
       // so start the back-off from the short end again.
@@ -506,12 +524,13 @@ async function runSession(opts) {
     }
     if (out.egress) {
       emit({ k: "state", state: "waiting", detail: "Egress problem — " + out.egress, ...ref, error: out.egress });
-      if (!linkMayReturn() && park()) return end("idle", "Egress problem — " + out.egress);
+      if (!(await movedAway("link", camp)) && !linkMayReturn() && park()) return end("idle", "Egress problem — " + out.egress);
       await waitRetry(T.idleMs);
       continue;
     }
     emit({ k: "state", state: "waiting", detail: "Rejoining — " + out.retry, ...ref });
-    if (!(out.link && linkMayReturn()) && park()) return end("idle", "The stream went off air");
+    const moved = out.link && (await movedAway("link", camp));
+    if (!moved && !(out.link && linkMayReturn()) && park()) return end("idle", "The stream went off air");
     await waitRetry(T.retryMs);
   }
   return end("stopped");

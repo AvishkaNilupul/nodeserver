@@ -10,6 +10,9 @@ StartLimitIntervalSec=0
 ExecStart=/usr/bin/ssh -N -D 127.0.0.1:1086 -i KEY_PATH -o BatchMode=yes -o ExitOnForwardFailure=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 BACKUP_USER@BACKUP_HOST
 Restart=always
 RestartSec=10
+# One open file per connection, two connections per account: the default 1024 is full at ~500 accounts.
+# The sshd on the backup host needs the same (a drop-in for its ssh.service).
+LimitNOFILE=16384
 
 [Install]
 WantedBy=multi-user.target

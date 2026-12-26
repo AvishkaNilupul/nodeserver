@@ -194,6 +194,12 @@
     root.append(el("div", { class: "s-stack" }, first, strip, allClear, alertCard, main));
   }
 
+  // "Pi 250 · MacBook Air M1 145" while accounts watch through two connections.
+  function laneText(l) {
+    if (!l || !l.overflow || !l.overflow.watching) return "";
+    return [l.main, l.overflow].map((x, i) => (x.device || (i ? "Second connection" : "First connection")) + " " + fmt.num(x.watching)).join(" · ");
+  }
+
   function update() {
     const s = Soop.state, t = s.totals || {}, eg = s.egress || {}, sc = s.scan || {}, alerts = s.alerts || [], accounts = s.accounts || [];
     const none = !t.accounts;
@@ -211,7 +217,7 @@
     stat(st.bots, fmt.num(t.botsActive || 0), "of " + plural(t.bots || 0, "bot"), null);
     if (eg.proxied && !eg.ready) stat(st.egress, "Proxy down", "Nothing reaches SOOP", "error");
     else if (!eg.country) stat(st.egress, "Unknown", "Country not checked yet", "warn");
-    else stat(st.egress, eg.country, eg.credited === "yes" ? "Watch time is credited here" : eg.credited === "no" ? "Watch time is NOT credited here" : "Not confirmed to be credited",
+    else stat(st.egress, eg.country, laneText(s.egressLanes) || (eg.credited === "yes" ? "Watch time is credited here" : eg.credited === "no" ? "Watch time is NOT credited here" : "Not confirmed to be credited"),
       eg.credited === "yes" ? "ok" : eg.credited === "no" ? "error" : "warn");
     stat(st.scan, sc.at ? fmt.ago(sc.at) : "Never", sc.ok === false ? "Last refresh failed" : plural(sc.count != null ? sc.count : Soop.campaigns.length, "campaign"), sc.ok === false ? "warn" : null);
 
