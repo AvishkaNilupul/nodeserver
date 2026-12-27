@@ -41,11 +41,132 @@
     document
       .querySelectorAll("[data-tab]")
       .forEach((b) => b.classList.toggle("selected", b.dataset.tab === name));
-    ["accounts", "create", "activity"].forEach(
+    ["accounts", "sales", "create", "activity"].forEach(
       (id) => ($("#" + id).hidden = id !== name),
     );
   }
+  const selection = new Set();
+  let selling = false;
+  function unitFor(id) {
+    const s = state.sales;
+    return (
+      s?.units.find((u) => u.id === id) ||
+      (s?.queue.includes(id) ? { state: "queued" } : null)
+    );
+  }
+  function renderSales() {
+    const s = state.sales;
+    $('[data-tab="sales"]').hidden = !s;
+    if (!s) return;
+    $("#offerTitle").textContent = s.title;
+    $("#offerCopy").textContent = s.description;
+    $("#offerPrice").textContent = "$" + s.price.toFixed(2) + " USD";
+    $("#offerStatus").textContent = s.pending
+      ? "Checking publication"
+      : s.status + " · " + s.quantity + " on sale";
+    $("#offerLink").hidden = !s.url;
+    if (s.url) $("#offerLink").href = s.url;
+    $("#saleHealth").textContent = [
+      s.issue && "Check required — " + s.issue.replaceAll("_", " "),
+      s.command && "Waiting for " + s.command,
+      s.checkedAt && "Last check " + date(s.checkedAt),
+    ]
+      .filter(Boolean)
+      .join(" · ");
+    const list = $("#saleInventory");
+    list.replaceChildren();
+    for (const a of state.accounts) {
+      const u = unitFor(a.id);
+      const eligible =
+        !u && a.country === "US" && a.emailVerifiedAt && a.freshLoginVerifiedAt;
+      if (!eligible) selection.delete(a.id);
+      const row = node("label", null, "sale-row"),
+        box = node("input"),
+        who = node("span");
+      box.type = "checkbox";
+      box.checked = selection.has(a.id);
+      box.disabled =
+        !eligible || selling || (!box.checked && selection.size >= 2);
+      box.onchange = () => {
+        if (box.checked) selection.add(a.id);
+        else selection.delete(a.id);
+        $("#saleResult").textContent = "";
+        renderSales();
+      };
+      who.append(node("b", a.nexonTag), node("small", a.email));
+      if (u?.orderId)
+        who.append(node("small", u.orderId + " · " + date(u.soldAt)));
+      row.append(
+        box,
+        who,
+        badge(u?.state || (eligible ? "Available" : "Ineligible"), !!eligible),
+      );
+      list.append(row);
+    }
+    for (const b of document.querySelectorAll("#saleActions [data-op]")) {
+      const op = b.dataset.op;
+      b.hidden =
+        op === "cancel"
+          ? !s.queue.length
+          : op === "pause"
+            ? s.status !== "Active"
+            : op === "resume"
+              ? !["Paused", "Closed"].includes(s.status) || !s.quantity
+              : op === "sync"
+                ? !s.url && !s.pending
+                : false;
+      b.disabled =
+        selling ||
+        !!s.command ||
+        (["check", "queue"].includes(op) && !selection.size) ||
+        (op === "queue" && (!!s.queue.length || s.pending));
+    }
+  }
+  $("#saleActions").onclick = async (e) => {
+    const op = e.target.dataset.op;
+    if (!op || selling) return;
+    const ids = [...selection],
+      price = state.sales.price;
+    if (
+      op === "queue" &&
+      !confirm(
+        "Publish " +
+          ids.length +
+          " account(s) at $" +
+          price.toFixed(2) +
+          " each on Eldorado? This sends the account and seven-day viewer passwords for instant delivery. The original inbox stays private. Limited mail access can lead to removal or refund.",
+      )
+    )
+      return;
+    if (op === "resume" && !confirm("Put the remaining accounts back on sale?"))
+      return;
+    selling = true;
+    renderSales();
+    const result = $("#saleResult");
+    result.textContent =
+      op === "check" ? "Checking mailbox ownership and access…" : "Submitting…";
+    try {
+      const response = await api("/sales", {
+        op,
+        ids,
+        price,
+        limitedMail: op === "queue",
+      });
+      if (op === "queue") selection.clear();
+      result.textContent = response.checked
+        ? response.checked +
+          " checked. Login records and exclusive inbox reads passed. Gameplay is untested."
+        : "Request accepted. The worker checks for updates every minute.";
+    } catch (err) {
+      result.textContent = err.message.replaceAll("_", " ");
+    } finally {
+      selling = false;
+      await refresh();
+      renderSales();
+    }
+  };
   function render() {
+    renderSales();
     $("#total").textContent = state.accounts.length;
     $("#verified").textContent = state.accounts.filter(
       (a) => a.emailVerifiedAt,
@@ -81,7 +202,8 @@
       const td = node("td"),
         button = node("button", "View credentials");
       button.onclick = () => reveal(a.id);
-      td.append(button);
+      const reserved = unitFor(a.id);
+      td.append(reserved ? badge(reserved.state, false) : button);
       tr.append(td);
       $("#accountRows").append(tr);
     }

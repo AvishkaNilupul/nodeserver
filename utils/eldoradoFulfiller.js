@@ -541,6 +541,9 @@ async function deliverOrder(order, { dryRun, unitGapMs }) {
     if (await require("./steamSales").isSteamOffer(offerId).catch(() => false)) {
       return { orderId, skipped: "Steam account offer, delivered by Eldorado itself" };
     }
+    if (offerId && await require("../models/NexonListing").exists({ externalId: offerId })) {
+      return { orderId, skipped: "Nexon account offer, delivered by Eldorado itself" };
+    }
     if (await require('../models/LeagueListing').exists({externalId: String(offerId)})) {
       return { orderId, skipped: 'League account offer, delivered by Eldorado itself' };
     }

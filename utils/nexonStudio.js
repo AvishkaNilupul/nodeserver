@@ -109,15 +109,17 @@ function addEvent(j, type, detail = "") {
   j.events = j.events.slice(-100);
 }
 async function state() {
-  const [accounts, jobs] = await Promise.all([
+  const [accounts, jobs, sales] = await Promise.all([
     Account.find().sort({ createdAt: -1 }).limit(1000).lean(),
     Job.find().sort({ createdAt: -1 }).limit(15).lean(),
+    require("./nexonSales").overview(),
   ]);
   return {
     accounts: accounts.map(publicAccount),
     jobs: jobs.map(publicJob),
     active: publicJob(jobs.find((j) => j.active)),
     captchaMode: "manual",
+    sales,
   };
 }
 async function create(input) {
@@ -301,6 +303,9 @@ async function cancel(id) {
 }
 async function credentials(id) {
   if (!/^[a-f\d]{24}$/.test(String(id))) throw Error("account_not_found");
+  if (await require("../models/NexonListing").exists({
+    $or: [{ "units.accountId": id }, { queue: id }],
+  })) throw Error("account_reserved_for_delivery");
   const a = await Account.findById(id).select("+password");
   if (!a) throw Error("account_not_found");
   const password = decrypt(a.password);
@@ -312,6 +317,7 @@ async function credentials(id) {
   };
 }
 module.exports = {
+  mail,
   profile,
   publicAccount,
   publicJob,

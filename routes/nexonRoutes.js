@@ -41,6 +41,15 @@ function createRouter(service = require("../utils/nexonStudio")) {
     handle(() => service.state()),
   );
   router.post(
+    "/api/nexon/sales",
+    handle(async (req) => {
+      const sales = require("../utils/nexonSales");
+      const result = await sales.action(req.body);
+      if (result.accepted) sales.wake();
+      return result;
+    }),
+  );
+  router.post(
     "/api/nexon/signup",
     handle(async (req) => ({ job: await service.create(req.body) })),
   );

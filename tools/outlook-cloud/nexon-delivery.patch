@@ -1,0 +1,31 @@
+--- a/scripts/mail-dashboard.js
++++ b/scripts/mail-dashboard.js
+@@ -299,5 +299,5 @@
+     const free = accounts.filter(a => {
+       const row = a.uses || {};
+-      if (row[p]) return false;
++      if (row[p] || row.nexon?.exclusive) return false;
+       const owner = Object.keys(row).find(key => row[key] && row[key].exclusive);
+       if (owner && owner !== p && !sharedPurposes.has(p)) return false;
+@@ -559,5 +559,5 @@
+   const free = accounts.find((a) => {
+     const row = usage[a.email.toLowerCase()] || {};
+-    if (row[forPurpose]) return false;
++    if (row[forPurpose] || row.nexon?.exclusive) return false;
+     const owner = Object.keys(row).find((p) => row[p] && row[p].exclusive);
+     if (owner && owner !== forPurpose && !SHARED_PURPOSES.has(forPurpose)) return false;
+@@ -597,4 +597,7 @@
+     return res.status(400).json({ ok: false, error: "status must be ok|fail|reserved" });
+   }
++  // Nexon reservations are finalized only by the job-bound Studio endpoint.
++  if (readUsage()[String(email).toLowerCase()]?.nexon?.exclusive)
++    return res.status(409).json({ ok: false, error: "exclusive_nexon_inbox" });
+   const row = markUsage(email, forPurpose, status, detail || "", extra || null);
+   res.json({ ok: true, email, for: forPurpose, usage: row });
+@@ -618,5 +621,5 @@
+       const matchesPurpose = !forPurpose || p === forPurpose;
+       const matchesStatus = !status || meta.status === status;
+-      if (matchesPurpose && matchesStatus) {
++      if (matchesPurpose && matchesStatus && !(p === "nexon" && meta.exclusive)) {
+         cleared++;
+       } else {

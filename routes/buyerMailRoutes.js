@@ -16,12 +16,14 @@
 
 const express = require("express");
 const crypto = require("crypto");
+const { setInterval } = require("node:timers");
 const bcrypt = require("bcrypt");
 
 const BuyerMailSession = require("../models/BuyerMailSession");
 const EpicAccount = require("../models/EpicAccount");
 const SteamAccount = require("../models/SteamAccount");
 const outlook = require("../utils/outlookGraphReader");
+const nexonMail = require("../utils/nexonBuyerMail");
 
 const router = express.Router();
 
@@ -85,7 +87,9 @@ function parseCookie(req, name) {
   if (!header) return "";
   for (const kv of header.split(/;\s*/)) {
     const [k, ...rest] = kv.split("=");
-    if (k === name) return decodeURIComponent(rest.join("="));
+    if (k === name) {
+      try { return decodeURIComponent(rest.join("=")); } catch { return ""; }
+    }
   }
   return "";
 }
@@ -119,14 +123,30 @@ function isSecureRequest(req) {
 // Pull the sessionId cookie, look up the row, and bail unless it's live. The
 // returned shape is {session, epicAccount} on success, otherwise null and the
 // handler should 302 back to /mail/.
+function viewerCookie(session, expires = Date.now() + COOKIE_MAX_AGE_MS) {
+  const id = String(session._id);
+  if (session.kind !== "nexon") return id;
+  const mac = crypto.createHmac("sha256", session.passwordHash).update(id+"."+expires).digest("hex");
+  return id+"."+expires+"."+mac;
+}
+
 async function currentSession(req) {
-  const sid = parseCookie(req, COOKIE_NAME);
+  const cookie = parseCookie(req, COOKIE_NAME);
+  const [sid, expires] = cookie.split(".");
   // The cookie carries the session's Mongo ObjectId: 24 hex characters. (The
   // first version accepted only 32-64, so every signed-in buyer was sent
   // straight back to the login page.)
   if (!sid || !/^[a-f0-9]{24}$/i.test(sid)) return null;
   const session = await BuyerMailSession.findOne({ _id: sid }).catch(() => null);
   if (!session || !session.isLive()) return null;
+  if (session.kind === "nexon") {
+    if (!/^\d{13}$/.test(expires) || Number(expires) <= Date.now()) return null;
+    const expected = Buffer.from(viewerCookie(session, expires));
+    const got = Buffer.from(cookie);
+    if (got.length !== expected.length || !crypto.timingSafeEqual(got, expected)) return null;
+    return { session, epicAccount: null };
+  }
+  if (sid !== cookie) return null;
   if (session.kind === "steam") {
     const steam = await SteamAccount.findById(session.steamAccountId)
       .select("accountName stage")
@@ -206,7 +226,7 @@ function loginPage({ error, email }) {
         </form>
       </div>
       <div class="sub" style="margin-top:18px;">
-        This page shows only the emails the game store (Epic Games or Steam)
+        This page shows only the emails the game store (Epic Games, Steam or Nexon)
         sends to your account. Please change the account email to your own as
         soon as you sign in.
       </div>
@@ -217,6 +237,12 @@ function loginPage({ error, email }) {
 // Wording per session kind: which store the page shows mail from, and where
 // the buyer changes the account's email.
 const KIND_TEXT = {
+  nexon: {
+    store: "Nexon", account: "Nexon",
+    changeUrl: "https://www.nexon.com/account/en/setting/account-overview",
+    changeLabel: "Nexon Account Settings",
+    empty: "No new Nexon messages yet. Request a code in Nexon Account Settings and refresh this page.",
+  },
   epic: {
     store: "Epic Games",
     account: "Epic",
@@ -233,8 +259,8 @@ const KIND_TEXT = {
   },
 };
 
-function inboxPage({ session, epicAccount, messages, error }) {
-  const k = KIND_TEXT[session.kind === "steam" ? "steam" : "epic"];
+function inboxPage({ session, messages, error }) {
+  const k = KIND_TEXT[session.kind] || KIND_TEXT.epic;
   const items = messages
     .map(
       (m) => `
@@ -335,7 +361,15 @@ router.post("/mail/login", express.urlencoded({ extended: false }), async (req, 
       .type("html")
       .send(loginPage({ error: "Those details did not match.", email }));
   }
-  res.set("Set-Cookie", cookieHeader(String(session._id), COOKIE_MAX_AGE_MS, isSecureRequest(req)));
+  if (session.kind === "nexon" && !session.isLive()) {
+    if (session.stage === "listed") {
+      require("../utils/nexonSales").wake();
+      return res.status(409).set("Cache-Control", "no-store").type("html")
+        .send(loginPage({ error: "Your order is being confirmed. Please sign in again in a minute.", email }));
+    }
+    return res.redirect(302, "/mail/");
+  }
+  res.set("Set-Cookie", cookieHeader(viewerCookie(session), COOKIE_MAX_AGE_MS, isSecureRequest(req)));
   res.redirect(302, "/mail/inbox");
 });
 
@@ -352,6 +386,7 @@ router.get("/mail/inbox", async (req, res) => {
     // Epic sessions keep the exact call they always made; only a Steam
     // session asks for Steam's senders.
     const r =
+      session.kind === "nexon" ? await nexonMail.read(session) :
       session.kind === "steam"
         ? await outlook.readMailFor({ inboxAddress: session.inboxAddress, sinceIso, top: 20, kind: "steam" })
         : await outlook.readEpicMailFor({ inboxAddress: session.inboxAddress, sinceIso, top: 20 });
@@ -360,8 +395,8 @@ router.get("/mail/inbox", async (req, res) => {
     error = "Mailbox unavailable right now. Please try again in a minute.";
     console.warn(
       "[buyer-mail] inbox read failed",
-      session._id.toString(),
-      err && err.message,
+      session.kind === "nexon" ? "Nexon read unavailable" : session._id.toString(),
+      session.kind === "nexon" ? "" : err && err.message,
     );
   }
   await markView(session);
@@ -374,6 +409,8 @@ router.get("/mail/inbox", async (req, res) => {
 router.get("/mail/message/:id", async (req, res) => {
   const ctx = await currentSession(req);
   if (!ctx) return res.redirect(302, "/mail/");
+  // Nexon renders permitted messages inline. Never pass ids to the Epic proxy.
+  if (ctx.session.kind === "nexon") return res.redirect(302, "/mail/inbox");
   const { session } = ctx;
   try {
     const message = await outlook.readOneMessage(
@@ -399,7 +436,7 @@ router.get("/mail/message/:id", async (req, res) => {
           error: "",
         }),
       );
-  } catch (err) {
+  } catch {
     return res.redirect(302, "/mail/inbox");
   }
 });

@@ -55,7 +55,7 @@ async function sweepLiveSessions({ now = new Date(), logger = console } = {}) {
   const rows = await BuyerMailSession.find({
     revokedAt: null,
     expiresAt: { $gt: now },
-    kind: { $ne: "steam" },
+    kind: { $nin: ["steam", "nexon"] },
   })
     .limit(200) // cap one tick so a huge backlog can't melt the Graph quota
     .lean();

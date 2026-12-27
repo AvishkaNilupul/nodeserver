@@ -1,0 +1,492 @@
+"use strict";
+const { fetch } = globalThis;
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const { once } = require("node:events");
+const mongoose = require("mongoose");
+const express = require("express");
+const { MongoMemoryServer } = require("mongodb-memory-server");
+process.env.CRED_SECRET = "test-nexon-only";
+process.env.PUBLIC_BASE_URL = "https://viewer.invalid";
+const { encrypt } = require("../utils/secretBox");
+const sales = require("../utils/nexonSales");
+const eld = require("../utils/eldoradoAccountOffers");
+const Account = require("../models/NexonAccount");
+const Session = require("../models/BuyerMailSession");
+const Listing = require("../models/NexonListing");
+const studio = require("../utils/nexonStudio");
+const mail = require("../utils/nexonBuyerMail");
+const buyer = require("../routes/buyerMailRoutes");
+const worker = require("../utils/buyerSessionWatcher");
+const local = require("../tools/nexon-studio/server.cjs");
+let db, app, base;
+const originalMail = studio.mail;
+test.before(async () => {
+  db = await MongoMemoryServer.create();
+  await mongoose.connect(db.getUri("nexon-sales-test"));
+  const server = express();
+  server.use(express.urlencoded({ extended: false }), buyer);
+  app = server.listen(0, "127.0.0.1");
+  await once(app, "listening");
+  base = "http://127.0.0.1:" + app.address().port;
+});
+test.after(async () => {
+  app?.closeAllConnections();
+  app?.close();
+  await mongoose.disconnect();
+  await db?.stop();
+});
+test.beforeEach(async () => {
+  studio.mail = originalMail;
+  await Promise.all([
+    Account.deleteMany({}),
+    Listing.deleteMany({}),
+    Session.deleteMany({}),
+  ]);
+});
+function fixture() {
+  const orders = [],
+    details = {},
+    offers = [];
+  let stock = [],
+    writes = 0,
+    state = "Active";
+  function save(opts) {
+    writes++;
+    const dto = eld.offerDto(opts);
+    assert.equal(dto.details.hasOriginalEmail, false);
+    assert.equal(dto.augmentedGame.gameId, "120");
+    assert.equal(dto.augmentedGame.tradeEnvironmentId, "0");
+    assert.equal(dto.details.guaranteedDeliveryTime, "Instant");
+    assert.equal(dto.details.pricing.pricePerUnit.amount, 1.79);
+    stock = dto.accountDeliveryDetails.map((e, i) =>
+      eld.fromEntry({ ...e, id: "entry" + i }),
+    );
+  }
+  const offer = () => ({
+    id: "offer",
+    category: "Account",
+    gameId: "120",
+    tradeEnvironmentValues: [{ id: "0" }],
+    offerTitle: sales.TITLE,
+    description: sales.DESCRIPTION,
+    pricePerUnit: { currency: "USD", amount: 1.79 },
+    guaranteedDeliveryTime: "Instant",
+    hasOriginalEmail: false,
+    quantity: stock.length,
+    offerState: state,
+  });
+  const api = {
+    offerDto: eld.offerDto,
+    offerUrl: eld.offerUrl,
+    myAccountOffers: async () => offers,
+    epicPermission: async () => ({ canSell: true }),
+    uploadImage: async () => ({ largeImage: "cover.jpg" }),
+    createAccountOffer: async (opts) => {
+      save(opts);
+      offers.push(offer());
+      return { id: "offer" };
+    },
+    updateAccountOffer: async (id, opts) => {
+      assert.equal(id, "offer");
+      assert.equal(stock.length, 0);
+      save(opts);
+    },
+    getAccountEntries: async () => stock,
+    getAccountOffer: async () => offer(),
+    ordersInStates: async () => orders,
+    orderAccountDetails: async (id) => details[id],
+    resumeAccountOffer: async () => {
+      state = "Active";
+    },
+    pauseAccountOffer: async () => {
+      state = "Paused";
+    },
+  };
+  const service = sales.createService({ eld: api, inbox: async () => [] });
+  function sell(count = 1) {
+    const id = "order" + orders.length;
+    const o = {
+      id,
+      offerId: "offer",
+      state: { state: "Delivered" },
+      purchaseQuantity: count,
+      createdDate: new Date().toISOString(),
+    };
+    orders.push(o);
+    details[id] = stock.splice(0, count);
+    if (!stock.length) state = "Closed";
+    return o;
+  }
+  return {
+    api,
+    service,
+    offers,
+    orders,
+    details,
+    sell,
+    get writes() {
+      return writes;
+    },
+    get stock() {
+      return stock;
+    },
+  };
+}
+async function create(i = 1, over = {}) {
+  const a = await Account.create({
+    email: "acct" + i + "@example.invalid",
+    password: encrypt("game-fixture-" + i),
+    signupJobId: new mongoose.Types.ObjectId().toString(),
+    nexonTag: "Fixture#000" + i,
+    country: "US",
+    freshLoginVerifiedAt: new Date(),
+    emailVerifiedAt: new Date(),
+    ...over,
+  });
+  return String(a._id);
+}
+const queue = (ids) => ({ op: "queue", ids, limitedMail: true, price: 1.79 });
+async function publish(f, ids) {
+  await f.service.action(queue(ids));
+  assert.equal(await f.service.tick(), "");
+}
+const login = (e) =>
+  fetch(base + "/mail/login", {
+    method: "POST",
+    redirect: "manual",
+    body: new URLSearchParams({
+      email: e.emailLogin,
+      password: e.emailPassword,
+    }),
+  });
+const visit = (cookie, route = "/mail/inbox") =>
+  fetch(base + route, { redirect: "manual", headers: { cookie } });
+function message(at, body, from = "noreply@nexon.com") {
+  return {
+    from: { emailAddress: { address: from } },
+    subject: "Account Verification",
+    body,
+    receivedDateTime: new Date(at).toISOString(),
+    codes: ["never-return-raw-properties"],
+  };
+}
+
+test("selected US verified stock only, no mint on preflight or invalid input", async () => {
+  const f = fixture();
+  const id = await create();
+  assert.equal((await f.service.action({ op: "check", ids: [id] })).checked, 1);
+  assert.equal(await Session.countDocuments(), 0);
+  for (const ids of [
+    [],
+    [id, id],
+    ["junk"],
+    [await create(2, { country: "GB" })],
+    [await create(3, { freshLoginVerifiedAt: null })],
+    [await create(4, { password: "raw" })],
+  ])
+    await assert.rejects(f.service.action(queue(ids)));
+  await assert.rejects(
+    f.service.action({ ...queue([id]), limitedMail: false }),
+    /confirm_price/,
+  );
+  await assert.rejects(
+    f.service.action({ ...queue([id]), price: 1.59 }),
+    /confirm_price/,
+  );
+  await assert.rejects(
+    sales
+      .createService({
+        inbox: async () => {
+          throw Error("sensitive");
+        },
+      })
+      .action(queue([id])),
+    /exclusive_mail/,
+  );
+  await Session.create({
+    inboxAddress: "acct1@example.invalid",
+    passwordHash: "test",
+    kind: "steam",
+    expiresAt: new Date(Date.now() + 60000),
+  });
+  await assert.rejects(f.service.action(queue([id])), /existing_mail_session/);
+  assert.equal(f.writes, 0);
+  assert.deepEqual(local.action("POST", "/api/nexon/sales"), ["sales"]);
+  assert.equal(local.action("GET", "/api/nexon/sales"), null);
+});
+test("full two-unit offer, paid order, protected mail viewer, cancellation and expiry", async () => {
+  const f = fixture(),
+    ids = [await create(), await create(2)];
+  await publish(f, ids);
+  const e = f.stock[0];
+  assert.equal(e.accountPassword, "game-fixture-1");
+  assert.notEqual(e.accountPassword, e.emailPassword);
+  assert.equal(e.emailProviderUrl, "https://viewer.invalid/mail/");
+  assert.equal((await login(e)).status, 409);
+  await assert.rejects(studio.credentials(ids[0]), /reserved/);
+  const before = await Session.findOne({ inboxAddress: e.emailLogin });
+  assert.equal(before.isLive(), false);
+  assert.equal(before.passwordEnc, "");
+  assert.equal((await worker.sweepLiveSessions()).checked, 0);
+  const o = f.sell();
+  assert.equal(await f.service.tick(), "");
+  const row = await Session.findById(before._id);
+  assert.equal(row.isLive(), true);
+  assert.equal(row.expiresAt - row.soldAt, 7 * 86400000);
+  assert.equal(row.isLive(row.expiresAt), false);
+  assert.equal(
+    (await Session.findOne({ inboxAddress: f.stock[0].emailLogin })).isLive(),
+    false,
+  );
+  assert.equal((await visit("redeemer_mail_sid=" + row._id)).status, 302);
+  const response = await login(e);
+  assert.equal(response.status, 302);
+  const cookie = response.headers.get("set-cookie").split(";")[0];
+  const at = +row.soldAt;
+  let checks = 0;
+  studio.mail = async (path, body) => {
+    if (path === "/api/nexon/owner") {
+      checks++;
+      assert.equal(body.email, e.emailLogin);
+      return { ok: true, status: "ok" };
+    }
+    return {
+      ok: true,
+      messages: [
+        message(at, "New code <ok>"),
+        message(at - 1, "old-code"),
+        message(at, "other-store", "mail@steampowered.com"),
+        message(at, "bad-domain", "noreply@nexon.com.invalid"),
+        message(at, "wrong-sender", "support@nexon.com"),
+        message(at + 86400000, "future-mail"),
+      ],
+    };
+  };
+  const inbox = await visit(cookie);
+  assert.equal(inbox.status, 200);
+  const html = await inbox.text();
+  assert.match(html, /New code &lt;ok&gt;/);
+  assert.match(html, /Nexon Account Settings/);
+  assert.doesNotMatch(
+    html,
+    /old-code|other-store|bad-domain|wrong-sender|future-mail|never-return/,
+  );
+  assert.equal(checks, 2);
+  assert.equal((await visit(cookie, "/mail/message/guessed")).status, 302);
+  assert.equal((await visit(cookie + "x")).status, 302);
+  studio.mail = async (path) =>
+    path.includes("owner")
+      ? { ok: true, status: ++checks === 4 ? "fail" : "ok" }
+      : { ok: true, messages: [message(at, "private-mail")] };
+  const denied = await (await visit(cookie)).text();
+  assert.doesNotMatch(denied, /private-mail/);
+  assert.match(denied, /unavailable/);
+  const view = JSON.stringify(await f.service.overview());
+  for (const value of [
+    e.accountPassword,
+    e.emailPassword,
+    row.passwordHash,
+    String(row._id),
+  ])
+    assert.ok(!view.includes(value));
+  o.state.state = "Canceled";
+  await f.service.action({ op: "sync" });
+  assert.equal(await f.service.tick(), "order_needs_review");
+  assert.equal((await visit(cookie)).status, 302);
+  assert.equal((await Session.findById(row._id)).revokedReason, "refunded");
+  await assert.rejects(f.service.action(queue([ids[0]])), /already_reserved/);
+});
+test("only one concurrent publication, uncertain create recovers without reposting", async () => {
+  const f = fixture(),
+    id = await create();
+  const result = await Promise.allSettled([
+    f.service.action(queue([id])),
+    f.service.action(queue([id])),
+  ]);
+  assert.equal(result.filter((r) => r.status === "fulfilled").length, 1);
+  const send = f.api.createAccountOffer;
+  f.api.createAccountOffer = async (opts) => {
+    await send(opts);
+    throw Error("raw upstream secret");
+  };
+  await Promise.all([f.service.tick(), f.service.tick()]);
+  assert.equal(f.writes, 1);
+  assert.equal((await f.service.overview()).issue, "publication_uncertain");
+  assert.equal(await f.service.tick(), "");
+  assert.equal(f.writes, 1);
+  assert.equal((await f.service.overview()).status, "Active");
+});
+test("unknown stock and partial/mismatched order details never grant mail", async () => {
+  const f = fixture();
+  await publish(f, [await create(), await create(2)]);
+  const o = f.sell(2);
+  const entries = f.details[o.id];
+  f.orders.length = 0;
+  assert.equal(await f.service.tick(), "stock_waiting_for_order");
+  f.orders.push(o);
+  f.details[o.id] = entries.slice(0, 1);
+  assert.equal(await f.service.tick(), "incomplete_order");
+  f.details[o.id] = [entries[0], entries[0]];
+  assert.equal(await f.service.tick(), "delivery_entry_mismatch");
+  assert.equal(await Session.countDocuments({ stage: "sold" }), 0);
+  f.details[o.id] = entries;
+  assert.equal(await f.service.tick(), "");
+  assert.equal(await Session.countDocuments({ stage: "sold" }), 2);
+  await f.service.tick();
+  assert.equal(f.writes, 1);
+});
+test("no duplicate offer or blind retries on preflight failure", async () => {
+  const f = fixture(),
+    id = await create();
+  f.offers.push({ tradeEnvironmentId: "0", id: "manual" });
+  await f.service.action(queue([id]));
+  assert.equal(await f.service.tick(), "existing_maple_offer");
+  assert.equal(f.writes, 0);
+  f.offers.length = 0;
+  f.api.offerDto = () => {
+    throw Error("invalid");
+  };
+  await f.service.action(queue([id]));
+  assert.equal(await f.service.tick(), "sync_failed");
+  assert.equal((await f.service.overview()).units.length, 0);
+  assert.equal(await Session.countDocuments({ revokedAt: null }), 0);
+});
+test("pause respected, refill only when sold out, never overwrite a changed price", async () => {
+  const f = fixture();
+  await publish(f, [await create()]);
+  await f.service.action({ op: "pause" });
+  await f.service.tick();
+  await f.service.action(queue([await create(2)]));
+  await f.service.tick();
+  assert.equal(f.writes, 1);
+  assert.equal((await f.service.overview()).status, "Paused");
+  await f.service.action({ op: "resume" });
+  await f.service.tick();
+  assert.equal((await f.service.overview()).status, "Active");
+  f.sell();
+  assert.equal(await f.service.tick(), "");
+  assert.equal(f.writes, 2);
+  assert.equal(f.stock[0].accountLogin, "acct2@example.invalid");
+  const get = f.api.getAccountOffer;
+  f.api.getAccountOffer = async () => ({
+    ...(await get()),
+    pricePerUnit: { currency: "USD", amount: 3 },
+  });
+  assert.equal(await f.service.tick(), "offer_price_changed");
+  assert.equal(f.writes, 2);
+});
+test("owned reader fails closed if ledger changes during a read", async () => {
+  let count = 0;
+  await assert.rejects(
+    mail.readOwned(
+      { email: "test@example.invalid", signupJobId: "test" },
+      5,
+      async (p) => {
+        if (p.endsWith("owner"))
+          return { ok: true, status: ++count === 1 ? "ok" : "fail" };
+        return { ok: true, messages: [] };
+      },
+    ),
+    /mail_ownership_changed/,
+  );
+});
+
+test("a lost reservation pauses live stock and an explicit resume rechecks it", async () => {
+  const f = fixture();
+  await publish(f, [await create()]);
+  await Listing.updateOne({}, { $unset: { lastHealthCheck: 1 } });
+  const down = sales.createService({
+    eld: f.api,
+    inbox: async () => {
+      throw Error("upstream");
+    },
+  });
+  assert.equal(await down.tick(), "check_inbox_before_resuming");
+  assert.equal((await down.overview()).status, "Paused");
+  await down.action({ op: "resume" });
+  await down.tick();
+  assert.equal((await down.overview()).status, "Paused");
+  await f.service.tick();
+  assert.equal((await f.service.overview()).status, "Paused");
+  await f.service.action({ op: "resume" });
+  await f.service.tick();
+  assert.equal((await f.service.overview()).status, "Active");
+});
+test("buyer access survives changed offer text and missing offer page", async () => {
+  const f = fixture();
+  await publish(f, [await create(), await create(2)]);
+  const get = f.api.getAccountOffer;
+  f.api.getAccountOffer = async () => ({
+    ...(await get()),
+    description: "manual change",
+  });
+  f.sell();
+  assert.equal(await f.service.tick(), "offer_details_changed");
+  assert.equal(await Session.countDocuments({ stage: "sold" }), 1);
+  f.api.getAccountOffer = async () => {
+    throw Error("not available");
+  };
+  f.sell();
+  await f.service.action({ op: "sync" });
+  await f.service.tick();
+  assert.equal(await Session.countDocuments({ stage: "sold" }), 2);
+});
+test("sales endpoints reject anonymous requests, non-superadmins, cross-origin posts and missing consent", async () => {
+  const { createRouter } = require("../routes/nexonRoutes");
+  const server = express();
+  let role = null;
+  server.use(
+    express.json(),
+    (req, res, next) => {
+      req.session = role ? { admin: { role, tfa: true } } : {};
+      next();
+    },
+    createRouter(),
+  );
+  const listener = server.listen(0, "127.0.0.1");
+  await once(listener, "listening");
+  const post = (origin = "https://redeemhub.lets.game") =>
+    fetch("http://127.0.0.1:" + listener.address().port + "/api/nexon/sales", {
+      method: "POST",
+      headers: { origin, "Content-Type": "application/json" },
+      body: JSON.stringify({ op: "queue", ids: [] }),
+    });
+  try {
+    assert.equal((await post()).status, 401);
+    role = "admin";
+    assert.equal((await post()).status, 403);
+    role = "superadmin";
+    assert.equal((await post("https://example.invalid")).status, 403);
+    assert.equal((await post()).status, 400);
+    assert.equal(await Listing.countDocuments(), 0);
+  } finally {
+    listener.closeAllConnections();
+    listener.close();
+  }
+});
+
+test("only a verified active offer renews near expiry, a manual pause remains paused", async () => {
+  const f = fixture();
+  await publish(f, [await create()]);
+  const get = f.api.getAccountOffer,
+    resume = f.api.resumeAccountOffer;
+  let count = 0;
+  f.api.getAccountOffer = async () => ({
+    ...(await get()),
+    expireDate: new Date(
+      Date.now() + (count ? 20 : 1) * 86400000,
+    ).toISOString(),
+  });
+  f.api.resumeAccountOffer = async () => {
+    count++;
+    await resume();
+  };
+  assert.equal(await f.service.tick(), "");
+  assert.equal(count, 1);
+  await f.service.action({ op: "pause" });
+  await f.service.tick();
+  await f.service.tick();
+  assert.equal(count, 1);
+  assert.equal((await f.service.overview()).status, "Paused");
+});

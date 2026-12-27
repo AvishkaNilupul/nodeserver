@@ -9,10 +9,12 @@ const ROOT = path.resolve(__dirname, "../.."),
 const REMOTE = String.raw`
 const path=require('path');process.chdir(args.app);const rq=require('module').createRequire(args.app+'/package.json');rq('dotenv').config({quiet:true});
 (async()=>{const mongoose=rq('mongoose');await mongoose.connect(rq('./config/config').MONGO_URI);try{const service=rq('./utils/nexonStudio');const [op,id]=args.action;let out;
+if(op==='sales')out=await rq('./utils/nexonSales').action(args.body);else
 if(op==='state')out=await service.state();else if(op==='create')out={job:await service.create(args.body)};else if(op==='bootstrap')out=await service.bootstrap(id);else if(op==='event')out={job:await service.event(id,args.body)};else if(op==='code')out={verification:await service.code(id)};else if(op==='cancel')out={job:await service.cancel(id)};else if(op==='credentials')out=await service.credentials(id);else throw Error('unsupported_operation');
 console.log(JSON.stringify({ok:true,...out}));}finally{await mongoose.disconnect();}})().catch(e=>{console.log(JSON.stringify({ok:false,error:/^[a-z_]+$/.test(e.message)?e.message:'studio_connection_failed'}));process.exitCode=1;});`;
 function action(method, url) {
   if (method === "GET" && url === "/api/nexon/state") return ["state"];
+  if (method === "POST" && url === "/api/nexon/sales") return ["sales"];
   if (method === "POST" && url === "/api/nexon/signup") return ["create"];
   let match = url.match(
     /^\/api\/nexon\/signup\/([a-f\d]{24})\/(bootstrap|event|code|cancel)$/,
@@ -71,6 +73,7 @@ async function remote(action, body = {}) {
   });
 }
 const ASSETS = {
+  "/nexon/maple-na.jpg": ["public/nexon/maple-na.jpg", "image/jpeg"],
   "/nexon/theme.js": ["public/nexon/theme.js", "application/javascript"],
   "/": ["views/nexon.html", "text/html"],
   "/nexon.html": ["views/nexon.html", "text/html"],

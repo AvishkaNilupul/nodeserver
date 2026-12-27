@@ -46,6 +46,7 @@
       </section>
       <nav class="tabs" aria-label="Nexon sections">
         <button data-tab="accounts" class="selected">Accounts</button
+        ><button data-tab="sales">Listing &amp; sales</button
         ><button data-tab="create">Create account</button
         ><button data-tab="activity">Activity</button>
       </nav>
@@ -80,6 +81,53 @@
         <p id="empty" class="empty" hidden>
           No accounts yet. Create your first account in the next tab.
         </p>
+      </section>
+      <section id="sales" hidden>
+        <div class="offer-layout">
+          <article class="panel offer-preview">
+            <img
+              src="/nexon/maple-na.jpg"
+              alt="MapleStory Global, North America PC"
+              width="280"
+              height="280"
+            />
+            <div>
+              <span class="eyebrow">ELDORADO · ACCOUNTS</span>
+              <h2 id="offerTitle">MapleStory Global</h2>
+              <div class="offer-price">
+                <strong id="offerPrice"></strong
+                ><span id="offerStatus" class="badge">Draft</span>
+              </div>
+              <a id="offerLink" rel="noopener noreferrer" target="_blank" hidden
+                >View offer on Eldorado</a
+              >
+              <p id="offerCopy"></p>
+            </div>
+          </article>
+          <article class="panel">
+            <h2>Instant delivery</h2>
+            <p>
+              Choose up to two verified US accounts. If the offer has stock, the
+              next batch waits until every sale is matched.
+            </p>
+            <div id="saleInventory"></div>
+            <div class="delivery-note">
+              The buyer gets a Nexon login and a seven-day mail viewer. Outlook
+              stays private. Eldorado requires transferable email access and may
+              remove or refund limited-access offers.
+            </div>
+            <div class="attempt-actions" id="saleActions">
+              <button data-op="check">Check selected inboxes</button>
+              <button class="primary" data-op="queue">Queue for sale</button>
+              <button data-op="cancel">Cancel queued batch</button>
+              <button data-op="sync">Sync orders</button>
+              <button data-op="pause">Pause offer</button>
+              <button data-op="resume">Resume offer</button>
+            </div>
+            <p id="saleResult" role="status"></p>
+            <p id="saleHealth" class="muted"></p>
+          </article>
+        </div>
       </section>
       <section id="create" class="panel" hidden>
         <div class="create-grid">
