@@ -20,7 +20,7 @@
     !!e &&
     e.getClientRects().length > 0 &&
     getComputedStyle(e).visibility !== "hidden";
-  const text = () => document.body.innerText;
+  const text = () => document.body.innerText.replace(/\s+/g, " ");
   const button = (name) =>
     [...document.querySelectorAll("button")].find(
       (e) =>
@@ -48,11 +48,19 @@
   async function choose(label, value) {
     const el = exact(label);
     if (!el) throw Error("Country or birthday control unavailable");
-    (el.closest?.(".dropdown-toggle") || el).click();
-    await wait(150);
-    const choice = exact(value);
+    const toggle = el.closest?.(".dropdown-toggle") || el;
+    if (typeof toggle.focus === "function") {
+      toggle.focus();
+      toggle.dispatchEvent(new FocusEvent("focus"));
+    } else toggle.click();
+    let choice;
+    for (let attempt = 0; attempt < 30 && !choice; attempt++) {
+      await wait(100);
+      choice = exact(value);
+    }
     if (!choice) throw Error("Requested country or birthday unavailable");
-    choice.click();
+    const option = choice.closest?.("a") || choice;
+    option.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
     await wait(100);
   }
   async function tick() {
@@ -227,7 +235,8 @@
         await event("paused");
         finished = true;
       }
-    } catch {
+    } catch (error) {
+      console.warn("[Nexon Studio]", error.message);
       try {
         await event("paused");
       } catch {}

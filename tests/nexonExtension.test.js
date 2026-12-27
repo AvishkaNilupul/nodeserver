@@ -43,6 +43,11 @@ test("manual reCAPTCHA blocks form interaction and reports the pause once", asyn
     Date,
     Event: class {},
     FocusEvent: class {},
+    MouseEvent: class {
+      constructor(type) {
+        this.type = type;
+      }
+    },
   };
   context.window.top = context.window;
   vm.runInNewContext(
@@ -151,7 +156,9 @@ test("driver completes the observed signup, auto-submitted code and fresh login 
       childElementCount: 0,
       getClientRects: () => [1],
       click,
-      dispatchEvent: () => {},
+      dispatchEvent: (event) => {
+        if (event.type === "mousedown") clicks.push("mousedown:" + text);
+      },
       value: "",
     };
   }
@@ -296,6 +303,11 @@ test("driver completes the observed signup, auto-submitted code and fresh login 
     HTMLInputElement: Input,
     Event: class {},
     FocusEvent: class {},
+    MouseEvent: class {
+      constructor(type) {
+        this.type = type;
+      }
+    },
     getComputedStyle: () => ({ visibility: "visible" }),
     setInterval: (fn) => (tick = fn),
     setTimeout: (fn) => setImmediate(fn),
@@ -350,4 +362,5 @@ test("driver completes the observed signup, auto-submitted code and fresh login 
   assert.ok(events.includes("email_verified"));
   assert.ok(events.includes("fresh_login_verified"));
   assert.equal(optional.checked, false);
+  assert.ok(clicks.includes("mousedown:United States"));
 });
