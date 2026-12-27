@@ -14,8 +14,16 @@
   const badge = (text, ok) =>
     node("span", text, "badge " + (ok ? "good" : "wait"));
   const date = (value) => (value ? new Date(value).toLocaleString() : "—");
+  const createFeedback = node(
+    "p",
+    "Connect the Chrome helper before starting a signup.",
+    "muted",
+  );
+  createFeedback.setAttribute("role", "status");
+  $("#createButton").after(createFeedback);
   const notice = (text) => {
     $("#notice").textContent = text || "";
+    createFeedback.textContent = text || "";
   };
   async function api(path, body) {
     const r = await fetch("/api/nexon" + path, {
@@ -189,6 +197,7 @@
     e.preventDefault();
     if (busy) return;
     if (!helper) {
+      $("#create details").open = true;
       notice(
         "Connect the Chrome helper before reserving a new inbox. Setup is below.",
       );
@@ -215,12 +224,19 @@
       render();
     }
   };
+  $("#createForm").addEventListener(
+    "invalid",
+    (e) => notice(e.target.validationMessage),
+    true,
+  );
   window.addEventListener("message", (e) => {
     if (e.source !== window || e.origin !== location.origin) return;
     if (e.data?.type === "NEXON_STUDIO_READY") {
       helper = true;
       $("#helper").textContent = "Chrome helper connected";
       $("#helper").className = "badge good";
+      createFeedback.textContent =
+        "Helper connected. Complete the form, approve the required terms, then click Create account.";
     }
     if (e.data?.type === "NEXON_STUDIO_STATUS") {
       notice(String(e.data.message || "").slice(0, 250));
