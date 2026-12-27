@@ -219,7 +219,16 @@ test("driver completes the observed signup, auto-submitted code and fresh login 
           "Year",
           "1996",
           "fixtureTag#1234",
-        ].map((t) => el(t, () => clicks.push(t)));
+        ].map((t) => {
+          const leaf = el(t, () => clicks.push(t));
+          if (["Select your country", "Month", "Day", "Year"].includes(t)) {
+            leaf.click = () => {
+              throw Error("Dropdown label is not the toggle");
+            };
+            leaf.closest = () => el("toggle", () => clicks.push("toggle"));
+          }
+          return leaf;
+        });
       if (selector === "a" && stage === "overview")
         return [
           {

@@ -48,7 +48,7 @@
   async function choose(label, value) {
     const el = exact(label);
     if (!el) throw Error("Country or birthday control unavailable");
-    el.click();
+    (el.closest?.(".dropdown-toggle") || el).click();
     await wait(150);
     const choice = exact(value);
     if (!choice) throw Error("Requested country or birthday unavailable");
