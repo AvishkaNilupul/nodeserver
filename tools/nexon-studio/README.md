@@ -1,6 +1,6 @@
 # Nexon Studio
 
-Run `node tools/nexon-studio/server.cjs` and open `http://127.0.0.1:4130`.
+Run `node tools/nexon-studio/server.cjs` and open `http://127.0.0.1:4133`.
 
 This is the same library and job controller as `/nexon.html` on the admin site. The local server binds only to loopback, rejects foreign Host/Origin headers, and forwards a fixed set of Nexon operations through the existing private SSH connection configuration. It does not maintain a second Outlook ledger or account database.
 

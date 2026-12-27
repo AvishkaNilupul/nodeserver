@@ -9,7 +9,7 @@ function site(sender) {
       sender.frameId === 0 &&
       ((u.origin === "https://redeemhub.lets.game" &&
         u.pathname === "/nexon.html") ||
-        u.origin === "http://127.0.0.1:4130")
+        u.origin === "http://127.0.0.1:4133")
     );
   } catch {
     return false;

@@ -13,7 +13,7 @@
     {
       "matches": [
         "https://redeemhub.lets.game/nexon.html",
-        "http://127.0.0.1:4130/*"
+        "http://127.0.0.1:4133/*"
       ],
       "js": ["bridge.js"],
       "run_at": "document_start"

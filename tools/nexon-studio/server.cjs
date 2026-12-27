@@ -5,7 +5,7 @@ const http = require("node:http"),
   os = require("node:os");
 const { spawn } = require("node:child_process");
 const ROOT = path.resolve(__dirname, "../.."),
-  ORIGIN = "http://127.0.0.1:4130";
+  ORIGIN = "http://127.0.0.1:4133";
 const REMOTE = String.raw`
 const path=require('path');process.chdir(args.app);const rq=require('module').createRequire(args.app+'/package.json');rq('dotenv').config({quiet:true});
 (async()=>{const mongoose=rq('mongoose');await mongoose.connect(rq('./config/config').MONGO_URI);try{const service=rq('./utils/nexonStudio');const [op,id]=args.action;let out;
@@ -71,6 +71,7 @@ async function remote(action, body = {}) {
   });
 }
 const ASSETS = {
+  "/nexon/theme.js": ["public/nexon/theme.js", "application/javascript"],
   "/": ["views/nexon.html", "text/html"],
   "/nexon.html": ["views/nexon.html", "text/html"],
   "/nexon/nexon.js": ["public/nexon/nexon.js", "application/javascript"],
@@ -86,7 +87,7 @@ function server() {
       });
       res.end(JSON.stringify(data));
     };
-    if (req.headers.host !== "127.0.0.1:4130")
+    if (req.headers.host !== "127.0.0.1:4133")
       return json(403, { ok: false, error: "invalid_host" });
     const url = new URL(req.url, ORIGIN).pathname;
     if (
@@ -132,7 +133,7 @@ function server() {
   });
 }
 if (require.main === module)
-  server().listen(4130, "127.0.0.1", () =>
+  server().listen(4133, "127.0.0.1", () =>
     console.log("Nexon Studio listening on " + ORIGIN),
   );
 module.exports = { server, action };

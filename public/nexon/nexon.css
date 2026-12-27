@@ -14,7 +14,9 @@ body {
   color: var(--nx-text);
 }
 .nexon-main {
-  margin-left: 248px;
+  margin-left: 0;
+  flex: 1;
+  min-width: 0;
   padding: 40px;
   max-width: 1720px;
 }
@@ -291,7 +293,7 @@ a {
 @media (max-width: 1000px) {
   .nexon-main {
     padding: 25px;
-    margin-left: 220px;
+    margin-left: 0;
   }
   .create-grid {
     grid-template-columns: 1fr;
@@ -344,25 +346,23 @@ a {
     gap: 3px;
   }
 }
-@media (prefers-color-scheme: dark) {
-  :root {
-    --nx-line: #303a49;
-    --nx-muted: #a0aaba;
-    --nx-bg: #111720;
-    --nx-card: #1b2431;
-    --nx-text: #eef1f6;
-  }
-  .badge {
-    background: #2b3543;
-    color: #c5cfdd;
-  }
-  .badge.good {
-    background: #183c2a;
-    color: #a4ddba;
-  }
-  .badge.wait,
-  #notice:not(:empty) {
-    background: #46301f;
-    color: #ffc18f;
-  }
+html[data-theme="dark"] {
+  --nx-line: #303a49;
+  --nx-muted: #a0aaba;
+  --nx-bg: #111720;
+  --nx-card: #1b2431;
+  --nx-text: #eef1f6;
+}
+html[data-theme="dark"] .badge {
+  background: #2b3543;
+  color: #c5cfdd;
+}
+html[data-theme="dark"] .badge.good {
+  background: #183c2a;
+  color: #a4ddba;
+}
+html[data-theme="dark"] .badge.wait,
+html[data-theme="dark"] #notice:not(:empty) {
+  background: #46301f;
+  color: #ffc18f;
 }
