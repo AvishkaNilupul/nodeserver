@@ -1,22 +1,180 @@
 <!doctype html>
 <html lang="en">
-<head>
-  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>Nexon · MapleStory</title>
-  <link rel="stylesheet" href="/soop/soop.css"><link rel="stylesheet" href="/nexon/nexon.css"><link rel="stylesheet" href="/admin-nav.css">
-  <script defer src="/admin-nav.js"></script><script defer src="/nexon/nexon.js"></script>
-</head>
-<body>
-  <aside class="nav"><div class="brand"><b>RedeemHub<span>Admin console</span></b></div><nav class="links"></nav><div class="me"><span id="meName">Admin</span></div></aside>
-  <main class="nexon-main">
-    <header><div><span class="eyebrow">ACCOUNT STUDIO</span><h1>Nexon <span>/ MapleStory</span></h1><p>Create, verify and keep track of every account.</p></div><div class="header-actions"><span class="badge" id="helper">Chrome helper disconnected</span><button id="refresh" type="button">Refresh</button></div></header>
-    <div id="notice" role="status" aria-live="polite"></div>
-    <section class="stats" aria-label="Account summary"><article><small>Accounts</small><strong id="total">0</strong></article><article><small>Email verified</small><strong id="verified">0</strong></article><article><small>Fresh login passed</small><strong id="logins">0</strong></article><article><small>CAPTCHA</small><strong class="manual">Manual</strong></article></section>
-    <nav class="tabs" aria-label="Nexon sections"><button data-tab="accounts" class="selected">Accounts</button><button data-tab="create">Create account</button><button data-tab="activity">Activity</button></nav>
-    <section id="accounts" class="panel"><div class="panel-heading"><div><h2>Account library</h2><p>Verification and game access are tracked separately.</p></div><input id="search" type="search" placeholder="Search email or NexonTag" aria-label="Search accounts"></div><div class="table-scroll"><table><thead><tr><th>Account</th><th>Country</th><th>Email</th><th>Fresh login</th><th>Game access</th><th></th></tr></thead><tbody id="accountRows"></tbody></table></div><p id="empty" class="empty" hidden>No accounts yet. Create your first account in the next tab.</p></section>
-    <section id="create" class="panel" hidden><div class="create-grid"><div><h2>One account at a time</h2><p>The helper opens a separate private window. Complete reCAPTCHA yourself when Nexon asks, then continue in that window.</p><form id="createForm"><label>Country<select name="country"><option value="US">United States</option><option value="GB">United Kingdom</option><option value="CA">Canada</option><option value="AU">Australia</option><option value="DE">Germany</option><option value="FR">France</option></select></label><label>Date of birth<input name="dateOfBirth" type="date" value="1996-04-17" required></label><label>Full name<input name="fullName" value="Evan Mercer" maxlength="80" required></label><label class="approval"><input type="checkbox" name="acceptTerms" required><span>Accept Nexon’s <a href="https://www.nexon.com/main/en/legal/tou" target="_blank" rel="noopener">Terms of Use</a> and acknowledge the <a href="https://www.nexon.com/main/en/legal/privacy" target="_blank" rel="noopener">Privacy Policy</a> for this account. Optional newsletters stay off.</span></label><button class="primary" id="createButton" type="submit">Create account</button></form></div><aside class="attempt"><h3>Current attempt</h3><div id="current">No active signup.</div><div class="attempt-actions"><button id="resume" hidden>Open / resume signup</button><button id="cancel" hidden>Stop attempt</button></div><p class="muted">Stopping preserves the mailbox and attempt history, including uncertain registrations.</p></aside></div><details><summary>Set up the Chrome helper</summary><ol><li>Load the Nexon Studio helper from the project’s <code>extension</code> folder in Chrome → Extensions → Load unpacked.</li><li>Enable <b>Allow in Incognito</b> for this helper.</li><li>Keep this tab open while the signup runs.</li></ol><p>Local Studio: <a href="http://127.0.0.1:4130" target="_blank" rel="noopener">Open on this computer</a>.</p></details></section>
-    <section id="activity" class="panel" hidden><h2>Attempt history</h2><div id="history"></div></section>
-    <dialog id="credentials"><form method="dialog"><button class="close">Close</button></form><h2>Account credentials</h2><p>Visible only while this dialog is open.</p><pre id="credentialText"></pre></dialog>
-  </main>
-</body>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Nexon · MapleStory</title>
+    <link rel="stylesheet" href="/soop/soop.css" />
+    <link rel="stylesheet" href="/nexon/nexon.css" />
+    <link rel="stylesheet" href="/admin-nav.css" />
+    <script defer src="/admin-nav.js"></script>
+    <script defer src="/nexon/nexon.js"></script>
+  </head>
+  <body>
+    <aside class="nav">
+      <div class="brand">
+        <b>RedeemHub<span>Admin console</span></b>
+      </div>
+      <nav class="links"></nav>
+      <div class="me"><span id="meName">Admin</span></div>
+    </aside>
+    <main class="nexon-main">
+      <header>
+        <div>
+          <span class="eyebrow">ACCOUNT STUDIO</span>
+          <h1>Nexon <span>/ MapleStory</span></h1>
+          <p>Create, verify and keep track of every account.</p>
+        </div>
+        <div class="header-actions">
+          <span class="badge" id="helper">Chrome helper disconnected</span
+          ><button id="refresh" type="button">Refresh</button>
+        </div>
+      </header>
+      <div id="notice" role="status" aria-live="polite"></div>
+      <section class="stats" aria-label="Account summary">
+        <article><small>Accounts</small><strong id="total">0</strong></article>
+        <article>
+          <small>Email verified</small><strong id="verified">0</strong>
+        </article>
+        <article>
+          <small>Fresh login passed</small><strong id="logins">0</strong>
+        </article>
+        <article>
+          <small>CAPTCHA</small><strong class="manual">Manual</strong>
+        </article>
+      </section>
+      <nav class="tabs" aria-label="Nexon sections">
+        <button data-tab="accounts" class="selected">Accounts</button
+        ><button data-tab="create">Create account</button
+        ><button data-tab="activity">Activity</button>
+      </nav>
+      <section id="accounts" class="panel">
+        <div class="panel-heading">
+          <div>
+            <h2>Account library</h2>
+            <p>Verification and game access are tracked separately.</p>
+          </div>
+          <input
+            id="search"
+            type="search"
+            placeholder="Search email or NexonTag"
+            aria-label="Search accounts"
+          />
+        </div>
+        <div class="table-scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>Account</th>
+                <th>Country</th>
+                <th>Email</th>
+                <th>Fresh login</th>
+                <th>Game access</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody id="accountRows"></tbody>
+          </table>
+        </div>
+        <p id="empty" class="empty" hidden>
+          No accounts yet. Create your first account in the next tab.
+        </p>
+      </section>
+      <section id="create" class="panel" hidden>
+        <div class="create-grid">
+          <div>
+            <h2>One account at a time</h2>
+            <p>
+              The helper opens a separate private window. Complete reCAPTCHA
+              yourself when Nexon asks, then continue in that window.
+            </p>
+            <form id="createForm">
+              <label
+                >Country<select name="country">
+                  <option value="US">United States</option>
+                  <option value="GB">United Kingdom</option>
+                  <option value="CA">Canada</option>
+                  <option value="AU">Australia</option>
+                  <option value="DE">Germany</option>
+                  <option value="FR">France</option>
+                </select></label
+              ><label
+                >Date of birth<input
+                  name="dateOfBirth"
+                  type="date"
+                  value="1996-04-17"
+                  required /></label
+              ><label
+                >Full name<input
+                  name="fullName"
+                  value="Evan Mercer"
+                  maxlength="80"
+                  required /></label
+              ><label class="approval"
+                ><input type="checkbox" name="acceptTerms" required /><span
+                  >Accept Nexon’s
+                  <a
+                    href="https://www.nexon.com/main/en/legal/tou"
+                    target="_blank"
+                    rel="noopener"
+                    >Terms of Use</a
+                  >
+                  and acknowledge the
+                  <a
+                    href="https://www.nexon.com/main/en/legal/privacy"
+                    target="_blank"
+                    rel="noopener"
+                    >Privacy Policy</a
+                  >
+                  for this account. Optional newsletters stay off.</span
+                ></label
+              ><button class="primary" id="createButton" type="submit">
+                Create account
+              </button>
+            </form>
+          </div>
+          <aside class="attempt">
+            <h3>Current attempt</h3>
+            <div id="current">No active signup.</div>
+            <div class="attempt-actions">
+              <button id="resume" hidden>Open / resume signup</button
+              ><button id="cancel" hidden>Stop attempt</button>
+            </div>
+            <p class="muted">
+              Stopping preserves the mailbox and attempt history, including
+              uncertain registrations.
+            </p>
+          </aside>
+        </div>
+        <details>
+          <summary>Set up the Chrome helper</summary>
+          <ol>
+            <li>
+              Load the Nexon Studio helper from the project’s
+              <code>extension</code> folder in Chrome → Extensions → Load
+              unpacked.
+            </li>
+            <li>Enable <b>Allow in Incognito</b> for this helper.</li>
+            <li>Keep this tab open while the signup runs.</li>
+          </ol>
+          <p>
+            Local Studio:
+            <a href="http://127.0.0.1:4130" target="_blank" rel="noopener"
+              >Open on this computer</a
+            >.
+          </p>
+        </details>
+      </section>
+      <section id="activity" class="panel" hidden>
+        <h2>Attempt history</h2>
+        <div id="history"></div>
+      </section>
+      <dialog id="credentials">
+        <form method="dialog"><button class="close">Close</button></form>
+        <h2>Account credentials</h2>
+        <p>Visible only while this dialog is open.</p>
+        <pre id="credentialText"></pre>
+      </dialog>
+    </main>
+  </body>
 </html>

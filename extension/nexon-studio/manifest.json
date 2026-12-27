@@ -1,14 +1,28 @@
 {
-  "manifest_version":3,
-  "name":"Nexon Studio",
-  "version":"0.1.0",
-  "description":"One-account Nexon signup assistant. reCAPTCHA stays manual.",
-  "permissions":["storage"],
-  "incognito":"spanning",
-  "background":{"service_worker":"background.js"},
-  "action":{"default_title":"Nexon Studio — use the site or local dashboard"},
-  "content_scripts":[
-    {"matches":["https://redeemhub.lets.game/nexon.html","http://127.0.0.1:4130/*"],"js":["bridge.js"],"run_at":"document_start"},
-    {"matches":["https://www.nexon.com/account/*"],"js":["driver.js"],"run_at":"document_idle","all_frames":false}
+  "manifest_version": 3,
+  "name": "Nexon Studio",
+  "version": "0.1.0",
+  "description": "One-account Nexon signup assistant. reCAPTCHA stays manual.",
+  "permissions": ["storage"],
+  "incognito": "spanning",
+  "background": { "service_worker": "background.js" },
+  "action": {
+    "default_title": "Nexon Studio — use the site or local dashboard"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://redeemhub.lets.game/nexon.html",
+        "http://127.0.0.1:4130/*"
+      ],
+      "js": ["bridge.js"],
+      "run_at": "document_start"
+    },
+    {
+      "matches": ["https://www.nexon.com/account/*"],
+      "js": ["driver.js"],
+      "run_at": "document_idle",
+      "all_frames": false
+    }
   ]
 }

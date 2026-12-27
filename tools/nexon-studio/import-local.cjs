@@ -1,12 +1,45 @@
-'use strict';
-const fs=require('node:fs'),path=require('node:path'),os=require('node:os'),{spawn}=require('node:child_process');
-const home=os.homedir();
-const {Vault}=require(path.join(home,'projects/nexon-studio/lib/vault.cjs'));
-const v=new Vault(path.join(home,'.local/share/nexon-studio'));
-const a=v.data.accounts[0];
-if(!a?.emailVerifiedAt||!a?.freshLoginVerifiedAt||!a.password||!a.nexonTag)throw Error('The original account is not fully verified');
-const config=JSON.parse(fs.readFileSync(path.join(home,'.local/share/soop-studio/config.json'),'utf8'));
-const input='const args='+JSON.stringify({app:config.app,account:{email:a.email,password:a.password,nexonTag:a.nexonTag,country:a.country,fullName:a.fullName,dateOfBirth:a.dateOfBirth,emailVerifiedAt:a.emailVerifiedAt,freshLoginVerifiedAt:a.freshLoginVerifiedAt,signupJobId:a.id}})+';\n'+String.raw`
+"use strict";
+const fs = require("node:fs"),
+  path = require("node:path"),
+  os = require("node:os"),
+  { spawn } = require("node:child_process");
+const home = os.homedir();
+const { Vault } = require(
+  path.join(home, "projects/nexon-studio/lib/vault.cjs"),
+);
+const v = new Vault(path.join(home, ".local/share/nexon-studio"));
+const a = v.data.accounts[0];
+if (
+  !a?.emailVerifiedAt ||
+  !a?.freshLoginVerifiedAt ||
+  !a.password ||
+  !a.nexonTag
+)
+  throw Error("The original account is not fully verified");
+const config = JSON.parse(
+  fs.readFileSync(
+    path.join(home, ".local/share/soop-studio/config.json"),
+    "utf8",
+  ),
+);
+const input =
+  "const args=" +
+  JSON.stringify({
+    app: config.app,
+    account: {
+      email: a.email,
+      password: a.password,
+      nexonTag: a.nexonTag,
+      country: a.country,
+      fullName: a.fullName,
+      dateOfBirth: a.dateOfBirth,
+      emailVerifiedAt: a.emailVerifiedAt,
+      freshLoginVerifiedAt: a.freshLoginVerifiedAt,
+      signupJobId: a.id,
+    },
+  }) +
+  ";\n" +
+  String.raw`
 process.chdir(args.app);const rq=require('module').createRequire(args.app+'/package.json');rq('dotenv').config({quiet:true});
 (async()=>{const m=rq('mongoose');await m.connect(rq('./config/config').MONGO_URI);try{
  const a=args.account;
@@ -17,4 +50,22 @@ process.chdir(args.app);const rq=require('module').createRequire(args.app+'/pack
  if(box.decrypt(row.password)!==a.password||!box.isEncrypted(row.password))throw Error('credential_roundtrip_failed');
  console.log(JSON.stringify({ok:true,id:String(row._id),nexonTag:row.nexonTag,emailVerified:!!row.emailVerifiedAt,freshLoginVerified:!!row.freshLoginVerifiedAt,encrypted:true,gameAccess:row.gameAccess}));
 }finally{await m.disconnect();}})().catch(e=>{console.log(JSON.stringify({ok:false,error:/^[a-z_]+$/.test(e.message)?e.message:'import_failed'}));process.exitCode=1;});`;
-const child=spawn('ssh',['-i',config.sshKey,'-o','BatchMode=yes',config.host,'node -'],{stdio:['pipe','pipe','ignore']});let out='';const timer=setTimeout(()=>child.kill(),60000);child.stdout.on('data',d=>out+=d);child.on('close',code=>{clearTimeout(timer);let result;try{result=JSON.parse(out.trim().split('\n').at(-1));}catch{}if(!result)result={ok:false,error:'import_connection_failed'};console.log(JSON.stringify(result));process.exitCode=code||(!result.ok?1:0);});child.stdin.end(input);
+const child = spawn(
+  "ssh",
+  ["-i", config.sshKey, "-o", "BatchMode=yes", config.host, "node -"],
+  { stdio: ["pipe", "pipe", "ignore"] },
+);
+let out = "";
+const timer = setTimeout(() => child.kill(), 60000);
+child.stdout.on("data", (d) => (out += d));
+child.on("close", (code) => {
+  clearTimeout(timer);
+  let result;
+  try {
+    result = JSON.parse(out.trim().split("\n").at(-1));
+  } catch {}
+  if (!result) result = { ok: false, error: "import_connection_failed" };
+  console.log(JSON.stringify(result));
+  process.exitCode = code || (!result.ok ? 1 : 0);
+});
+child.stdin.end(input);
