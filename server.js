@@ -284,6 +284,8 @@ app.use(canonicalPath(path.join(__dirname, "public")));
 // Device-key capture traffic carries its own job evidence; omit heartbeat audits.
 app.use("/api/twitch-capture-agent", twitchCaptureRoutes.agent);
 app.use(auditRequest);
+// Nexon admin page and API need the restored admin session and audit trail.
+app.use(require("./routes/nexonRoutes"));
 
 // =========================
 // Image upload (image types only)

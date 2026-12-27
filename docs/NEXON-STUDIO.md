@@ -1,0 +1,12 @@
+# Nexon / MapleStory Studio contract
+
+Scope authorized 2026-12-27: a superadmin site tab, an assisted Chrome signup flow with manual reCAPTCHA, and import of the single verified test account. Account registration and game access are separate facts. No game automation, reward claims or marketplace publishing is part of this change.
+
+- Site: `/nexon.html`; account library, one active attempt, bounded activity history, explicit credential reveal, per-attempt required-terms approval. Default full name/country/birthday are test profile values. Credentials encrypted with the existing `secretBox`.
+- Mail: existing cloud Outlook authority. A synchronous, dedicated pool endpoint reserves a completely unused inbox exclusively, before responding. Every later mail/finalize operation checks the exact job owner. A failed or cancelled attempt retains its reservation/history; uncertain remote signup is never treated as unused stock.
+- Browser: unpacked Chrome helper uses a dedicated Incognito window. Site administration stays in the normal signed-in tab. Credentials are handed only to the owned Nexon window, through the authenticated site bridge; never page postMessage. No CAPTCHA interaction, token extraction or solver. When a challenge appears, stop submitting and wait for the operator to finish it and continue.
+- Verification: accept only fresh `noreply@nexon.com` verification messages for the exact reservation. Parse the six-character code. Filling a complete code can auto-submit. Verify exact email and NexonTag from the success screen, then observe account overview. Perform normal logout and fresh credential login before marking fresh login verified.
+- Existing test account: import from its private local vault, preserve original timestamps and exclusive cloud reservation, encrypt password for the server. Do not create it again. No personal data goes into source, tests, commit messages or notes.
+- Delivery: targeted production copy with prior hashes, timestamped backups, syntax/module checks, post-copy hash checks, one app restart. Add only a small mount and navigation entry to the live versions. Preserve unrelated local and production work. Push deployed source and refresh Graphify.
+
+Validation covers authorization/origin, single-attempt locking, reservation exclusivity/ownership, secret-free list responses, fresh mail code parsing, state transitions, browser host/window guards and manual CAPTCHA behavior. Never test by creating incidental real accounts.

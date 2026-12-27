@@ -1,0 +1,11 @@
+--- a/scripts/mail-dashboard.js
++++ b/scripts/mail-dashboard.js
+@@ -541,6 +541,8 @@
+   try { proxyConfigured = !!require("../utils/epicLocalProxy").readProxy(); } catch {}
+   res.json({ ok: true, authority: "cloud", proxyConfigured, exclusivePurposes: [...EXCLUSIVE_PURPOSES], sharedPurposes: [...SHARED_PURPOSES] });
+ });
++
++require("../utils/nexonPool")(app, { readAccounts, readUsage, markUsage });
+ 
+ app.post("/api/pool/pick", (req, res) => {
+   const forPurpose = String(req.query.for || req.body?.for || "").toLowerCase();
