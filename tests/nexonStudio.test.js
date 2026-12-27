@@ -3,6 +3,30 @@ const assert = require("node:assert/strict");
 const express = require("express");
 const { once } = require("node:events");
 process.env.CRED_SECRET = "nexon-isolated-test-key";
+test("signup activity events accept structured lifecycle records", () => {
+  const Job = require("../models/NexonSignupJob");
+  const j = new Job({
+    password: "fixture",
+    fullName: "Test Person",
+    country: "US",
+    dateOfBirth: "1996-04-17",
+    acceptTerms: true,
+  });
+  j.events.push({
+    at: new Date(),
+    type: "mail_reserved",
+    detail: "Exclusive cloud inbox",
+  });
+  j.events.push({
+    at: new Date(),
+    type: "paused",
+    detail: "mailbox_unreadable",
+  });
+  j.events = j.events.slice(-100);
+  assert.equal(j.validateSync(), undefined);
+  assert.equal(j.events[0].type, "mail_reserved");
+  assert.equal(j.events[1].detail, "mailbox_unreadable");
+});
 const service = require("../utils/nexonStudio");
 const pool = require("../tools/outlook-cloud/nexonPool");
 const { createRouter } = require("../routes/nexonRoutes");

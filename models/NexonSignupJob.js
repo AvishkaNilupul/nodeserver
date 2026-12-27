@@ -1,4 +1,8 @@
 const mongoose = require("mongoose");
+const eventSchema = new mongoose.Schema(
+  { at: Date, type: String, detail: String },
+  { _id: false },
+);
 const schema = new mongoose.Schema(
   {
     active: { type: Boolean, default: true },
@@ -15,7 +19,7 @@ const schema = new mongoose.Schema(
     freshLoginVerifiedAt: { type: Date, default: null },
     error: { type: String, default: "", maxlength: 200 },
     events: {
-      type: [{ _id: false, at: Date, type: String, detail: String }],
+      type: [eventSchema],
       default: [],
     },
   },
