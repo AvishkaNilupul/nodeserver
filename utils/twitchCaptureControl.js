@@ -1,3 +1,4 @@
+// JavaScript, Twitch capture service, Node.js 20, engine not applicable.
 "use strict";
 const crypto = require("crypto"),
   net = require("net");
@@ -53,6 +54,28 @@ function createCaptureControl({
   };
   const pools = () => db.collection("availableaccounts");
   const note = (j) => "twitch-capture:" + j._id;
+  // These fields are checked, never restored, for cookie-only captures.
+  const capturePoolHash = (p) =>
+    fingerprint(
+      JSON.stringify(
+        Object.fromEntries(
+          [
+            "usernameLower",
+            "twitchId",
+            "status",
+            "claimedAt",
+            "claimedNote",
+            "password",
+            "clientSecret",
+            "soldGames",
+            "usageHistory",
+            "manualSold",
+            "listed",
+          ].map((k) => [k, p[k]]),
+        ),
+      ),
+    );
+
   async function ready() {
     await Promise.all([Devices.init(), Jobs.init(), lab.ready()]);
     await Devices.updateOne(
@@ -380,6 +403,11 @@ function createCaptureControl({
   }
   async function enqueue(logins, options = {}) {
     check(
+      !(options.captureOnly === true && options.localDisconnect === true),
+      "capture_only_cannot_unlink",
+      400,
+    );
+    check(
       Array.isArray(logins) && logins.length > 0 && logins.length <= 10,
       "queue_limit_10",
       400,
@@ -399,6 +427,7 @@ function createCaptureControl({
         await custody(db, p, {
           fleet: async () => ({ deferredUntilCapture: true }),
           now: now().getTime(),
+          captureOnly: options.captureOnly === true,
         });
         const j = await Jobs.create({
           deviceId,
@@ -406,6 +435,7 @@ function createCaptureControl({
           userId: String(p.twitchId),
           poolId: p._id,
           farmHash: fingerprint(p.clientSecret),
+          ...(options.captureOnly === true ? { captureOnly: true } : {}),
           ...(options.localDisconnect
             ? { localDisconnect: true, batchId: options.batchId }
             : {}),
@@ -428,7 +458,7 @@ function createCaptureControl({
       400,
     );
     const j = await Jobs.findById(id)
-      .select("+farmHash +holdCipher +nonceHash +exitHash")
+      .select("+farmHash +holdCipher +nonceHash +exitHash +captureBaselineHash")
       .lean();
     check(j, "capture_missing", 404);
     check(
@@ -439,6 +469,10 @@ function createCaptureControl({
     return j;
   }
   async function release(j) {
+    if (j.captureOnly) {
+      check(!j.holdCipher, "capture_only_unexpected_hold");
+      return;
+    }
     if (!j.holdCipher || j.holdReleasedAt) return;
     let before;
     try {
@@ -752,49 +786,66 @@ function createCaptureControl({
           .findOne({ login: j.login, active: true })),
         "active_unlink_test",
       );
-      const evidence = await custody(db, p, { fleet, now: now().getTime() });
+      const evidence = await custody(db, p, {
+        fleet,
+        now: now().getTime(),
+        captureOnly: j.captureOnly === true,
+      });
       check(
         !(await Devices.exists({ _id: deviceId, paused: true })),
         "capture_paused",
       );
-      const before = Object.fromEntries(
-        ["status", "claimedAt", "claimedNote"]
-          .filter((k) => Object.hasOwn(p, k))
-          .map((k) => [k, p[k]]),
-      );
-      const holdCipher = box.encrypt(JSON.stringify(before));
-      const backed = await Jobs.updateOne(
-        { _id: j._id, state: "preparing", active: true },
-        { $set: { holdCipher, custody: evidence } },
-      );
-      check(backed.matchedCount === 1, "capture_changed");
-      const held = await pools().updateOne(
-        {
-          _id: p._id,
-          status: p.status,
-          clientSecret: p.clientSecret,
-          claimedNote: p.claimedNote ?? { $exists: false },
-          claimedAt: p.claimedAt ?? null,
-          listed: { $ne: true },
-          manualSold: { $ne: true },
-          soldGames: p.soldGames ?? { $exists: false },
-        },
-        { $set: { status: "claimed", claimedAt: now(), claimedNote: note(j) } },
-      );
-      if (!held.matchedCount) {
-        await Jobs.updateOne({ _id: j._id }, { $unset: { holdCipher: "" } });
-        throw new LabError("capture_hold_not_acquired");
+      if (j.captureOnly) {
+        const hash = capturePoolHash(p);
+        const backed = await Jobs.updateOne(
+          { _id: j._id, state: "preparing", active: true },
+          { $set: { captureBaselineHash: hash, custody: evidence } },
+        );
+        check(backed.matchedCount === 1, "capture_changed");
+        const fresh = await pools().findOne({ _id: p._id });
+        check(fresh && capturePoolHash(fresh) === hash, "capture_pool_changed");
+      } else {
+        const before = Object.fromEntries(
+          ["status", "claimedAt", "claimedNote"]
+            .filter((k) => Object.hasOwn(p, k))
+            .map((k) => [k, p[k]]),
+        );
+        const holdCipher = box.encrypt(JSON.stringify(before));
+        const backed = await Jobs.updateOne(
+          { _id: j._id, state: "preparing", active: true },
+          { $set: { holdCipher, custody: evidence } },
+        );
+        check(backed.matchedCount === 1, "capture_changed");
+        const held = await pools().updateOne(
+          {
+            _id: p._id,
+            status: p.status,
+            clientSecret: p.clientSecret,
+            claimedNote: p.claimedNote ?? { $exists: false },
+            claimedAt: p.claimedAt ?? null,
+            listed: { $ne: true },
+            manualSold: { $ne: true },
+            soldGames: p.soldGames ?? { $exists: false },
+          },
+          {
+            $set: { status: "claimed", claimedAt: now(), claimedNote: note(j) },
+          },
+        );
+        if (!held.matchedCount) {
+          await Jobs.updateOne({ _id: j._id }, { $unset: { holdCipher: "" } });
+          throw new LabError("capture_hold_not_acquired");
+        }
+        const heldPool = await pools().findOne({ _id: p._id });
+        check(
+          heldPool && fingerprint(heldPool.clientSecret) === j.farmHash,
+          "capture_identity_changed",
+        );
+        await custody(db, heldPool, {
+          holdNote: note(j),
+          fleet: async () => evidence.fleet,
+          now: now().getTime(),
+        });
       }
-      const heldPool = await pools().findOne({ _id: p._id });
-      check(
-        heldPool && fingerprint(heldPool.clientSecret) === j.farmHash,
-        "capture_identity_changed",
-      );
-      await custody(db, heldPool, {
-        holdNote: note(j),
-        fleet: async () => evidence.fleet,
-        now: now().getTime(),
-      });
       const password = box.decrypt(p.password);
       check(password, "capture_password_unavailable");
       const nonce = crypto.randomBytes(24).toString("hex");
@@ -867,11 +918,16 @@ function createCaptureControl({
     const p = await pools().findOne({ _id: j.poolId });
     check(
       p &&
-        p.status === "claimed" &&
-        p.claimedNote === note(j) &&
-        fingerprint(p.clientSecret) === j.farmHash,
-      "capture_hold_changed",
+        fingerprint(p.clientSecret) === j.farmHash &&
+        (j.captureOnly
+          ? capturePoolHash(p) === j.captureBaselineHash
+          : p.status === "claimed" && p.claimedNote === note(j)),
+      j.captureOnly ? "capture_pool_changed" : "capture_hold_changed",
     );
+    if (j.captureOnly) {
+      check(!j.localDisconnect && !j.holdCipher, "capture_only_cannot_unlink");
+      await custody(db, p, { captureOnly: true, fleet, now: now().getTime() });
+    }
     const imported = await lab.importJars({
       login: j.login,
       cookies: body.cookies,

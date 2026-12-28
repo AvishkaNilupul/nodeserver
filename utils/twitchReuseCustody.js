@@ -1,8 +1,14 @@
+// JavaScript, Twitch capture service, Node.js 20, engine not applicable.
 "use strict";
 const { check } = require("./twitchSessionVault");
 const escapeRx = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
-async function custody(db, pool, { holdNote, fleet, now = Date.now() } = {}) {
+async function custody(
+  db,
+  pool,
+  { holdNote, fleet, now = Date.now(), captureOnly = false } = {},
+) {
+  captureOnly = captureOnly === true;
   const login = pool.usernameLower;
   const rx = new RegExp("^" + escapeRx(login) + "$", "i");
   const tokenMatch = pool.clientSecret
@@ -123,7 +129,8 @@ async function custody(db, pool, { holdNote, fleet, now = Date.now() } = {}) {
     reviewed:
       !pool.manualSold && !pool.listed && pool.lastCheckStatus !== "suspended",
     hasFarmIdentity: !!pool.clientSecret && /^\d+$/.test(pool.twitchId || ""),
-    ownerRetainedScope,
+    // Cookie capture uses owner-selected accounts without changing grants or sale history.
+    ownerRetainedScope: captureOnly || ownerRetainedScope,
     uniquePoolIdentity: twins === 0,
     noListedStock: ledgers.every((l) => l.status !== "listed"),
     noAssignment: bots.every(
@@ -155,7 +162,12 @@ async function custody(db, pool, { holdNote, fleet, now = Date.now() } = {}) {
     checkedAt: new Date(now).toISOString(),
     soldGames,
     idleSpent,
-    scope: hasHistory ? "owner_retained_overwatch_drop_access" : "idle_unsold",
+    scope: captureOnly
+      ? "owner_requested_cookie_capture"
+      : hasHistory
+        ? "owner_retained_overwatch_drop_access"
+        : "idle_unsold",
+    captureOnly,
   };
 }
 module.exports = { custody };

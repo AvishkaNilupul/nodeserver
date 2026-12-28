@@ -1,3 +1,4 @@
+// JavaScript, Twitch capture service, Node.js 20, engine not applicable.
 const mongoose = require("mongoose");
 const schema = new mongoose.Schema(
   {
@@ -22,6 +23,8 @@ const schema = new mongoose.Schema(
     cookieCount: Number,
     custody: mongoose.Schema.Types.Mixed,
     localDisconnect: { type: Boolean, default: false },
+    captureOnly: { type: Boolean, default: false },
+    captureBaselineHash: { type: String, select: false },
     batchId: String,
     localTestId: mongoose.Schema.Types.ObjectId,
     localOutcome: String,

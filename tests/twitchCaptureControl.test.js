@@ -1,3 +1,4 @@
+// JavaScript, Twitch capture service, Node.js 20, engine not applicable.
 "use strict";
 process.env.CRED_SECRET = "synthetic_capture_test_key";
 const test = require("node:test"),
@@ -702,12 +703,10 @@ test("a capture slot cannot close while its publisher test still owns a hold", a
     cookies: [],
     exitIp: first,
   });
-  await db
-    .collection("twitchreusetests")
-    .insertOne({
-      captureJobId: new mongoose.Types.ObjectId(r.job.id),
-      active: true,
-    });
+  await db.collection("twitchreusetests").insertOne({
+    captureJobId: new mongoose.Types.ObjectId(r.job.id),
+    active: true,
+  });
   await assert.rejects(control.close(r.job.id), /local_unlink_requires_review/);
 });
 
@@ -799,4 +798,162 @@ test("legacy jobs stay with primary and duplicate accounts cannot enter another 
   assert.equal((await secondary.poll(input(second))).command, "idle");
   await control.setPaused(false);
   assert.equal((await control.poll(input(first))).job.login, "fixture");
+});
+
+test("cookie-only capture accepts owner-selected drop history without writing any pool field", async () => {
+  await db
+    .collection("availableaccounts")
+    .updateOne(
+      { _id: pool._id },
+      {
+        $set: {
+          soldGames: ["rust"],
+          usageHistory: [{ event: "sold", game: "rust" }],
+        },
+      },
+    );
+  await db
+    .collection("unclaimedaccounts")
+    .insertOne({
+      loginLower: "fixture",
+      status: "sold",
+      game: "rust",
+      soldAt: new Date(clock - 10 * 86400000),
+    });
+  assert.equal((await control.enqueue(["fixture"])).results[0].success, false);
+  const before = await db
+    .collection("availableaccounts")
+    .findOne({ _id: pool._id });
+  const originalCollection = db.collection.bind(db);
+  const guardedDb = {
+    collection(name) {
+      const collection = originalCollection(name);
+      if (name !== "availableaccounts") return collection;
+      return new Proxy(collection, {
+        get(target, key) {
+          if (
+            [
+              "updateOne",
+              "updateMany",
+              "replaceOne",
+              "findOneAndUpdate",
+              "deleteOne",
+              "deleteMany",
+            ].includes(key)
+          )
+            return () => {
+              throw Error("pool_write_forbidden");
+            };
+          const value = target[key];
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+    },
+  };
+  control = createCaptureControl({
+    db: guardedDb,
+    Devices,
+    Jobs,
+    now: () => clock,
+    lab: {
+      ready: async () => {},
+      importJars: async (body) => {
+        imports.push(body);
+        return { results: [{ success: true, session: { cookieCount: 12 } }] };
+      },
+    },
+  });
+  assert.equal(
+    (await control.enqueue(["fixture"], { captureOnly: true })).results[0]
+      .success,
+    true,
+  );
+  await control.setPaused(false);
+  const r = await control.poll(input(first));
+  assert.equal(r.command, "login");
+  const j = await Jobs.findById(r.job.id)
+    .select("+holdCipher +captureBaselineHash")
+    .lean();
+  assert.equal(j.captureOnly, true);
+  assert.equal(j.holdCipher, undefined);
+  assert.ok(j.captureBaselineHash);
+  assert.deepEqual(
+    await db.collection("availableaccounts").findOne({ _id: pool._id }),
+    before,
+  );
+  assert.equal(
+    (
+      await control.complete(r.job.id, {
+        nonce: r.job.nonce,
+        cookies: [],
+        exitIp: first,
+      })
+    ).saved,
+    true,
+  );
+  assert.deepEqual(
+    await db.collection("availableaccounts").findOne({ _id: pool._id }),
+    before,
+  );
+  assert.equal(imports.length, 1);
+  assert.equal((await Jobs.findById(r.job.id).lean()).active, false);
+  const { custody } = require("../utils/twitchReuseCustody");
+  await assert.rejects(custody(db, before), /owner_retained_scope/);
+});
+
+test("cookie-only capture refuses publisher unlink and still respects assignment and pending-delivery guards", async () => {
+  await assert.rejects(
+    control.enqueue(["fixture"], { captureOnly: true, localDisconnect: true }),
+    /capture_only_cannot_unlink/,
+  );
+  await db
+    .collection("botaccounts")
+    .insertOne({ login: "fixture", container: "active-farm" });
+  assert.equal(
+    (await control.enqueue(["fixture"], { captureOnly: true })).results[0]
+      .success,
+    false,
+  );
+  await db.collection("botaccounts").deleteMany({});
+  await db
+    .collection("droplogs")
+    .insertOne({
+      login: "fixture",
+      soldAt: clock,
+      connected: false,
+      soldToUsername: "synthetic-buyer",
+    });
+  assert.equal(
+    (await control.enqueue(["fixture"], { captureOnly: true })).results[0]
+      .success,
+    false,
+  );
+  assert.equal(await Jobs.countDocuments({ active: true }), 0);
+});
+
+test("cookie-only capture refuses changed pool state and cancellation never restores over an external change", async () => {
+  await control.enqueue(["fixture"], { captureOnly: true });
+  await control.setPaused(false);
+  const r = await control.poll(input(first));
+  assert.equal(r.command, "login");
+  await db
+    .collection("availableaccounts")
+    .updateOne({ _id: pool._id }, { $set: { claimedNote: "external change" } });
+  await assert.rejects(
+    control.complete(r.job.id, {
+      nonce: r.job.nonce,
+      cookies: [],
+      exitIp: first,
+    }),
+    /capture_pool_changed/,
+  );
+  assert.equal(imports.length, 0);
+  clock = new Date(+clock + 181000);
+  await control.close(r.job.id);
+  const after = await db
+    .collection("availableaccounts")
+    .findOne({ _id: pool._id });
+  assert.equal(after.claimedNote, "external change");
+  assert.equal(after.status, "available");
+  assert.equal(after.clientSecret, TOKEN);
 });
