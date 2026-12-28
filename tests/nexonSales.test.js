@@ -1,3 +1,4 @@
+// JavaScript, Nexon Studio tests, Node.js 20, MapleStory Global.
 "use strict";
 const { fetch } = globalThis;
 const test = require("node:test");
@@ -44,7 +45,9 @@ test.beforeEach(async () => {
     Session.deleteMany({}),
   ]);
 });
-function fixture() {
+function fixture(key = "maple-na") {
+  const profile = sales.PROFILES[key],
+    offerId = key === "maple-na" ? "offer" : "level-offer";
   const orders = [],
     details = {},
     offers = [];
@@ -58,19 +61,19 @@ function fixture() {
     assert.equal(dto.augmentedGame.gameId, "120");
     assert.equal(dto.augmentedGame.tradeEnvironmentId, "0");
     assert.equal(dto.details.guaranteedDeliveryTime, "Instant");
-    assert.equal(dto.details.pricing.pricePerUnit.amount, 1.79);
+    assert.equal(dto.details.pricing.pricePerUnit.amount, profile.price);
     stock = dto.accountDeliveryDetails.map((e, i) =>
       eld.fromEntry({ ...e, id: "entry" + i }),
     );
   }
   const offer = () => ({
-    id: "offer",
+    id: offerId,
     category: "Account",
     gameId: "120",
     tradeEnvironmentValues: [{ id: "0" }],
-    offerTitle: sales.TITLE,
-    description: sales.DESCRIPTION,
-    pricePerUnit: { currency: "USD", amount: 1.79 },
+    offerTitle: profile.title,
+    description: profile.description,
+    pricePerUnit: { currency: "USD", amount: profile.price },
     guaranteedDeliveryTime: "Instant",
     hasOriginalEmail: false,
     quantity: stock.length,
@@ -85,10 +88,10 @@ function fixture() {
     createAccountOffer: async (opts) => {
       save(opts);
       offers.push(offer());
-      return { id: "offer" };
+      return { id: offerId };
     },
     updateAccountOffer: async (id, opts) => {
-      assert.equal(id, "offer");
+      assert.equal(id, offerId);
       assert.equal(stock.length, 0);
       save(opts);
     },
@@ -103,12 +106,12 @@ function fixture() {
       state = "Paused";
     },
   };
-  const service = sales.createService({ eld: api, inbox: async () => [] });
+  const service = sales.createService({ key, eld: api, inbox: async () => [] });
   function sell(count = 1) {
     const id = "order" + orders.length;
     const o = {
       id,
-      offerId: "offer",
+      offerId,
       state: { state: "Delivered" },
       purchaseQuantity: count,
       createdDate: new Date().toISOString(),
@@ -692,4 +695,147 @@ test("ownership change after recovery on the final owner read still blocks deliv
   assert.equal(view.lastPause.reason, "mail_ownership_changed");
   assert.equal(view.lastMailIncident.attempts, 2);
   assert.equal(view.status, "Paused");
+});
+
+test("progressed profile rejects fresh, unverified and oversized selections without reservations", async () => {
+  const f = fixture("maple-kronos-lethe-88");
+  const fresh = await create();
+  const id = await create(2, {
+    saleProfile: "maple-kronos-lethe-88",
+    gameAccess: "verified",
+  });
+  const pending = await create(3, { saleProfile: "maple-kronos-lethe-88" });
+  const enqueue = (ids, extra = {}) =>
+    f.service.action({
+      op: "queue",
+      ids,
+      limitedMail: true,
+      price: 7.99,
+      ...extra,
+    });
+  await assert.rejects(enqueue([fresh]), /profile_mismatch/);
+  await assert.rejects(enqueue([pending]), /game_verification/);
+  await assert.rejects(enqueue([id, pending]), /select_one_or_two/);
+  await assert.rejects(enqueue([id], { price: 1.79 }), /confirm_price/);
+  await assert.rejects(
+    fixture().service.action(queue([id])),
+    /profile_mismatch/,
+  );
+  const tested = await create(4, { gameAccess: "verified" });
+  await assert.rejects(
+    fixture().service.action(queue([tested])),
+    /separate_offer/,
+  );
+  assert.equal(await Session.countDocuments(), 0);
+  assert.equal(f.writes, 0);
+  assert.throws(
+    () => sales.createService({ key: "toString" }),
+    /unknown_sale_profile/,
+  );
+  assert.throws(
+    () => sales.action({ key: "constructor", op: "sync" }),
+    /unknown_sale_profile/,
+  );
+});
+
+test("two separate products publish and deliver independently with seven days from each sale", async () => {
+  const fresh = fixture(),
+    progressed = fixture("maple-kronos-lethe-88");
+  const myOffers = async () => [...fresh.offers, ...progressed.offers];
+  fresh.api.myAccountOffers = progressed.api.myAccountOffers = myOffers;
+  await publish(fresh, [await create(), await create(2)]);
+  const original = await Listing.findById("maple-na").lean();
+  const id = await create(3, {
+    saleProfile: "maple-kronos-lethe-88",
+    gameAccess: "verified",
+  });
+  await progressed.service.action({
+    op: "queue",
+    ids: [id],
+    price: 7.99,
+    limitedMail: true,
+  });
+  assert.equal(await progressed.service.tick(), "");
+  assert.deepEqual(await Listing.findById("maple-na").lean(), original);
+  assert.equal(fresh.stock.length, 2);
+  assert.equal(progressed.stock.length, 1);
+  assert.equal((await progressed.service.overview()).price, 7.99);
+  assert.equal((await sales.overview()).offers.length, 2);
+  const e = progressed.stock[0];
+  assert.equal((await login(e)).status, 409);
+  await assert.rejects(studio.credentials(id), /reserved/);
+  progressed.sell();
+  assert.equal(await progressed.service.tick(), "");
+  const session = await Session.findOne({ nexonAccountId: id });
+  assert.equal(session.stage, "sold");
+  assert.equal(session.expiresAt - session.soldAt, 7 * 86400000);
+  assert.equal(session.isLive(), true);
+  assert.equal((await login(e)).status, 302);
+  assert.deepEqual(await Listing.findById("maple-na").lean(), original);
+  assert.equal(await Session.countDocuments({ stage: "listed" }), 2);
+  assert.equal(fresh.writes, 1);
+  assert.equal(progressed.writes, 1);
+  progressed.orders[0].state.state = "Canceled";
+  await progressed.service.action({ op: "sync" });
+  assert.equal(await progressed.service.tick(), "order_needs_review");
+  assert.equal((await Session.findById(session._id)).revokedReason, "refunded");
+  assert.equal(
+    await Session.countDocuments({ stage: "listed", revokedAt: null }),
+    2,
+  );
+});
+
+test("progressed uncertain creation reconciles its exact delivery entry without adopting fresh stock", async () => {
+  const fresh = fixture(),
+    progressed = fixture("maple-kronos-lethe-88");
+  const myOffers = async () => [...fresh.offers, ...progressed.offers];
+  fresh.api.myAccountOffers = progressed.api.myAccountOffers = myOffers;
+  await publish(fresh, [await create()]);
+  const id = await create(3, {
+    saleProfile: "maple-kronos-lethe-88",
+    gameAccess: "verified",
+  });
+  const make = progressed.api.createAccountOffer;
+  progressed.api.createAccountOffer = async (opts) => {
+    await make(opts);
+    return {};
+  };
+  await progressed.service.action({
+    op: "queue",
+    ids: [id],
+    price: 7.99,
+    limitedMail: true,
+  });
+  assert.equal(await progressed.service.tick(), "waiting_for_offer_id");
+  assert.equal((await progressed.service.overview()).pending, true);
+  assert.equal(await progressed.service.tick(), "");
+  assert.equal(
+    (await progressed.service.overview()).url.endsWith("/level-offer"),
+    true,
+  );
+  assert.equal(progressed.writes, 1);
+  assert.equal(fresh.stock.length, 1);
+});
+
+test("a profile change cannot reserve an account already queued for another product", async () => {
+  const id = await create();
+  const fresh = fixture(),
+    progressed = fixture("maple-kronos-lethe-88");
+  await fresh.service.action(queue([id]));
+  await Account.updateOne(
+    { _id: id },
+    { $set: { saleProfile: "maple-kronos-lethe-88", gameAccess: "verified" } },
+  );
+  await assert.rejects(
+    progressed.service.action({
+      op: "queue",
+      ids: [id],
+      price: 7.99,
+      limitedMail: true,
+    }),
+    /already_reserved/,
+  );
+  assert.equal(await fresh.service.tick(), "account_profile_mismatch");
+  assert.equal(await Session.countDocuments(), 0);
+  assert.equal(fresh.writes + progressed.writes, 0);
 });

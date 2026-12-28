@@ -1,3 +1,4 @@
+// JavaScript, Nexon Studio, Node.js 20, MapleStory Global.
 "use strict";
 const { setInterval } = require("node:timers");
 const { setTimeout: delay } = require("node:timers/promises");
@@ -32,6 +33,28 @@ const DESCRIPTION = [
 ].join("\n\n");
 const INFO =
   "Use Account Details for the Nexon Launcher. Use Email Details only on the provided mail page. It shows new Nexon mail for seven days from purchase. If your order is still syncing, retry in a minute. Open Nexon Account Settings, change your email to your own, and set a new password. Outlook access is not included.";
+const PROFILES = Object.freeze({
+  [KEY]: {
+    key: KEY,
+    title: TITLE,
+    description: DESCRIPTION,
+    price: PRICE,
+    maxUnits: 2,
+  },
+  "maple-kronos-lethe-88": {
+    key: "maple-kronos-lethe-88",
+    title: "MapleStory NA Kronos | Lv. 88 Lethe | Permanent Event Damage Skin",
+    price: 7.99,
+    maxUnits: 1,
+    description: [
+      "MapleStory Global, North America, Kronos (Heroic). Level 88 Lethe, VesperOath. In-game access was verified on December 28, 2026. Hyper Burning was unused at the last check. No Steam link.",
+      "Sovereign of Oaths Damage Skin (Unit) is applied and saved in Damage Skin storage, verified after signing back in. The skin is permanent. Basic Damage Skin is also saved. The first-character mission rewards have already been claimed. No rarity claim is made.",
+      "Lil Fel Pet Package was last verified unopened; package expiry February 10, 2027 at 02:00 UTC. Opening grants a 90-day extendable pet and permanent Star Trail pet equipment. Sweet Spirit is already activated; its 30-day timer started by December 27, 2026 at 23:56 UTC. Pets are not permanent. No level 101 rewards are included.",
+      "Progression included short automated combat and movement tests. Account enforcement by the game publisher remains a risk.",
+      "Instant delivery includes the Nexon login and a separate password for a private mail page showing new Nexon messages for seven days from purchase. The original Outlook inbox and its password are not included. Change the linked email to your own and update the password during that window. Global MapleStory requires a supported location; US registration does not override regional restrictions. Contact us through your Eldorado order if you need help.",
+    ].join("\n\n"),
+  },
+});
 const ORDER_STATES = [
   "Paid",
   "Delivered",
@@ -77,11 +100,11 @@ function checkAccount(a) {
     return "credential_unavailable";
   return "";
 }
-function parseIds(input) {
+function parseIds(input, maximum = 2) {
   if (
     !Array.isArray(input) ||
     !input.length ||
-    input.length > 2 ||
+    input.length > maximum ||
     input.some((id) => typeof id !== "string" || !/^[a-f0-9]{24}$/.test(id)) ||
     new Set(input).size !== input.length
   )
@@ -124,10 +147,23 @@ function listingInbox(account, top, signal) {
     studio.mail(path, body, signal),
   );
 }
-function createService({ eld, inbox = listingInbox, wait = delay } = {}) {
+function createService({
+  eld,
+  inbox = listingInbox,
+  wait = delay,
+  key = KEY,
+} = {}) {
+  if (!Object.hasOwn(PROFILES, key)) fail("unknown_sale_profile");
+  const {
+    key: listingKey,
+    title: TITLE,
+    description: DESCRIPTION,
+    price: PRICE,
+    maxUnits,
+  } = PROFILES[key];
   const market = () => eld || require("./eldoradoAccountOffers");
   async function overview() {
-    const l = await Listing.findById(KEY).lean();
+    const l = await Listing.findById(listingKey).lean();
     const rows = (l?.units || []).map((u) => ({
       id: String(u.accountId),
       state: u.orderId
@@ -139,6 +175,8 @@ function createService({ eld, inbox = listingInbox, wait = delay } = {}) {
       orderId: u.orderId,
     }));
     return {
+      key: listingKey,
+      maxUnits,
       title: TITLE,
       description: DESCRIPTION,
       price: PRICE,
@@ -159,11 +197,24 @@ function createService({ eld, inbox = listingInbox, wait = delay } = {}) {
   async function inspect(ids, l) {
     provider();
     const accounts = [];
-    for (const id of parseIds(ids)) {
+    for (const id of parseIds(ids, maxUnits)) {
       const a = await Account.findById(id).select("+password").lean();
       const reason = checkAccount(a);
       if (reason) fail(reason);
+      if ((a.saleProfile || KEY) !== listingKey)
+        fail("account_profile_mismatch");
+      if (listingKey !== KEY && a.gameAccess !== "verified")
+        fail("game_verification_required");
+      if (listingKey === KEY && a.gameAccess === "verified")
+        fail("verified_game_requires_separate_offer");
       if (l?.units.some((u) => String(u.accountId) === id))
+        fail("already_reserved");
+      if (
+        await Listing.exists({
+          _id: { $ne: listingKey },
+          $or: [{ "units.accountId": id }, { queue: id }],
+        })
+      )
         fail("already_reserved");
       if (
         accounts.some(
@@ -195,7 +246,7 @@ function createService({ eld, inbox = listingInbox, wait = delay } = {}) {
     const { op, ids } = input;
     if (!["check", "queue", "cancel", "pause", "resume", "sync"].includes(op))
       fail("unknown_action");
-    const existing = await Listing.findById(KEY).lean();
+    const existing = await Listing.findById(listingKey).lean();
     if (op === "check" || op === "queue") {
       await inspect(ids, existing);
       if (op === "check") return { checked: ids.length };
@@ -205,7 +256,7 @@ function createService({ eld, inbox = listingInbox, wait = delay } = {}) {
     if (!existing) {
       if (op !== "queue") fail("listing_not_found");
       try {
-        await Listing.create({ _id: KEY, queue: ids });
+        await Listing.create({ _id: listingKey, queue: ids });
       } catch (e) {
         if (e.code === 11000) fail("listing_busy");
         throw e;
@@ -213,7 +264,7 @@ function createService({ eld, inbox = listingInbox, wait = delay } = {}) {
       return { accepted: true };
     }
     const query = {
-      _id: KEY,
+      _id: listingKey,
       __v: existing.__v,
       $or: [{ lease: null }, { leaseUntil: { $lte: new Date() } }],
     };
@@ -256,6 +307,14 @@ function createService({ eld, inbox = listingInbox, wait = delay } = {}) {
   }
   async function matchingOffers() {
     const hits = [];
+    // Other managed products share the game and region but have their own stock.
+    const others = await Listing.find({
+      _id: { $ne: listingKey },
+      externalId: { $exists: true, $ne: "" },
+    })
+      .select("externalId")
+      .lean();
+    const otherIds = new Set(others.map((l) => l.externalId));
     for (let pageIndex = 1; pageIndex <= 10; pageIndex++) {
       const rows = await market().myAccountOffers({
         gameId: SECTION.gameId,
@@ -263,6 +322,7 @@ function createService({ eld, inbox = listingInbox, wait = delay } = {}) {
         pageSize: 20,
       });
       for (const o of rows) {
+        if (otherIds.has(String(o.id))) continue;
         if (!envId(o) || envId(o) === "0" || o.offerTitle === TITLE)
           hits.push(o);
       }
@@ -671,7 +731,10 @@ function createService({ eld, inbox = listingInbox, wait = delay } = {}) {
   async function tick() {
     const token = crypto.randomUUID();
     const l = await Listing.findOneAndUpdate(
-      { _id: KEY, $or: [{ lease: null }, { leaseUntil: { $lt: new Date() } }] },
+      {
+        _id: listingKey,
+        $or: [{ lease: null }, { leaseUntil: { $lt: new Date() } }],
+      },
       {
         $set: { lease: token, leaseUntil: new Date(Date.now() + 300000) },
         $inc: { __v: 1 },
@@ -759,6 +822,24 @@ function createService({ eld, inbox = listingInbox, wait = delay } = {}) {
 }
 
 const service = createService();
+const services = Object.fromEntries(
+  Object.keys(PROFILES).map((key) => [
+    key,
+    key === KEY ? service : createService({ key }),
+  ]),
+);
+async function overview() {
+  const offers = await Promise.all(
+    Object.values(services).map((s) => s.overview()),
+  );
+  return { ...offers[0], offers };
+}
+function action(input = {}) {
+  const key = input.key === undefined ? KEY : input.key;
+  if (typeof key !== "string" || !Object.hasOwn(services, key))
+    fail("unknown_sale_profile");
+  return services[key].action(input);
+}
 let timer,
   running = false,
   lastRun = 0;
@@ -767,7 +848,13 @@ async function run() {
   running = true;
   lastRun = Date.now();
   try {
-    await service.tick();
+    for (const s of Object.values(services)) {
+      try {
+        await s.tick();
+      } catch {
+        console.warn("[nexonSales] product sync failed");
+      }
+    }
   } catch {
     console.warn("[nexonSales] sync failed");
   } finally {
@@ -781,6 +868,8 @@ function start() {
 }
 module.exports = {
   ...service,
+  action,
+  overview,
   createService,
   start,
   wake: run,
@@ -789,4 +878,5 @@ module.exports = {
   PRICE,
   DESCRIPTION,
   INFO,
+  PROFILES,
 };

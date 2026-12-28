@@ -1,3 +1,4 @@
+// JavaScript, Nexon Studio browser UI, Node.js 20, MapleStory Global.
 "use strict";
 (() => {
   const $ = (s) => document.querySelector(s);
@@ -46,16 +47,38 @@
     );
   }
   const selection = new Set();
-  let selling = false;
+  let selling = false,
+    saleKey = "maple-na";
+  const offers = () =>
+    state.sales?.offers || (state.sales ? [state.sales] : []);
+  const selectedOffer = () =>
+    offers().find((s) => (s.key || "maple-na") === saleKey);
+  $("#saleProfile").onchange = () => {
+    saleKey = $("#saleProfile").value;
+    selection.clear();
+    $("#saleResult").textContent = "";
+    renderSales();
+  };
   function unitFor(id) {
-    const s = state.sales;
-    return (
-      s?.units.find((u) => u.id === id) ||
-      (s?.queue.includes(id) ? { state: "queued" } : null)
-    );
+    for (const s of offers()) {
+      const unit = s.units.find((u) => u.id === id);
+      if (unit) return unit;
+      if (s.queue.includes(id)) return { state: "queued" };
+    }
+    return null;
   }
   function renderSales() {
-    const s = state.sales;
+    const picker = $("#saleProfile");
+    picker.replaceChildren(
+      ...offers().map((s) => {
+        const option = node("option", s.title + " · $" + s.price.toFixed(2));
+        option.value = s.key || "maple-na";
+        return option;
+      }),
+    );
+    picker.value = saleKey;
+    picker.disabled = selling;
+    const s = selectedOffer();
     $('[data-tab="sales"]').hidden = !s;
     if (!s) return;
     $("#offerTitle").textContent = s.title;
@@ -102,7 +125,14 @@
     for (const a of state.accounts) {
       const u = unitFor(a.id);
       const eligible =
-        !u && a.country === "US" && a.emailVerifiedAt && a.freshLoginVerifiedAt;
+        !u &&
+        (a.saleProfile || "maple-na") === saleKey &&
+        (saleKey === "maple-na"
+          ? a.gameAccess !== "verified"
+          : a.gameAccess === "verified") &&
+        a.country === "US" &&
+        a.emailVerifiedAt &&
+        a.freshLoginVerifiedAt;
       if (!eligible) selection.delete(a.id);
       const row = node("label", null, "sale-row"),
         box = node("input"),
@@ -110,7 +140,9 @@
       box.type = "checkbox";
       box.checked = selection.has(a.id);
       box.disabled =
-        !eligible || selling || (!box.checked && selection.size >= 2);
+        !eligible ||
+        selling ||
+        (!box.checked && selection.size >= (s.maxUnits || 2));
       box.onchange = () => {
         if (box.checked) selection.add(a.id);
         else selection.delete(a.id);
@@ -150,7 +182,7 @@
     const op = e.target.dataset.op;
     if (!op || selling) return;
     const ids = [...selection],
-      price = state.sales.price;
+      price = selectedOffer().price;
     if (
       op === "queue" &&
       !confirm(
@@ -171,6 +203,7 @@
       op === "check" ? "Checking mailbox ownership and access…" : "Submitting…";
     try {
       const response = await api("/sales", {
+        key: saleKey,
         op,
         ids,
         price,
@@ -179,7 +212,7 @@
       if (op === "queue") selection.clear();
       result.textContent = response.checked
         ? response.checked +
-          " checked. Login records and exclusive inbox reads passed. Gameplay is untested."
+          " checked. Login records and exclusive inbox reads passed."
         : "Request accepted. The worker checks for updates every minute.";
     } catch (err) {
       result.textContent = err.message.replaceAll("_", " ");

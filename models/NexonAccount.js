@@ -1,3 +1,4 @@
+// JavaScript, Nexon Studio, Node.js 20, MapleStory Global.
 const mongoose = require("mongoose");
 const schema = new mongoose.Schema(
   {
@@ -19,6 +20,11 @@ const schema = new mongoose.Schema(
       type: String,
       enum: ["untested", "verified"],
       default: "untested",
+    },
+    saleProfile: {
+      type: String,
+      enum: ["maple-na", "maple-kronos-lethe-88"],
+      default: "maple-na",
     },
     notes: { type: String, default: "", maxlength: 1000 },
     source: { type: String, default: "nexon-studio" },

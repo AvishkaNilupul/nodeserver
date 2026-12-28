@@ -1,3 +1,4 @@
+// JavaScript, Nexon Studio, Node.js 20, MapleStory Global.
 "use strict";
 const crypto = require("node:crypto");
 const Account = require("../models/NexonAccount");
@@ -35,6 +36,7 @@ function publicAccount(a) {
     emailVerifiedAt: a.emailVerifiedAt,
     freshLoginVerifiedAt: a.freshLoginVerifiedAt,
     gameAccess: a.gameAccess,
+    saleProfile: a.saleProfile || "maple-na",
     notes: a.notes,
     createdAt: a.createdAt,
   };
@@ -348,9 +350,12 @@ async function cancel(id) {
 }
 async function credentials(id) {
   if (!/^[a-f\d]{24}$/.test(String(id))) throw Error("account_not_found");
-  if (await require("../models/NexonListing").exists({
-    $or: [{ "units.accountId": id }, { queue: id }],
-  })) throw Error("account_reserved_for_delivery");
+  if (
+    await require("../models/NexonListing").exists({
+      $or: [{ "units.accountId": id }, { queue: id }],
+    })
+  )
+    throw Error("account_reserved_for_delivery");
   const a = await Account.findById(id).select("+password");
   if (!a) throw Error("account_not_found");
   const password = decrypt(a.password);
