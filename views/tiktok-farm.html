@@ -5,11 +5,11 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>TikTok Farm · RedeemHub</title>
   <script>try{if(localStorage.getItem('theme')==='dark')document.documentElement.dataset.theme='dark'}catch{}</script>
-  <link rel="stylesheet" href="/tiktok/farm.css?v=20261109-batch">
+  <link rel="stylesheet" href="/tiktok/farm.css?v=20261229-sold">
   <script defer src="/theme.js"></script>
   <script defer src="/admin-nav.js"></script>
   <script defer src="/tiktok/account-input.js?v=20261109"></script>
-  <script defer src="/tiktok/farm.js?v=20261109-birthdate"></script>
+  <script defer src="/tiktok/farm.js?v=20261229-sold"></script>
 </head>
 <body>
   <aside class="nav" aria-label="Main navigation">
@@ -69,7 +69,22 @@
     </div>
     <div id="salesPanel" role="tabpanel" aria-labelledby="tab-sales" hidden>
       <section class="panel"><div class="panel-head"><div><h2>Automatic code listings</h2><p id="salesMode">Loading sales status…</p></div><a href="/soop.html#sales">Manage Code shop</a></div>
-        <div id="salesCounts" class="stats-line"></div><p class="panel-note" id="salesExpiry"></p>
+        <div id="salesCounts" class="stats-line">
+          <div><strong id="count-in_stock">—</strong><small>Ready codes</small></div>
+          <div><strong id="count-in_unit">—</strong><small>Allocated codes</small></div>
+          <button type="button" id="soldToggle" aria-controls="soldHistory" aria-expanded="false"><strong id="count-sold">—</strong><small>Sold codes</small><span>View sales</span></button>
+          <div><strong id="count-held">—</strong><small>Held codes</small></div>
+          <div><strong id="count-expired">—</strong><small>Expired codes</small></div>
+        </div>
+        <section id="soldHistory" aria-labelledby="soldTitle" hidden>
+          <div class="panel-head"><div><h2 id="soldTitle">TikTok sales history</h2><p id="soldSummary" role="status"></p></div><button id="soldRefresh">Refresh sales</button></div>
+          <div class="table-wrap"><table class="responsive-table">
+            <thead><tr><th>Game and rewards</th><th>Sold</th><th>Amount</th><th>Market and order</th></tr></thead>
+            <tbody id="soldRows"></tbody>
+          </table></div>
+          <div class="pagination" id="soldPages" hidden><span id="soldPage"></span><div class="actions"><button id="soldPrev">Previous</button><button id="soldNext">Next</button></div></div>
+        </section>
+        <p class="panel-note" id="salesExpiry"></p>
       </section>
       <section class="panel"><div class="panel-head"><h2>Products and listings</h2><a href="/soop.html#sales?section=products">Prices and listing controls</a></div><div id="salesProducts" class="card-grid"></div></section>
       <section class="panel"><div class="panel-head"><h2>Waiting for review</h2></div><div id="salesReview" class="worker-list"></div></section>

@@ -310,17 +310,74 @@
       if (['in_unit', 'sold', 'dead'].includes(code.shop?.state)) { reveal.disabled = true; reveal.title = 'Manage allocated or sold codes in Code shop'; }
     }
   }
+  let soldPage = 1, soldBusy = false;
+  const money = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' });
+  const markets = { eldorado: 'Eldorado', playerauctions: 'PlayerAuctions', ggsel: 'GGSel', g2g: 'G2G' };
+  const plural = (n, word) => n + ' ' + word + (n === 1 ? '' : 's');
+
+  function renderSold(history) {
+    const { rows, orders, codes, usd, page, pages } = history;
+    soldPage = page;
+    const summary = [plural(orders, 'order'), plural(codes, 'code'), money.format(usd) + ' gross'];
+    set('#soldSummary', summary.join(' · '));
+    const body = $('#soldRows');
+    body.replaceChildren();
+    if (!rows.length) {
+      const [cell] = tableRow(body, ['']);
+      cell.colSpan = 4;
+      empty(cell, 'No TikTok sales yet', 'Sold rewards will appear here automatically.');
+    }
+    for (const sale of rows) {
+      const [items, time, amount, order] = tableRow(body, ['', 'Sold', 'Amount', 'Market and order']);
+      items.append(make('strong', '', sale.games.join(', ') + ' · ' + plural(sale.rewards.length, 'code')));
+      for (const label of sale.rewards) items.append(make('small', '', label || 'Unnamed reward'));
+      time.textContent = sale.soldAt ? expiryDate(sale.soldAt) : 'Not recorded';
+      amount.textContent = money.format(sale.usd);
+      order.append(badge(markets[sale.market] || sale.market || 'Unknown'));
+      if (sale.orderId) order.append(make('small', '', sale.orderId));
+    }
+    $('#soldPages').hidden = pages <= 1;
+    set('#soldPage', 'Page ' + page + ' of ' + pages);
+    $('#soldPrev').disabled = page <= 1;
+    $('#soldNext').disabled = page >= pages;
+  }
+
+  async function loadSold(page = soldPage) {
+    if (soldBusy || $('#soldHistory').hidden) return;
+    soldBusy = true;
+    $('#soldRefresh').disabled = true;
+    if (!$('#soldRows').children.length) set('#soldSummary', 'Loading sales…');
+    try {
+      let history = await api('/sales/sold?page=' + page);
+      if (page > history.pages) history = await api('/sales/sold?page=' + history.pages);
+      renderSold(history);
+    } catch (failure) {
+      set('#soldSummary', 'Sales could not be refreshed. ' + failure.message);
+    } finally {
+      soldBusy = false;
+      $('#soldRefresh').disabled = false;
+    }
+  }
+  $('#soldToggle').onclick = () => {
+    const panel = $('#soldHistory');
+    panel.hidden = !panel.hidden;
+    $('#soldToggle').setAttribute('aria-expanded', String(!panel.hidden));
+    set('#soldToggle span', panel.hidden ? 'View sales' : 'Hide sales');
+    if (!panel.hidden) loadSold();
+  };
+  $('#soldPrev').onclick = () => loadSold(soldPage - 1);
+  $('#soldNext').onclick = () => loadSold(soldPage + 1);
+  $('#soldRefresh').onclick = () => loadSold();
+
   async function loadSales() {
     if (salesLoading) return;
     salesLoading = true;
+    loadSold();
     try {
       const sales = await api('/sales'); lastSales = Date.now();
       set('#salesMode', sales.enabled ? (sales.autoPublish ? 'Automatic listing enabled' : 'Automatic drafts enabled; publishing paused') : 'New code imports paused');
       set('#salesExpiry', 'Verified redemption deadlines only. Stock is withdrawn ' + sales.leadHours + ' hours before expiry. New games and uncertain rewards wait for review. The code shop checks every five minutes.');
-      const counts = $('#salesCounts'); counts.replaceChildren();
-      for (const [key, label] of [['in_stock', 'Ready codes'], ['in_unit', 'Allocated codes'], ['sold', 'Sold codes'], ['held', 'Held codes'], ['expired', 'Expired codes']]) {
-        const card = make('div'); card.append(make('strong', '', sales.counts[key] || 0), make('small', '', label)); counts.append(card);
-      }
+      for (const key of ['in_stock', 'in_unit', 'sold', 'held', 'expired']) set('#count-' + key, sales.counts[key] || 0);
       const products = $('#salesProducts'); products.replaceChildren();
       if (!sales.products.length) empty(products, 'No products yet', 'Verified stock is grouped by reward and event. Ready bundles appear here automatically.');
       for (const product of sales.products) {
