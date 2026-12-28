@@ -490,3 +490,206 @@ test("only a verified active offer renews near expiry, a manual pause remains pa
   assert.equal(count, 1);
   assert.equal((await f.service.overview()).status, "Paused");
 });
+
+// The pool can report a failed IMAP read in an HTTP 200 response.
+// Intercept only the local mail service. Keep the listing and viewer checks real.
+function mailPool(t, respond) {
+  const calls = [];
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    const u = new URL(url);
+    assert.equal(u.origin, "http://127.0.0.1:3999");
+    const owner = u.pathname === "/api/nexon/owner";
+    const email = owner
+      ? JSON.parse(init.body).email
+      : decodeURIComponent(u.pathname.split("/")[3]);
+    const unit = email.split("@")[0];
+    calls.push([unit, owner ? "owner" : "read"]);
+    const reply = await respond({ unit, owner, calls });
+    return (
+      reply ||
+      Response.json(
+        owner ? { ok: true, status: "ok" } : { ok: true, messages: [] },
+      )
+    );
+  });
+  return calls;
+}
+const imapUnavailable = () =>
+  Response.json({
+    ok: false,
+    via: "graph",
+    error: "Outlook IMAP read failed; check inbox access",
+  });
+async function due() {
+  await Listing.updateOne({}, { $unset: { lastHealthCheck: 1 } });
+}
+
+test("a brief read failure on unit two retries with ownership checks and no market writes", async (t) => {
+  const f = fixture();
+  await publish(f, [await create(), await create(2)]);
+  await due();
+  let reads = 0;
+  const calls = mailPool(t, ({ unit, owner }) => {
+    if (unit === "acct2" && !owner && ++reads === 1) return imapUnavailable();
+  });
+  const pause = t.mock.method(f.api, "pauseAccountOffer");
+  const wait = t.mock.fn(async () => {});
+  const svc = sales.createService({ eld: f.api, wait });
+  assert.equal(await svc.tick(), "");
+  const view = await svc.overview();
+  assert.equal(view.status, "Active");
+  assert.equal(pause.mock.callCount(), 0);
+  assert.equal(wait.mock.callCount(), 1);
+  assert.deepEqual(
+    calls.filter((x) => x[0] === "acct2").map((x) => x[1]),
+    ["owner", "read", "owner", "read", "owner"],
+  );
+  assert.equal(view.lastMailIncident.outcome, "recovered");
+  assert.equal(view.lastMailIncident.unit, 2);
+  assert.equal(view.lastMailIncident.attempts, 2);
+  assert.equal(f.writes, 1);
+});
+
+test("persistent read failures pause once, keep the cause through healthy checks and require explicit resume", async (t) => {
+  const f = fixture();
+  await publish(f, [await create()]);
+  await due();
+  let down = true;
+  const calls = mailPool(t, ({ owner }) => {
+    if (!owner && down) return imapUnavailable();
+  });
+  const pause = t.mock.method(f.api, "pauseAccountOffer");
+  const resume = t.mock.method(f.api, "resumeAccountOffer");
+  const svc = sales.createService({ eld: f.api, wait: async () => {} });
+  assert.equal(await svc.tick(), "check_inbox_before_resuming");
+  assert.equal(calls.filter((x) => x[1] === "read").length, 3);
+  const view = await svc.overview();
+  assert.equal(view.status, "Paused");
+  assert.equal(view.lastMailIncident.outcome, "blocked");
+  assert.equal(view.lastPause.reason, "imap_read_failed");
+  down = false;
+  await svc.tick();
+  const recovered = await svc.overview();
+  assert.equal(recovered.status, "Paused");
+  assert.deepEqual(recovered.lastPause, view.lastPause);
+  assert.equal(pause.mock.callCount(), 1);
+  assert.equal(resume.mock.callCount(), 0);
+  await svc.action({ op: "resume" });
+  assert.equal(await svc.tick(), "");
+  assert.equal((await svc.overview()).status, "Active");
+  assert.equal(resume.mock.callCount(), 1);
+  assert.equal(f.writes, 1);
+});
+
+test("reservation rejection and permission errors never retry or leak provider text", async (t) => {
+  const f = fixture();
+  await publish(f, [await create()]);
+  await due();
+  let denied = true;
+  const calls = mailPool(t, ({ owner }) => {
+    if (owner && denied)
+      return Response.json(
+        { ok: false, error: "mail_ownership_changed" },
+        { status: 409 },
+      );
+    if (!owner)
+      return Response.json({
+        ok: false,
+        error:
+          "Outlook IMAP permission unavailable; reconnect this inbox: private@example.invalid",
+      });
+  });
+  const wait = t.mock.fn(async () => {});
+  const svc = sales.createService({ eld: f.api, wait });
+  assert.equal(await svc.tick(), "check_inbox_before_resuming");
+  assert.equal(calls.length, 1);
+  assert.equal(
+    (await svc.overview()).lastPause.reason,
+    "mail_ownership_changed",
+  );
+  denied = false;
+  await svc.action({ op: "resume" });
+  assert.equal(await svc.tick(), "check_inbox_before_resuming");
+  const view = await svc.overview();
+  assert.equal(view.status, "Paused");
+  assert.equal(view.lastMailIncident.reason, "mail_access_denied");
+  assert.equal(wait.mock.callCount(), 0);
+  assert.doesNotMatch(
+    JSON.stringify(await Listing.findOne().lean()),
+    /private@example|reconnect this inbox/,
+  );
+});
+
+test("a viewer revoked during retry blocks further inbox reads and resumption", async (t) => {
+  const f = fixture();
+  await publish(f, [await create()]);
+  await due();
+  const calls = mailPool(t, ({ owner }) => {
+    if (!owner) return Response.json({ ok: false }, { status: 503 });
+  });
+  const svc = sales.createService({
+    eld: f.api,
+    wait: async () => {
+      await Session.updateOne({}, { $set: { revokedAt: new Date() } });
+    },
+  });
+  assert.equal(await svc.tick(), "check_inbox_before_resuming");
+  assert.equal((await svc.overview()).lastPause.reason, "viewer_unavailable");
+  assert.equal(calls.length, 2);
+  assert.equal((await svc.overview()).status, "Paused");
+});
+
+test("forced sync checks recent inboxes, handles two timeouts, and preserves a marketplace pause", async (t) => {
+  const f = fixture();
+  await publish(f, [await create()]);
+  await f.api.pauseAccountOffer("offer");
+  const resume = t.mock.method(f.api, "resumeAccountOffer");
+  const wait = t.mock.fn(async () => {});
+  let reads = 0;
+  mailPool(t, ({ owner }) => {
+    if (!owner && ++reads <= 2)
+      return Response.json({ ok: false, error: "Outlook IMAP read timed out" });
+  });
+  const svc = sales.createService({ eld: f.api, wait });
+  await svc.action({ op: "sync" });
+  assert.equal(await svc.tick(), "");
+  const view = await svc.overview();
+  assert.equal(view.status, "Paused");
+  assert.equal(view.lastMailIncident.reason, "mail_timeout");
+  assert.equal(view.lastMailIncident.attempts, 3);
+  assert.equal(view.lastPause.reason, "observed_on_marketplace");
+  assert.deepEqual(
+    wait.mock.calls.map((c) => c.arguments[0]),
+    [3000, 17000],
+  );
+  assert.equal(resume.mock.callCount(), 0);
+  await svc.action({ op: "resume" });
+  assert.equal(await svc.tick(), "");
+  assert.equal(reads, 4);
+  assert.equal(resume.mock.callCount(), 1);
+  await svc.action({ op: "pause" });
+  assert.equal(await svc.tick(), "");
+  assert.equal((await svc.overview()).lastPause.reason, "manual");
+  await svc.tick();
+  assert.equal((await svc.overview()).status, "Paused");
+});
+
+test("ownership change after recovery on the final owner read still blocks delivery", async (t) => {
+  const f = fixture();
+  await publish(f, [await create()]);
+  let owners = 0,
+    reads = 0;
+  mailPool(t, ({ owner }) => {
+    if (owner && ++owners === 3)
+      return Response.json({ ok: true, status: "fail" });
+    if (!owner && ++reads === 1) throw new TypeError("fetch failed");
+  });
+  const svc = sales.createService({ eld: f.api, wait: async () => {} });
+  await svc.action({ op: "sync" });
+  assert.equal(await svc.tick(), "check_inbox_before_resuming");
+  const view = await svc.overview();
+  assert.equal(owners, 3);
+  assert.equal(view.lastPause.reason, "mail_ownership_changed");
+  assert.equal(view.lastMailIncident.attempts, 2);
+  assert.equal(view.status, "Paused");
+});

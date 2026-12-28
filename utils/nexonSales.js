@@ -1,5 +1,7 @@
 "use strict";
 const { setInterval } = require("node:timers");
+const { setTimeout: delay } = require("node:timers/promises");
+const studio = require("./nexonStudio");
 const crypto = require("node:crypto");
 const path = require("node:path");
 const mongoose = require("mongoose");
@@ -86,7 +88,43 @@ function parseIds(input) {
     fail("select_one_or_two_accounts");
   return input;
 }
-function createService({ eld, inbox = readOwned } = {}) {
+// Retry isolated pool failures, never marketplace writes or ownership denials.
+const RETRY_DELAYS = [3000, 17000];
+const TRANSIENT = new Set([
+  "mail_network",
+  "mail_busy",
+  "mail_service_down",
+  "mail_timeout",
+  "imap_read_failed",
+  "mail_read_failed",
+]);
+function failureReason(err) {
+  if (TRANSIENT.has(err?.mailReason)) return err.mailReason;
+  if (
+    [
+      "mail_access_denied",
+      "mail_invalid_response",
+      "mail_ownership_changed",
+    ].includes(err?.mailReason)
+  )
+    return err.mailReason;
+  if (
+    [
+      "mail_ownership_changed",
+      "mail_ownership_missing",
+      "mailbox_unreadable",
+      "viewer_unavailable",
+    ].includes(err?.message)
+  )
+    return err.message;
+  return "mail_check_failed";
+}
+function listingInbox(account, top, signal) {
+  return readOwned(account, top, (path, body) =>
+    studio.mail(path, body, signal),
+  );
+}
+function createService({ eld, inbox = listingInbox, wait = delay } = {}) {
   const market = () => eld || require("./eldoradoAccountOffers");
   async function overview() {
     const l = await Listing.findById(KEY).lean();
@@ -108,6 +146,9 @@ function createService({ eld, inbox = readOwned } = {}) {
       status: l?.state || "Draft",
       quantity: l?.quantity ?? 0,
       checkedAt: l?.checkedAt,
+      lastHealthCheck: l?.lastHealthCheck,
+      lastPause: l?.lastPause,
+      lastMailIncident: l?.lastMailIncident,
       issue: l?.issue || "",
       pending: l?.phase === "submitted",
       command: l?.command || "",
@@ -338,40 +379,105 @@ function createService({ eld, inbox = readOwned } = {}) {
     if (price?.currency !== "USD" || Number(price.amount) !== PRICE)
       fail("offer_price_changed");
   }
+  async function viewerAccount(u) {
+    const a = await Account.findById(u.accountId)
+      .select("email signupJobId")
+      .lean();
+    if (
+      !a ||
+      !(await Session.exists({
+        _id: u.sessionId,
+        nexonAccountId: a._id,
+        kind: "nexon",
+        inboxAddress: a.email,
+        stage: "listed",
+        revokedAt: null,
+        expiresAt: { $gt: new Date() },
+      }))
+    )
+      fail("viewer_unavailable");
+    return a;
+  }
+
   async function checkLiveMail(l, remaining) {
     if (
       !remaining.length ||
-      (l.command !== "resume" &&
+      (!["resume", "sync"].includes(l.command) &&
         l.phase !== "submitted" &&
         l.lastHealthCheck &&
+        !(
+          l.lastMailIncident?.outcome === "blocked" &&
+          l.lastMailIncident.at >= l.lastHealthCheck
+        ) &&
         Date.now() - l.lastHealthCheck < 15 * 60000)
     )
       return;
+
+    // Bound the entire probe, including sleep, inside the worker lease.
+    const deadline = Math.min(+l.leaseUntil - 60000, Date.now() + 110000);
+    const signal = AbortSignal.timeout(Math.max(0, deadline - Date.now()));
+    let unit = 0,
+      attempts = 0;
+    const attemptsByUnit = [];
     try {
       for (const u of remaining) {
-        const a = await Account.findById(u.accountId)
-          .select("email signupJobId")
-          .lean();
-        if (
-          !a ||
-          !(await Session.exists({
-            _id: u.sessionId,
-            nexonAccountId: a._id,
-            kind: "nexon",
-            inboxAddress: a.email,
-            stage: "listed",
-            revokedAt: null,
-            expiresAt: { $gt: new Date() },
-          }))
-        )
-          fail("viewer_unavailable");
-        await inbox(a, 1);
+        unit++;
+        attempts = 0;
+        let reason;
+        for (;;) {
+          attempts++;
+          if (Date.now() >= deadline)
+            throw Object.assign(Error("deadline"), {
+              mailReason: "mail_timeout",
+            });
+          const account = await viewerAccount(u);
+          try {
+            // A retry starts from scratch, including both owner reads.
+            const messages = await inbox(account, 1, signal);
+            if (!Array.isArray(messages)) fail("mailbox_unreadable");
+            break;
+          } catch (e) {
+            reason = failureReason(e);
+            const backoff = RETRY_DELAYS[attempts - 1];
+            if (
+              !TRANSIENT.has(reason) ||
+              backoff == null ||
+              Date.now() + backoff >= deadline
+            )
+              throw e;
+            await wait(backoff);
+          }
+        }
+        if (reason)
+          l.lastMailIncident = {
+            at: new Date(),
+            unit,
+            attempts,
+            reason,
+            outcome: "recovered",
+          };
+        attemptsByUnit.push(attempts);
+      }
+      // A reservation could also have been revoked during another unit's retry.
+      for (const [i, u] of remaining.entries()) {
+        unit = i + 1;
+        attempts = attemptsByUnit[i];
+        await viewerAccount(u);
       }
       l.lastHealthCheck = new Date();
-    } catch {
+    } catch (err) {
+      const reason = failureReason(err);
+      l.lastMailIncident = {
+        at: new Date(),
+        unit,
+        attempts,
+        reason,
+        outcome: "blocked",
+      };
       if (l.state === "Active") {
         await market().pauseAccountOffer(l.externalId);
         l.state = "Paused";
+        l.lastPause = { at: new Date(), reason };
       }
       fail("check_inbox_before_resuming");
     }
@@ -500,9 +606,12 @@ function createService({ eld, inbox = readOwned } = {}) {
       await l.save();
     }
     await activate(l);
+    const priorState = l.state;
     let snapshot;
     try {
       snapshot = await stock(l);
+      if (priorState === "Active" && l.state === "Paused")
+        l.lastPause = { at: new Date(), reason: "observed_on_marketplace" };
     } catch (e) {
       // An unavailable offer must not strand a buyer who already paid.
       if (
@@ -541,6 +650,7 @@ function createService({ eld, inbox = readOwned } = {}) {
     if (l.command === "pause" && /^active$/i.test(l.state)) {
       await market().pauseAccountOffer(l.externalId);
       l.state = "Paused";
+      l.lastPause = { at: new Date(), reason: "manual" };
     }
     checkOffer(offer);
     await checkLiveMail(l, remaining);
@@ -599,6 +709,7 @@ function createService({ eld, inbox = readOwned } = {}) {
           await l.save();
           await market().pauseAccountOffer(l.externalId);
           l.state = "Paused";
+          l.lastPause = { at: new Date(), reason: "renewal" };
           await market().resumeAccountOffer(l.externalId);
           const fresh = await stock(l);
           checkOffer(fresh.offer);

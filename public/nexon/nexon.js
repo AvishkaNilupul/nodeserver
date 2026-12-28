@@ -63,13 +63,37 @@
     $("#offerPrice").textContent = "$" + s.price.toFixed(2) + " USD";
     $("#offerStatus").textContent = s.pending
       ? "Checking publication"
-      : s.status + " · " + s.quantity + " on sale";
+      : s.status +
+        " · " +
+        s.quantity +
+        (s.status === "Active" ? " on sale" : " reserved");
     $("#offerLink").hidden = !s.url;
     if (s.url) $("#offerLink").href = s.url;
+    const incident = s.lastMailIncident;
     $("#saleHealth").textContent = [
       s.issue && "Check required — " + s.issue.replaceAll("_", " "),
       s.command && "Waiting for " + s.command,
-      s.checkedAt && "Last check " + date(s.checkedAt),
+      s.lastPause &&
+        "Last pause " +
+          date(s.lastPause.at) +
+          " (" +
+          s.lastPause.reason.replaceAll("_", " ") +
+          ")",
+      incident &&
+        "Mailbox " +
+          incident.unit +
+          " " +
+          (incident.outcome === "recovered" ? "recovered" : "failed") +
+          " after " +
+          incident.attempts +
+          (incident.attempts === 1 ? " attempt" : " attempts") +
+          " at " +
+          date(incident.at) +
+          " (" +
+          incident.reason.replaceAll("_", " ") +
+          ")",
+      s.lastHealthCheck && "Mail verified " + date(s.lastHealthCheck),
+      s.checkedAt && "Last sync " + date(s.checkedAt),
     ]
       .filter(Boolean)
       .join(" · ");

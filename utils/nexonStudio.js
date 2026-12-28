@@ -84,15 +84,60 @@ function verificationCode(messages, since) {
   }
   return null;
 }
-async function mail(path, body) {
-  const r = await fetch(MAIL_BASE + path, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-    signal: AbortSignal.timeout(35000),
+// The pool also uses HTTP 200 with ok:false for failed Outlook reads.
+// Never propagate its free-text errors into Studio or the listing ledger.
+function mailFailure(reason) {
+  return Object.assign(Error("mail_service_unavailable"), {
+    mailReason: reason,
   });
-  const data = await r.json();
-  if (!r.ok || !data.ok) throw Error("mail_service_unavailable");
+}
+function responseFailure(path, status, data) {
+  if (status === 409 || data?.error === "mail_ownership_changed")
+    return "mail_ownership_changed";
+  if (status === 401 || status === 403 || status === 404)
+    return "mail_access_denied";
+  if (status === 429) return "mail_busy";
+  if (status === 408 || status === 504) return "mail_timeout";
+  if (status >= 500) return "mail_service_down";
+  if (
+    status !== 200 ||
+    data?.ok !== false ||
+    !path.startsWith("/api/accounts/")
+  )
+    return "mail_invalid_response";
+  const detail = String(data.error || "");
+  if (
+    /permission unavailable|invalid.grant|unauthori[sz]ed|access denied|unknown account|AADSTS/i.test(
+      detail,
+    )
+  )
+    return "mail_access_denied";
+  if (/Outlook reader busy|throttl|too many requests/i.test(detail))
+    return "mail_busy";
+  if (/timeout|timed out/i.test(detail)) return "mail_timeout";
+  if (/Outlook IMAP read failed/i.test(detail)) return "imap_read_failed";
+  if (/ECONNRESET|EAI_AGAIN|socket hang up|fetch failed/i.test(detail))
+    return "mail_network";
+  return "mail_read_failed";
+}
+async function mail(path, body, signal) {
+  const timeout = AbortSignal.timeout(35000);
+  let r, data;
+  try {
+    r = await fetch(MAIL_BASE + path, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+    });
+    data = await r.json();
+  } catch {
+    if (timeout.aborted || signal?.aborted) throw mailFailure("mail_timeout");
+    if (r) throw mailFailure(responseFailure(path, r.status, null));
+    throw mailFailure("mail_network");
+  }
+  if (!r.ok || data?.ok !== true)
+    throw mailFailure(responseFailure(path, r.status, data));
   return data;
 }
 async function owned(j) {

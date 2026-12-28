@@ -53,6 +53,22 @@ const schema = new Schema(
     leaseUntil: Date,
     lastOrderScan: Date,
     lastHealthCheck: Date,
+    // Session data and upstream error strings must never be copied here.
+    lastMailIncident: {
+      type: new Schema(
+        {
+          at: Date,
+          reason: String,
+          unit: Number,
+          attempts: Number,
+          outcome: { type: String, enum: ["blocked", "recovered"] },
+        },
+        { _id: false },
+      ),
+    },
+    lastPause: {
+      type: new Schema({ at: Date, reason: String }, { _id: false }),
+    },
     lastRenewedAt: Date,
   },
   { timestamps: true, optimisticConcurrency: true },
