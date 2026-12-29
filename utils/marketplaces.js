@@ -6264,7 +6264,9 @@ function eldCreatedOfferId(created) {
 
 function eldoradoOfferUrl(offer) {
   if (!offer || !offer.id) return "";
-  return ELD_BASE + "/twitch-drops/i/" + ELD_GAME_ID + "?offerId=" + offer.id;
+  // /oi/<id> is the offer's own page. /i/<game>?offerId=<id> ignores the id and
+  // opens the whole Twitch Drops category (checked live 2026-12-29).
+  return ELD_BASE + "/twitch-drops/oi/" + encodeURIComponent(offer.id);
 }
 
 // Read an offer back: GET me/offers/{id} (was `/private` until ~2026-12-01).

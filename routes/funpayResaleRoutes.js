@@ -208,12 +208,12 @@ function parseFunpayOfferId(input) {
   return FUNPAY_ID.test(id) ? id : "";
 }
 
-// One Eldorado offer id (lower-case GUID) from a bare GUID or a link carrying
-// offerId=<GUID>; "" for anything else.
+// One Eldorado offer id (lower-case GUID) from a bare GUID, an offer-page link
+// (/twitch-drops/oi/<GUID>) or a link carrying offerId=<GUID>; "" for anything else.
 function eldoradoOfferIdOf(token) {
   const t = String(token || "").trim();
   if (GUID.test(t)) return t.toLowerCase();
-  const m = /(?:^|[?&#])offerId=([^&#\s]+)/i.exec(t);
+  const m = /(?:^|[?&#])offerId=([^&#\s]+)/i.exec(t) || /eldorado\.gg\/(?:[^?#\s]*\/)?oi\/([^/?#\s]+)/i.exec(t);
   if (!m) return "";
   let v = m[1];
   try {
@@ -226,7 +226,7 @@ function eldoradoOfferIdOf(token) {
 
 // Same-set Eldorado offers from a list or free text, one id or link per token.
 // A token that is neither is refused rather than dropped: a pasted link without
-// offerId= would otherwise vanish and the deal silently watch nothing.
+// an offer id would otherwise vanish and the deal silently watch nothing.
 function parseCompetitorIds(input) {
   if (input === null) return [];
   let tokens;
@@ -245,7 +245,7 @@ function parseCompetitorIds(input) {
   for (const t of tokens.map((x) => x.trim()).filter(Boolean)) {
     const id = eldoradoOfferIdOf(t);
     if (!id) {
-      throw badInput('could not read an Eldorado offer id from "' + t.slice(0, 80) + '" — use offer ids or links with offerId=');
+      throw badInput('could not read an Eldorado offer id from "' + t.slice(0, 80) + '" — use offer ids or links to the offer page');
     }
     if (!ids.includes(id)) ids.push(id);
   }
@@ -782,7 +782,7 @@ router.post(
     const raw = bodyOf(req).externalId;
     if (typeof raw !== "string" || !raw.trim()) throw badInput("externalId (the Eldorado offer id) is required");
     const externalId = eldoradoOfferIdOf(raw);
-    if (!externalId) throw badInput("externalId must be an Eldorado offer id or a link with offerId=");
+    if (!externalId) throw badInput("externalId must be an Eldorado offer id or a link to the offer page");
     // Every row for this offer, whatever its status: the fulfiller takes the first
     // findOne({marketplace, externalId}) hit, which need not be the one linked here.
     const rows = await deps.Listing.find({ marketplace: "eldorado", externalId: new RegExp("^" + externalId + "$", "i") }).lean();

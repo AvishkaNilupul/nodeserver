@@ -381,11 +381,14 @@
       const products = $('#salesProducts'); products.replaceChildren();
       if (!sales.products.length) empty(products, 'No products yet', 'Verified stock is grouped by reward and event. Ready bundles appear here automatically.');
       for (const product of sales.products) {
-        const card = make('article', 'account-card'); card.append(make('h3', '', product.texts?.title || product.name), badge(product.status));
+        const card = make('article', 'account-card'); const listings = product.listings || [], offSale = product.status === 'active' && listings.length > 0 && listings.every((l) => l.state === 'paused' || l.state === 'sold out');
+        const shown = offSale ? (listings.every((l) => l.state === 'sold out') ? 'sold out' : 'paused') : product.status;
+        card.append(make('h3', '', product.texts?.title || product.name), badge(shown, offSale ? 'warning' : 'neutral'));
         card.append(make('p', '', 'Code expires ' + expiryDate(product.useBy)));
-        for (const listing of product.listings || []) {
-          const row = make('p', '', listing.marketplace + ' · ' + listing.status + (listing.price != null ? ' · $' + listing.price : ''));
-          if (typeof listing.url === 'string' && /^https:\/\//.test(listing.url)) { const link = make('a', '', 'View listing'); link.href = listing.url; link.target = '_blank'; link.rel = 'noopener noreferrer'; row.append(' · ', link); }
+        for (const listing of listings) {
+          const row = make('p', '', listing.marketplace + ' · ' + (listing.state || listing.status) + (listing.price != null ? ' · $' + listing.price : ''));
+          // Eldorado answers a paused or sold-out offer with an error page, so only a live one gets a link.
+          if (listing.state === 'active' && typeof listing.url === 'string' && /^https:\/\//.test(listing.url)) { const link = make('a', '', 'View listing'); link.href = listing.url; link.target = '_blank'; link.rel = 'noopener noreferrer'; row.append(' · ', link); }
           card.append(row);
         }
         if (product.publish?.lastError) card.append(make('p', 'footnote', product.publish.lastError));

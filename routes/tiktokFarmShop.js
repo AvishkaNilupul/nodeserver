@@ -1,5 +1,6 @@
 const { parseReward, eligibility, buyerLabelOf, profileFor } = require("../utils/tiktokRewards");
 const source = require("../utils/codeShop/tiktok");
+const { saleState } = require("../utils/listingSaleState");
 const OBJECT_ID = /^[a-f0-9]{24}$/;
 const shop = () => require("../utils/codeShop/service").service;
 const Stock = () => require("../models/CodeStock");
@@ -96,7 +97,7 @@ function mount(router, { Model, authenticate, jsonOnly, wrap, admin, now }) {
     const problems = new Map(await Promise.all(products.map(async (p) => [String(p._id), await shop().modules.publisher.problems(p)])));
     const offers = products.map((p) => p.offer).filter(Boolean);
     const listings = offers.length ? await require("../models/MarketplaceListing").find({ accountOffer: { $in: offers } })
-      .select("accountOffer marketplace status url title price quantity").lean() : [];
+      .select("accountOffer marketplace status autoPaused lastError url title price quantity").lean() : [];
     const counts = await Stock().aggregate([{ $match: tiktokStock },
       { $group: { _id: { $cond: [{ $in: ["$state", soldStates] }, "sold", "$state"] }, count: { $sum: 1 } } }]);
     const dates = await Stock().aggregate([{ $match: { loginId: /^tiktok:/, state: { $in: ["in_stock", "in_unit"] } } },
@@ -107,7 +108,8 @@ function mount(router, { Model, authenticate, jsonOnly, wrap, admin, now }) {
     res.json({ enabled: cfg.sources.tiktok === true, autoPublish: cfg.autoPublish, leadHours: cfg.expiryLeadHours,
       products: products.map((p) => { const times = p.slots.map((s) => dateOfSlot.get(s.slotKey)).filter(Number.isFinite); return {
         ...p, problems: problems.get(String(p._id)), useBy: times.length ? new Date(Math.min(...times)) : p.useBy,
-        listings: listings.filter((l) => String(l.accountOffer) === String(p.offer)) }; }),
+        listings: listings.filter((l) => String(l.accountOffer) === String(p.offer))
+          .map(({ lastError, ...l }) => ({ ...l, state: saleState({ ...l, lastError }) })) }; }),
       counts: Object.fromEntries(counts.map((c) => [c._id, c.count])), inventory: await inventoryStatus(pending, now()) });
   }));
 }

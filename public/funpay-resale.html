@@ -243,7 +243,7 @@
           <div class="field"><label for="addMax">Max buy price ($)</label><input id="addMax" type="number" min="0" max="50" step="0.01" inputmode="decimal" placeholder="0 = never buy"></div>
           <div class="field"><label for="addQty">Listing quantity</label><input id="addQty" type="number" min="1" max="100" step="1" value="5"><div class="help">The watcher keeps the linked Eldorado offer at this quantity.</div></div>
           <div class="field"><label for="addGame">Eldorado game</label><input id="addGame" maxlength="80" value="Rocket League"></div>
-          <div class="field wide"><label for="addComp">Same-set Eldorado offers</label><textarea id="addComp" class="mono" rows="3" placeholder="One per line: an Eldorado offer id, or an Eldorado link with offerId=…"></textarea><div class="help">Other sellers' offers with exactly the same items. Their lowest active price sets the suggested price.</div></div>
+          <div class="field wide"><label for="addComp">Same-set Eldorado offers</label><textarea id="addComp" class="mono" rows="3" placeholder="One per line: an Eldorado offer id, or a link to the offer page"></textarea><div class="help">Other sellers' offers with exactly the same items. Their lowest active price sets the suggested price.</div></div>
           <div class="field wide"><label for="addItems">What the buyer gets</label><textarea id="addItems" rows="5" maxlength="4000" placeholder="One item per line"></textarea><div class="help">Your own wording, one item per line. It becomes the listing title and description, so never name FunPay or the seller.</div></div>
         </div>
         <div class="btnrow"><button type="submit" class="primary" id="addGo">Add deal</button></div>
@@ -900,7 +900,7 @@
     }
     function linkListing(s) {
       var id = String(s._id), k = "s:" + id;
-      var raw = window.prompt("Link an existing Eldorado listing to \u201c" + dealName(s) + "\u201d.\n\nIt must be one of our Eldorado listings with no account set and no units in it.\n\nEldorado offer id (or a link with offerId=):", "");
+      var raw = window.prompt("Link an existing Eldorado listing to \u201c" + dealName(s) + "\u201d.\n\nIt must be one of our Eldorado listings with no account set and no units in it.\n\nEldorado offer id (or a link to the offer page):", "");
       if (raw == null) return;
       raw = raw.trim();
       if (!raw) return setNote(k, "err", "No offer id given.");
@@ -930,7 +930,7 @@
         field("edQty", "Listing quantity", '<input id="edQty" type="number" min="1" max="100" step="1" value="' + esc(num(s.listingQuantity) || 5) + '">',
           "The watcher keeps the linked Eldorado offer at this quantity.") +
         field("edComp", "Same-set Eldorado offers", '<textarea id="edComp" class="mono" rows="4">' + esc((s.competitorOfferIds || []).join("\n")) + "</textarea>",
-          "One per line: an Eldorado offer id, or an Eldorado link with offerId=…", true) +
+          "One per line: an Eldorado offer id, or a link to the offer page", true) +
         field("edItems", "What the buyer gets", '<textarea id="edItems" rows="6" maxlength="4000">' + esc(s.itemsText) + "</textarea>",
           "One item per line. Used for the listing title and description.", true) +
         "</div>" +

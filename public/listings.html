@@ -4189,7 +4189,9 @@ Reliable Daily Rewards</textarea
                   ")" +
                   (r.status === "sold"
                     ? ' <span style="color:#4caf7d;font-weight:600">SOLD</span>'
-                    : "") +
+                    : r.state === "paused" || r.state === "sold out"
+                      ? ' <span class="badge draft" title="' + attr(r.lastError || "") + '">' + esc(r.state) + "</span>"
+                      : "") +
                   (r.autoDeliver && r.qtyRemaining > 0
                     ? ' <span class="mp-hint" style="display:inline">· ' +
                       r.qtyRemaining +
@@ -5845,16 +5847,20 @@ Reliable Daily Rewards</textarea
         return rows
           .map(function (r) {
             var label = MP_LABELS[r.marketplace] || r.marketplace;
+            // A paused offer keeps status "active"; `state` says so (S8 below).
+            var offSale = r.state === "paused" || r.state === "sold out";
             var cls =
               r.status === "sold"
                 ? "sold"
-                : r.status === "active"
-                  ? "live"
-                  : "err";
+                : offSale
+                  ? "paused"
+                  : r.status === "active"
+                    ? "live"
+                    : "err";
             var body =
               '<span class="dot"></span>' +
               esc(label) +
-              (r.status === "sold" ? " · sold" : "");
+              (r.status === "sold" ? " · sold" : offSale ? " · " + esc(r.state) : "");
             if (r.url && r.status !== "delisted") {
               return (
                 '<a class="mkt-chip ' +
@@ -5862,7 +5868,7 @@ Reliable Daily Rewards</textarea
                 '" href="' +
                 attr(r.url) +
                 '" target="_blank" rel="noopener" title="' +
-                attr(r.title || "") +
+                attr((offSale && r.lastError) || r.title || "") +
                 '">' +
                 body +
                 "</a>"
