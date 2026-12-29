@@ -29,6 +29,11 @@ test("report schema refuses secrets, wrong publisher scope and invalid counters"
   assert.throws(() => reports.validateReport({ ...good, reportedAt: "2020-01-01T00:00:00Z" }, config), /stale/);
   assert.throws(() => reports.validateReport({ ...good, progress: { ...good.progress, cookie: "must-not-leak" } }, config), /Unexpected/);
   assert.throws(() => reports.validateReport({ ...good, progress: { ...good.progress, availablePoints: -1 } }, config), /amount/);
+  const offers = {status:'checked',checkedAt:good.reportedAt,lastSuccessAt:good.reportedAt,items:[{title:'Example free trial',url:'https://rewards.bing.com/earn/quest/example',kind:'trial'}]};
+  assert.equal(reports.validateReport({...good,offers},config).offers.items.length,1);
+  for(const url of ['https://evil.example/earn/quest/example','https://rewards.bing.com/earn/quest/example?token=secret','javascript:alert(1)']) assert.throws(()=>reports.validateReport({...good,offers:{...offers,items:[{...offers.items[0],url}]}},config),/URL/);
+  assert.throws(()=>reports.validateReport({...good,offers:{...offers,items:[{...offers.items[0],title:'person@example.com'}]}},config),/title/);
+  assert.throws(()=>reports.validateReport({...good,offers:{...offers,token:'secret'}},config),/Unexpected/);
 });
 
 test("private atomic reports reject old snapshots and keep heartbeat separate from account-check age", () => {

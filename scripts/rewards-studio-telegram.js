@@ -9,6 +9,15 @@ const terminal = new Set(["completed", "checked", "needs_attention"]);
 const day = at => new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Tokyo", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date(at));
 const hour = at => Number(new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Tokyo", hour: "2-digit", hourCycle: "h23" }).format(new Date(at)));
 const value = x => Number.isInteger(x) ? String(x) : "unknown";
+const offerKey = item => crypto.createHash("sha256").update(item.url + "\n" + item.title).digest("hex");
+function freshOffers(snapshot, now) {
+  const o = snapshot.offers;
+  return o?.status === "checked" && o.lastSuccessAt && +now - Date.parse(o.lastSuccessAt) <= 36 * 3600000 ? o.items : [];
+}
+function offerLines(items) {
+  if (!items.length) return "";
+  return "\nFree offers / quests to review:\n" + items.map(item => item.title + "\n" + item.url).join("\n") + "\nEligibility, expiry and renewal terms need checking. Nitro activation still waits for Gold.\n";
+}
 function streak(snapshot, name) {
   const s = snapshot.progress.streaks[name];
   return s ? `${value(s.days)}/${value(s.target)}` : "unknown";
@@ -27,11 +36,14 @@ function plan(snapshot, state, now = new Date(), setup = false) {
   const finishedToday = fresh && r.lastAttemptAt && day(r.lastAttemptAt) === today && r.lastCheckedAt &&
     Date.parse(r.lastCheckedAt) >= Date.parse(r.lastAttemptAt) && terminal.has(r.status);
   if (finishedToday && state.summaryDay !== today) {
+    const found = freshOffers(snapshot, now).slice(0, 3);
     const delta = Number.isInteger(p.availablePoints) && Number.isInteger(state.points) ? p.availablePoints - state.points : null;
     const attention = r.status === "needs_attention" || r.needsSession || r.needsBingSession;
-    return { key: `summary:${today}`, kind: "summary", day: today, points: p.availablePoints, delivered: [], text:
-      `Rewards Studio — ${today}\n${attention ? "Run needs attention; progress may be incomplete." : "Daily run checked."}\nBalance: ${value(p.availablePoints)} points\nBalance change since last report: ${delta === null ? "unknown" : (delta >= 0 ? "+" : "") + delta} points\nLevel: ${p.level || "unknown"} (${value(p.qualifyingPoints)}/750 monthly points)\nGold activities: ${value(p.levelUpCompleted)}/2\nBing Search: ${streak(snapshot, "Bing Search Streak")}\nDaily Set: ${streak(snapshot, "Daily Set Streak")}\nNitro: ${value(p.nitro.completedTasks)}/${value(p.nitro.taskCount)} tasks; ${value(p.nitro.searchDays)}/5 search days; ${value(p.nitro.months)}-month offer\n${r.needsSession || r.needsBingSession ? "Browser sign-in needs attention.\n" : ""}${URL}` };
+    return { key: `summary:${today}`, kind: "summary", day: today, points: p.availablePoints, offerKeys: found.map(offerKey), delivered: [], text:
+      `Rewards Studio — ${today}\n${attention ? "Run needs attention; progress may be incomplete." : "Daily run checked."}\nBalance: ${value(p.availablePoints)} points\nBalance change since last report: ${delta === null ? "unknown" : (delta >= 0 ? "+" : "") + delta} points\nLevel: ${p.level || "unknown"} (${value(p.qualifyingPoints)}/750 monthly points)\nGold activities: ${value(p.levelUpCompleted)}/2\nBing Search: ${streak(snapshot, "Bing Search Streak")}\nDaily Set: ${streak(snapshot, "Daily Set Streak")}\nNitro: ${value(p.nitro.completedTasks)}/${value(p.nitro.taskCount)} tasks; ${value(p.nitro.searchDays)}/5 search days; ${value(p.nitro.months)}-month offer\n${r.needsSession || r.needsBingSession ? "Browser sign-in needs attention.\n" : ""}${offerLines(found)}${URL}` };
   }
+  const found = fresh ? freshOffers(snapshot, now).filter(item => !(state.seenOffers || []).includes(offerKey(item))).slice(0, 3) : [];
+  if (found.length) return { key: "offers:" + found.map(offerKey).join(":"), kind: "offers", offerKeys: found.map(offerKey), day: today, delivered: [], text: "Rewards Studio — offers spotted\n" + offerLines(found) + URL };
   if (hour(now) >= 21 && state.summaryDay !== today && state.alertDay !== today && state.setupDay !== today) {
     return { key: `attention:${today}`, kind: "attention", day: today, delivered: [], text:
       `Rewards Studio — daily run not confirmed (${today})\n${!fresh ? "M1 has not sent a recent status report. Check power, sleep and internet." : r.needsSession || r.needsBingSession ? "The browser sign-in needs attention." : !r.enabled ? "The daily routine is paused." : "No finished daily run has been reported yet. Check the dashboard."}\nNo new points assumed.\n${URL}` };
@@ -60,6 +72,7 @@ async function deliver(event, state, recipients, send, persist) {
   if (event.kind === "setup") Object.assign(state, { initialized: true, setupDay: event.day, summaryDay: event.day, points: event.points });
   if (event.kind === "summary") Object.assign(state, { summaryDay: event.day, points: event.points });
   if (event.kind === "attention") state.alertDay = event.day;
+  if (event.offerKeys) state.seenOffers = [...new Set([...(state.seenOffers || []), ...event.offerKeys])].slice(-120);
   state.lastDeliveredKey = event.key;
   state.lastDeliveredAt = new Date().toISOString();
   delete state.pending;

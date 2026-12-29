@@ -43,8 +43,20 @@ function progress(value) {
     qualifyingPoints: amount(value.qualifyingPoints), levelUpCompleted: amount(value.levelUpCompleted, 6), streaks,
     nitro: { months: choice(value.nitro.months, [1, 3]), searchDays: amount(value.nitro.searchDays, 5), completedTasks: amount(value.nitro.completedTasks, 16), taskCount: amount(value.nitro.taskCount, 16) } };
 }
+function offers(value) {
+  if (value == null) return null;
+  object(value, ["status", "checkedAt", "lastSuccessAt", "items"]);
+  if (!Array.isArray(value.items) || value.items.length > 12) fail("Invalid offer list");
+  const items = value.items.map(item => {
+    object(item, ["title", "url", "kind"]);
+    if (typeof item.title !== "string" || !item.title.trim() || item.title.length > 240 || /[\r\n@]|https?:\/\/|[A-Za-z0-9_-]{48,}|(?:token|password|cookie|secret)\s*[:=]/i.test(item.title)) fail("Invalid offer title");
+    if (typeof item.url !== "string" || !/^https:\/\/rewards\.bing\.com\/(?:earn\/quest|redeem\/sku)\/[A-Za-z0-9_-]{1,150}$/.test(item.url)) fail("Invalid offer URL");
+    return { title: item.title, url: item.url, kind: choice(item.kind, ["trial", "quest", "free_offer"], false) };
+  });
+  return { status: choice(value.status, ["checked", "needs_session", "unavailable"], false), checkedAt: date(value.checkedAt), lastSuccessAt: date(value.lastSuccessAt), items };
+}
 function validateReport(body, config, now = new Date()) {
-  object(body, ["version", "account", "reportedAt", "runner", "session", "progress", "history", "device"]);
+  object(body, ["version", "account", "reportedAt", "runner", "session", "progress", "history", "device", "offers"]);
   if (body.version !== 1 || body.account !== config.account) fail("Publisher scope mismatch", 403);
   const reportedAt = date(body.reportedAt, true);
   if (Math.abs(+now - Date.parse(reportedAt)) > 10 * 60000) fail("Reporter clock is stale");
@@ -64,7 +76,7 @@ function validateReport(body, config, now = new Date()) {
     if (!STATUSES.has(item.status)) fail("Invalid historical status");
     return { status: item.status, checkedAt: date(item.checkedAt), points: amount(item.points), bingDays: amount(item.bingDays, 366), dailySetDays: amount(item.dailySetDays, 366) };
   });
-  return { version: 1, account: config.account, reportedAt, runner, session, device, progress: progress(body.progress), history };
+  return { version: 1, account: config.account, reportedAt, runner, session, device, progress: progress(body.progress), history, offers: offers(body.offers) };
 }
 function matchesSecret(actual, expected) {
   if (typeof actual !== "string" || typeof expected !== "string" || expected.length < 40) return false;

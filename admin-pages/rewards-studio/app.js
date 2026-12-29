@@ -48,6 +48,16 @@ function render(data) {
   $("checked").textContent = "Rewards account checked " + date(row.runner.lastCheckedAt);
   $("received").textContent = "Report received " + date(row.receivedAt);
   attention(row);
+  $("offersChecked").textContent = row.offers ? "Last successful scan " + date(row.offers.lastSuccessAt) : "Waiting for the first scan";
+  $("freeOffers").replaceChildren();
+  for (const offer of row.offers?.items || []) {
+    const article = document.createElement("article"), title = document.createElement("h3"), link = document.createElement("a"), detail = document.createElement("p");
+    link.textContent = offer.title; link.href = offer.url; link.target = "_blank"; link.rel = "noopener noreferrer";
+    title.append(link); detail.textContent = offer.kind === "trial" ? "Trial offer · check eligibility and renewal terms. Nitro waits for Gold." : "Offer to review · requirements and expiry are on the linked page.";
+    article.append(title, detail); $("freeOffers").append(article);
+  }
+  $("emptyOffers").hidden = row.offers?.status === "checked" && row.offers.items.length > 0;
+  $("emptyOffers").textContent = !row.offers ? "No offer scan reported yet." : row.offers.status === "needs_session" ? "Offer scan needs the saved browser sign-in refreshed. Previous results may be out of date." : row.offers.status !== "checked" ? "Offer scan could not complete. Previous results may be out of date." : "No matching free offers or quests found in this scan.";
   $("history").replaceChildren();
   for (const run of row.history.slice().reverse()) {
     const tr = document.createElement("tr");
