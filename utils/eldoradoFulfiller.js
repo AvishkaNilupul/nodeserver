@@ -26,6 +26,7 @@ const {
 } = require("./dropReservation");
 const { getAutoFarm, getAccountListingSettings } = require("./settings");
 const mp = require("./marketplaces");
+const { needsPurchaseTerms, withPurchaseTerms } = require("./eldoradoPurchaseTerms");
 const UnclaimedAccount = require("../models/UnclaimedAccount");
 const farmService = require("./eldoradoFarmService");
 const { packSizeOf, accountsForUnits, packsFor, packMismatch } = require("./bulkPacks/packMath");
@@ -1514,7 +1515,8 @@ async function syncBundleStock({ dryRun = false, readGapMs = STOCK_READ_GAP_MS }
         changes.push({ title: row.title, action: "reopen (sold out, " + real + " back in stock)" });
         if (!dryRun) {
           try {
-            await mp.eldoradoUpdateOffer(row.externalId, { quantity: real });
+            const updated = await mp.eldoradoUpdateOffer(row.externalId, { quantity: real });
+            if (updated?.description) row.description = updated.description;
             await mp.eldoradoRelist(row.externalId);
             row.autoPaused = false;
             row.lastError = "";
@@ -1574,6 +1576,33 @@ async function syncBundleStock({ dryRun = false, readGapMs = STOCK_READ_GAP_MS }
         await mp
           .eldoradoSetQuantity(row.externalId, real)
           .catch((e) => failed("quantity of", row, e));
+      }
+    }
+  }
+  // The same list catches items created in the seller dashboard and stock
+  // that returned via the quantity-only endpoint. No extra reads in the
+  // steady state. Give order delivery, stock and rate-limit recovery priority.
+  if (!dryRun && !stockSync.limited && !stockSync.next && reads + 4 <= STOCK_READS_PER_PASS) {
+    let attempts = 0;
+    for (const o of listed.values()) {
+      if (!needsPurchaseTerms(o)) continue;
+      if (attempts >= 2) break;
+      try {
+        const description = withPurchaseTerms({ title: o.offerTitle, description: o.description });
+        if (readGapMs > 0) await keepAliveSleep(readGapMs);
+        attempts++;
+        const after = await mp.eldoradoUpdateOffer(o.id, { description, expectedOffer: o });
+        if (after?.description !== description || after.offerState !== o.offerState) {
+          throw new Error("listing description or sale state did not verify");
+        }
+        await MarketplaceListing.updateOne(
+          { marketplace: "eldorado", externalId: o.id, title: o.offerTitle, description: o.description },
+          { $set: { description } },
+        );
+        changes.push({ title: o.offerTitle, action: "added purchase terms" });
+      } catch (e) {
+        failed("purchase terms for", { externalId: o.id }, e);
+        if (stockSync.limited) break;
       }
     }
   }

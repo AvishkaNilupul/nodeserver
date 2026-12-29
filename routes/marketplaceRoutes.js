@@ -1555,6 +1555,7 @@ router.post("/marketplaces/publish", requireSuperadmin, async (req, res) => {
           r = await mp.eldoradoPublish({
             title,
             description,
+            purchaseKind: offer ? undefined : "drops",
             priceUsd,
             quantity: el.quantity,
             minQuantity: el.minQuantity,
@@ -1676,7 +1677,7 @@ router.post("/marketplaces/publish", requireSuperadmin, async (req, res) => {
           externalNode: r.externalNode || "",
           url: r.url || "",
           title,
-          description,
+          description: name === "eldorado" ? r.description ?? description : description,
           price: r.price || priceUsd,
           status: "active",
           note: r.note || "",

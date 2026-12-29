@@ -203,6 +203,19 @@ function createPublisher(deps = {}) {
     const markets = [...new Set(Array.isArray(p.markets) ? p.markets.map(str) : [])];
     // GGSel has its own refusal: it is a real market, just not a safe one for codes.
     if (markets.includes("ggsel")) out.push(GGSEL_REFUSED);
+    // Reject an oversized Eldorado-only product before assigning stock.
+    // For a multi-market product the connector checks its own copy, so a
+    // limit on Eldorado cannot block publishing elsewhere.
+    if (markets.length === 1 && markets[0] === "eldorado") {
+      try {
+        require("../eldoradoPurchaseTerms").withPurchaseTerms({
+          title: t.title, description: t.description, kind: "code",
+        });
+      } catch (e) {
+        if (e.code !== "ELDORADO_DESCRIPTION_LENGTH") throw e;
+        out.push(e.message);
+      }
+    }
     const blocked = markets.filter((m) => m !== "ggsel" && !ALLOWED_MARKETS.includes(m));
     if (blocked.length) {
       out.push("market not allowed: " + blocked.join(", ") + " (the code shop sells only on " + ALLOWED_MARKETS.join(" and ") + ")");
@@ -403,7 +416,7 @@ function createPublisher(deps = {}) {
       externalNode: "",
       url: str(made.url),
       title: str(t.title),
-      description: str(t.description),
+      description: str(market === "eldorado" ? made.description ?? t.description : t.description),
       price,
       status: "active",
       note: ROW_NOTE,
@@ -428,6 +441,7 @@ function createPublisher(deps = {}) {
         game: product.marketGame,
         title: t.title,
         description: t.description,
+        purchaseKind: "code",
         priceUsd: price,
         quantity: shelf,
         minQuantity: 1,

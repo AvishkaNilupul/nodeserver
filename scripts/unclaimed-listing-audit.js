@@ -164,7 +164,10 @@ async function retitle(listingId, { apply }) {
   // the operator splits a shared pool.
   const qty = Math.max(1, parseInt(arg("qty"), 10) || best.count);
   const title = buildTitle(listing.unclaimedGame, items);
-  const description = buildDescription(listing.unclaimedGame, items, listing.marketplace);
+  const base = buildDescription(listing.unclaimedGame, items, listing.marketplace);
+  const description = listing.marketplace === "eldorado"
+    ? require("../utils/eldoradoPurchaseTerms").withPurchaseTerms({ title, description: base, kind: "drops" })
+    : base;
 
   console.log("\n=== " + listing.marketplace + " " + listing.externalId);
   console.log("OLD title: " + listing.title);
