@@ -34,6 +34,9 @@ function plan(snapshot, state, now = new Date(), setup = false) {
       `Rewards Studio — Telegram enabled\nCurrent balance: ${value(p.availablePoints)} points\nBing Search: ${streak(snapshot, "Bing Search Streak")}\nDaily Set: ${streak(snapshot, "Daily Set Streak")}\nA summary will follow each daily run, starting with the next run. A missed run or sign-in problem will be reported too.\n${URL}` };
   }
   if (!state.initialized) throw new Error("Run --setup before scheduling notifications");
+  const stored = (snapshot.rewards || []).filter(row => !(state.seenRewards || []).includes(row.id)).slice(0, 5);
+  if (stored.length) return { key: "rewards:" + stored.map(r => r.id).join(":"), kind: "rewards", rewardIds: stored.map(r => r.id), day: today, delivered: [], text:
+    "Rewards Studio — reward saved on server\n" + stored.map(r => r.title).join("\n") + "\nStored encrypted. Open the reward vault to view it.\n" + URL };
   const fresh = Number.isFinite(Date.parse(snapshot.receivedAt)) && +now - Date.parse(snapshot.receivedAt) <= 15 * 60000;
   const finishedToday = fresh && r.lastAttemptAt && day(r.lastAttemptAt) === today && r.lastCheckedAt &&
     Date.parse(r.lastCheckedAt) >= Date.parse(r.lastAttemptAt) && terminal.has(r.status);
@@ -75,6 +78,7 @@ async function deliver(event, state, recipients, send, persist) {
   if (event.kind === "summary") Object.assign(state, { summaryDay: event.day, points: event.points });
   if (event.kind === "attention") state.alertDay = event.day;
   if (event.offerKeys) state.seenOffers = [...new Set([...(state.seenOffers || []), ...event.offerKeys])].slice(-120);
+  if (event.rewardIds) state.seenRewards = [...new Set([...(state.seenRewards || []), ...event.rewardIds])].slice(-500);
   state.lastDeliveredKey = event.key;
   state.lastDeliveredAt = new Date().toISOString();
   delete state.pending;
@@ -86,7 +90,9 @@ async function main() {
   const file = path.join(DEFAULT_DIR, "telegram-state.json");
   let state = {};
   try { state = JSON.parse(fs.readFileSync(file, "utf8")); } catch (e) { if (e.code !== "ENOENT") throw e; }
-  const event = plan(createStore().read(), state, new Date(), process.argv.includes("--setup"));
+  const snapshot = createStore().read();
+  if (snapshot) snapshot.rewards = require("../utils/rewardsVault").createVault().list();
+  const event = plan(snapshot, state, new Date(), process.argv.includes("--setup"));
   if (!event) return;
   await deliver(event, state, telegram.getSuperChatIds(), telegram.sendToChat, s => save(file, s));
   console.log("Rewards Telegram delivered: " + event.key);

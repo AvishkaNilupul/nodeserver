@@ -15,6 +15,27 @@ function attention(row) {
   for (const text of messages) { const li = document.createElement("li"); li.textContent = text; $("attention").append(li); }
 }
 function render(data) {
+  $("rewardVault").replaceChildren();
+  $("rewardCount").textContent = (data.rewards || []).length + " rewards saved on server";
+  for (const reward of data.rewards || []) {
+    const article = document.createElement("article"), title = document.createElement("h3"), info = document.createElement("p");
+    title.textContent = reward.title; info.textContent = "Saved " + date(reward.savedAt) + " · " + reward.kind.replaceAll("_", " "); article.append(title, info);
+    if (reward.kind === "code") {
+      const button = document.createElement("button"), output = document.createElement("pre"); button.textContent = "Reveal code";
+      let shown = false;
+      button.addEventListener("click", async () => {
+        if (shown) { output.textContent = ""; shown = false; button.textContent = "Reveal code"; return; }
+        button.disabled = true;
+        try {
+          const r = await fetch("/api/rewards-studio/rewards/" + encodeURIComponent(reward.id) + "/reveal", { method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json" }, body: "{}", cache: "no-store" });
+          const value = await r.json(); if (!r.ok) throw Error(value.message || "Code unavailable"); output.textContent = value.code;
+          shown = true; button.textContent = "Hide code"; button.disabled = false;
+        } catch (e) { output.textContent = e.message; button.disabled = false; }
+      });
+      article.append(button, output);
+    }
+    $("rewardVault").append(article);
+  }
   const row = data.snapshot;
   $("notice").hidden = !data.stale;
   $("notice").textContent = data.connected ? "M1 has not reported in 15 minutes. This is its last saved status; the account check and device connection have separate timestamps." : "Waiting for the first MacBook Air 1 report.";
@@ -54,6 +75,7 @@ function render(data) {
     const article = document.createElement("article"), title = document.createElement("h3"), link = document.createElement("a"), detail = document.createElement("p");
     link.textContent = offer.title; link.href = offer.url; link.target = "_blank"; link.rel = "noopener noreferrer";
     title.append(link); detail.textContent = offer.kind === "trial" ? "Trial offer · check eligibility and renewal terms. Nitro waits for Gold." : "Offer to review · requirements and expiry are on the linked page.";
+    if (offer.claimStatus) detail.textContent += " · " + offer.claimStatus.replaceAll("_", " ");
     article.append(title, detail); $("freeOffers").append(article);
   }
   $("emptyOffers").hidden = row.offers?.status === "checked" && row.offers.items.length > 0;

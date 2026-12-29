@@ -107,6 +107,13 @@ def main():
                 raise ValueError('Invalid acknowledgement')
         status.update(lastSuccessAt=status['lastAttemptAt'], errorCode=None)
         write_json(ROOT/'site-report-status.json', status)
+        from reward_claims import sync_rewards
+        try:
+            sync_rewards(config)
+        except Exception:
+            # Codes stay encrypted on M1 until the next acknowledged upload.
+            write_json(ROOT/'reward-sync-status.json', {'lastAttemptAt': status['lastAttemptAt'], 'errorCode': 'upload_pending'})
+            return 1
         return 0
     except HTTPError as error:
         status['errorCode'] = 'http_'+str(error.code)

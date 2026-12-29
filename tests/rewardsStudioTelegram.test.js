@@ -32,3 +32,8 @@ test("new offer alerts deduplicate after delivery and reject stale scans", async
   assert.equal(plan({...s,offers:{...s.offers,lastSuccessAt:'2026-12-27T09:00:00Z'}},{...baseline,summaryDay:'2026-12-30'},now),null);
   assert.equal(plan({...s,offers:{...s.offers,status:'unavailable'}},{...baseline,summaryDay:'2026-12-30'},now),null);
 });
+test("stored-reward notices reveal no code and deduplicate after delivery",async()=>{
+ const s=snapshot(),state={...baseline},now=new Date('2026-12-30T10:01:00Z');s.rewards=[{id:'example',title:'Example reward',code:'MUST-NOT-APPEAR'}];
+ const e=plan(s,state,now);assert.equal(e.kind,'rewards');assert(!e.text.includes('MUST-NOT-APPEAR'));
+ await deliver(e,state,['a'],async()=>({ok:true}),()=>{});assert.notEqual(plan(s,state,now)?.kind,'rewards');
+});

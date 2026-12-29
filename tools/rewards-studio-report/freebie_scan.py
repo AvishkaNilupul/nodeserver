@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 from urllib.parse import urljoin, urlparse
 
 ROOT_URL = 'https://rewards.bing.com'
+CLAIM_STATES = {'awaiting_tasks', 'needs_app', 'requires_mobile', 'requires_activation', 'held_for_gold', 'needs_review', 'claim_unverified', 'claimed', 'stored', 'ready'}
 
 def clean_offers(rows):
     result, seen = [], set()
@@ -36,8 +37,11 @@ def clean_offers(rows):
         if canonical in seen:
             continue
         seen.add(canonical)
-        result.append({'title': title, 'url': canonical,
-                       'kind': 'trial' if re.search(r'\btrial\b|nitro', title, re.I) else 'quest' if is_quest else 'free_offer'})
+        value = {'title': title, 'url': canonical,
+                 'kind': 'trial' if re.search(r'\btrial\b|nitro', title, re.I) else 'quest' if is_quest else 'free_offer'}
+        if row.get('claimStatus') in CLAIM_STATES:
+            value['claimStatus'] = row['claimStatus']
+        result.append(value)
         if len(result) == 12:
             break
     return result
@@ -50,7 +54,8 @@ def main():
     file = ROOT/'free-offers.json'
     previous = read_json(file, {})
     interval = 6 if previous.get('status') == 'checked' else 1
-    if previous.get('checkedAt') and now() < datetime.fromisoformat(previous['checkedAt']) + timedelta(hours=interval):
+    import sys
+    if '--force' not in sys.argv and previous.get('checkedAt') and now() < datetime.fromisoformat(previous['checkedAt']) + timedelta(hours=interval):
         return 0
     with open(ROOT/'worker.lock', 'a') as lock:
         try:
@@ -80,7 +85,17 @@ def main():
                             href = link.get_attribute('href') or ''
                             if '/earn/quest/' in href or '/redeem/sku/' in href:
                                 rows.append({'url': href, 'title': link.inner_text()})
-                    result.update(status='checked', items=clean_offers(rows), lastSuccessAt=stamp())
+                    items = clean_offers(rows)
+                    from reward_claims import inspect_and_claim
+                    for item in items:
+                        if '/earn/quest/' in item['url']:
+                            try:
+                                item['claimStatus'] = inspect_and_claim(page, config, item, enabled=True)
+                            except SessionRequired:
+                                raise
+                            except Exception:
+                                item['claimStatus'] = 'claim_unverified'
+                    result.update(status='checked', items=items, lastSuccessAt=stamp())
                 finally:
                     browser.close()
         except SessionRequired:

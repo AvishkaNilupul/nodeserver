@@ -48,10 +48,12 @@ function offers(value) {
   object(value, ["status", "checkedAt", "lastSuccessAt", "items"]);
   if (!Array.isArray(value.items) || value.items.length > 12) fail("Invalid offer list");
   const items = value.items.map(item => {
-    object(item, ["title", "url", "kind"]);
+    object(item, ["title", "url", "kind", "claimStatus"]);
     if (typeof item.title !== "string" || !item.title.trim() || item.title.length > 240 || /[\r\n@]|https?:\/\/|[A-Za-z0-9_-]{48,}|(?:token|password|cookie|secret)\s*[:=]/i.test(item.title)) fail("Invalid offer title");
     if (typeof item.url !== "string" || !/^https:\/\/rewards\.bing\.com\/(?:earn\/quest|redeem\/sku)\/[A-Za-z0-9_-]{1,150}$/.test(item.url)) fail("Invalid offer URL");
-    return { title: item.title, url: item.url, kind: choice(item.kind, ["trial", "quest", "free_offer"], false) };
+    const result = { title: item.title, url: item.url, kind: choice(item.kind, ["trial", "quest", "free_offer"], false) };
+    if (item.claimStatus != null) result.claimStatus = choice(item.claimStatus, ["awaiting_tasks", "needs_app", "requires_mobile", "requires_activation", "held_for_gold", "needs_review", "claim_unverified", "claimed", "stored", "ready"], false);
+    return result;
   });
   return { status: choice(value.status, ["checked", "needs_session", "unavailable"], false), checkedAt: date(value.checkedAt), lastSuccessAt: date(value.lastSuccessAt), items };
 }
