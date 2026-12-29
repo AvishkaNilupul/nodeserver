@@ -90,7 +90,7 @@ def main():
                     for item in items:
                         if '/earn/quest/' in item['url']:
                             try:
-                                item['claimStatus'] = inspect_and_claim(page, config, item, enabled=True)
+                                item['claimStatus'] = inspect_and_claim(page, config, item, enabled=config.get('enabled') is True)
                             except SessionRequired:
                                 raise
                             except Exception:
