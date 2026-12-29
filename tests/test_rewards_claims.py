@@ -6,9 +6,16 @@ from pathlib import Path
 
 folder = Path(__file__).resolve().parents[1]/'tools/rewards-studio-report'
 sys.path.insert(0, str(folder))
-from reward_claims import decision, extract_code, save_reward, load_rewards
+from reward_claims import decision, extract_code, save_reward, load_rewards, onboarding_target
 
 class ClaimsTests(unittest.TestCase):
+    def test_native_onboarding_targets_require_exact_origin_and_destination(self):
+        quest='https://rewards.bing.com/earn/quest/example'
+        self.assertTrue(onboarding_target('Learn more','/about?section=benefits',quest))
+        self.assertTrue(onboarding_target('Explore now','/dashboard/',quest))
+        for href in ['/level','/about?section=other','https://evil.example/about?section=benefits','//evil.example/about?section=benefits','/about?section=benefits&redirect=https://evil.example']:
+            self.assertFalse(onboarding_target('Learn more',href,quest))
+
     def test_claim_decisions_fail_closed_on_requirements(self):
         url='https://rewards.bing.com/earn/quest/example'
         self.assertEqual(decision('Free reward Status: 3/4 tasks Claim now',url),'ready')

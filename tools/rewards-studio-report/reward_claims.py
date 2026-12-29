@@ -5,7 +5,7 @@ import os
 import re
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import urlparse, urljoin
+from urllib.parse import urlparse, urljoin, parse_qs
 
 ROOT = Path(os.environ.get('REWARDS_STUDIO_DATA', Path.home()/'.local/share/rewards-studio'))
 STATES = {'awaiting_tasks', 'needs_app', 'requires_mobile', 'requires_activation', 'held_for_gold',
@@ -79,6 +79,17 @@ def save_reward(row, root=ROOT):
         out.write(base64.b64encode(sealed)); out.flush(); os.fsync(out.fileno())
     os.replace(temporary, file)
 
+ONBOARDING_TARGETS = {'Earn now': ('/earn', {}), 'Learn more': ('/about', {'section': ['benefits']}),
+                      'Explore now': ('/dashboard', {})}
+
+def onboarding_target(label, href, quest_url):
+    if label not in ONBOARDING_TARGETS or not isinstance(href, str) or not href:
+        return False
+    parsed = urlparse(urljoin(quest_url, href))
+    path, query = ONBOARDING_TARGETS[label]
+    return (parsed.scheme == 'https' and parsed.netloc == 'rewards.bing.com' and
+            parsed.path.rstrip('/') == path and parse_qs(parsed.query, keep_blank_values=True) == query)
+
 def complete_known_web_tasks(page, config, url):
     """Only the three reviewed onboarding information links; no searches."""
     from core import read_json, write_json, stamp, now
@@ -87,14 +98,14 @@ def complete_known_web_tasks(page, config, url):
     from playwright.sync_api import TimeoutError as PlaywrightTimeout
     file = ROOT/'quest-web-visits.json'
     journal = read_json(file, {})
-    for label, path in [('Earn now', '/earn'), ('Learn more', '/level'), ('Explore now', '/dashboard')]:
+    for label in ONBOARDING_TARGETS:
         if journal.get(label) and now() < datetime.fromisoformat(journal[label]) + timedelta(hours=24):
             continue
-        target = page.locator('main').get_by_role('link', name=label, exact=True)
+        # Native aria-labels append task context, e.g. "Earn now, Browse the Earn page".
+        target = page.locator('main').get_by_role('link', name=re.compile(r'^'+re.escape(label)+r'(?:\s*,|$)'))
         if target.count() != 1 or not target.is_enabled() or target.get_attribute('aria-disabled') == 'true' or target.get_attribute('data-disabled') is not None:
             continue
-        href = urlparse(urljoin(url, target.get_attribute('href') or ''))
-        if href.scheme != 'https' or href.hostname != 'rewards.bing.com' or href.path.rstrip('/') != path:
+        if not onboarding_target(label, target.get_attribute('href'), url):
             continue
         journal[label] = stamp(); write_json(file, journal)
         try:

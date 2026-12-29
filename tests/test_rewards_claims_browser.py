@@ -11,6 +11,24 @@ import reward_claims as claims
 import worker
 
 class BrowserClaimsTests(unittest.TestCase):
+    def test_onboarding_contextual_link_names_and_daily_journal(self):
+        from playwright.sync_api import sync_playwright
+        with tempfile.TemporaryDirectory() as name, sync_playwright() as pw:
+            root=Path(name);browser=pw.chromium.launch(headless=True)
+            try:
+                page=browser.new_page();url='https://rewards.bing.com/earn/quest/newuser_onboarding_fixture'
+                html='<main><a aria-label="Earn now, Browse the Earn page" href="/earn">Earn now</a><a aria-label="Learn more, Learn your level" href="/about?section=benefits">Learn more</a><a aria-label="Explore now, Explore the dashboard" href="/dashboard/">Explore now</a></main>'
+                page.route('**/*',lambda route:route.fulfill(status=200,content_type='text/html',body=html));page.goto(url)
+                visited=[]
+                page.on('request',lambda request:visited.append(request.url))
+                with patch.object(claims,'ROOT',root),patch.object(worker,'visit',side_effect=lambda p,u:p.goto(u)),patch.object(worker,'identity'):
+                    claims.complete_known_web_tasks(page,{},url)
+                    self.assertIn('https://rewards.bing.com/about?section=benefits',visited)
+                    before=len(visited);claims.complete_known_web_tasks(page,{},url);self.assertEqual(len(visited),before)
+                import json
+                self.assertEqual(set(json.loads((root/'quest-web-visits.json').read_text())),set(claims.ONBOARDING_TARGETS))
+            finally:browser.close()
+
     def test_native_claim_capture_and_ambiguous_attempt_are_not_replayed(self):
         from playwright.sync_api import sync_playwright
         with tempfile.TemporaryDirectory() as name, sync_playwright() as pw:
