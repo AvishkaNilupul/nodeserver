@@ -19,6 +19,8 @@ def decision(text, url):
         return 'needs_review'
     if re.search(r'\b(?:trial|subscription|renew|payment|credit card|purchase|buy|spend|accept|agree|consent)\b|月額|利用規約', text, re.I):
         return 'needs_review'
+    if re.search(r'[$£€¥]\s*[1-9]|\b(?:costs?|redeem for)\s+[1-9][\d,]*\s*(?:points?|pts)\b', text, re.I):
+        return 'needs_review'
     if re.search(r'\bmobile\b', text, re.I):
         return 'requires_mobile'
     if re.search(r'\b(?:desktop app|Rewards App|install|download)\b', text, re.I):
@@ -29,7 +31,9 @@ def decision(text, url):
     if not counter:
         return 'needs_review'
     done, total = map(int, counter.groups())
-    return 'ready' if total > 1 and done == total-1 else 'awaiting_tasks'
+    if total > 1 and done == total-1:
+        return 'ready' if re.search(r'\b(?:free reward|free code|at no cost|zero cost|0\s*(?:points?|pts))\b', text, re.I) else 'needs_review'
+    return 'awaiting_tasks'
 
 def extract_code(text):
     # Only a labelled, unambiguous Xbox-format game code is currently supported.

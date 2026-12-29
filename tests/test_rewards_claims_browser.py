@@ -20,7 +20,7 @@ class BrowserClaimsTests(unittest.TestCase):
                 page.on('console',lambda message:claims_clicked.append(message.text) if message.text=='fixture-claim' else None)
                 for success in (True,False):
                     script="document.querySelector('main').innerHTML='<p>Your reward code: "+code+"</p>'" if success else "document.querySelector('main').innerHTML='<p>Processing reward</p>'"
-                    html='<main>Status: 3/4 tasks <a href="#" onclick="console.log(\'fixture-claim\');'+script+';return false">Claim now</a></main>'
+                    html='<main>Free reward Status: 3/4 tasks <a href="#" onclick="console.log(\'fixture-claim\');'+script+';return false">Claim now</a></main>'
                     page.route('**/*',lambda route:route.fulfill(status=200,content_type='text/html',body=html))
                     url='https://rewards.bing.com/earn/quest/'+('success' if success else 'ambiguous')
                     offer={'url':url,'title':'Fixture reward'};clicks=[]

@@ -11,7 +11,9 @@ from reward_claims import decision, extract_code, save_reward, load_rewards
 class ClaimsTests(unittest.TestCase):
     def test_claim_decisions_fail_closed_on_requirements(self):
         url='https://rewards.bing.com/earn/quest/example'
-        self.assertEqual(decision('Status: 3/4 tasks Claim now',url),'ready')
+        self.assertEqual(decision('Free reward Status: 3/4 tasks Claim now',url),'ready')
+        self.assertEqual(decision('Status: 3/4 tasks Claim now',url),'needs_review')
+        self.assertEqual(decision('Free reward Status: 3/4 tasks Redeem for 500 points',url),'needs_review')
         for text,status in [('Status: 0/4 tasks','awaiting_tasks'),('No counter','needs_review'),('Status: 3/4 tasks trial','needs_review'),('Status: 3/4 tasks sweepstakes','needs_review'),('Status: 3/4 tasks mobile','requires_mobile'),('Status: 3/4 tasks Rewards App','needs_app'),('Status: 3/4 tasks Activate','requires_activation')]:
             self.assertEqual(decision(text,url),status)
         self.assertEqual(decision('Status: 3/4 tasks',url+'DiscordNitro'),'held_for_gold')
