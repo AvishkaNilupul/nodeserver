@@ -284,6 +284,8 @@ app.use(canonicalPath(path.join(__dirname, "public")));
 // Device-key capture traffic carries its own job evidence; omit heartbeat audits.
 app.use("/api/twitch-capture-agent", twitchCaptureRoutes.agent);
 app.use(auditRequest);
+// Nexon admin page and API need the restored admin session and audit trail.
+app.use(require("./routes/nexonRoutes"));
 
 // =========================
 // Image upload (image types only)
@@ -1142,6 +1144,7 @@ mongoose
     // Steam account sales (docs/STEAM-SALES.md): same sale sync for the Steam
     // region offers. Reads Eldorado only while a Steam listing is live.
     require("./utils/steamSales").start();
+    require("./utils/nexonSales").start();
     // League only reconciles already-authorized vault publications and sales.
     // Account creation remains on the Mac browser provider.
     require('./utils/leagueSales').start();

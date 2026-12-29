@@ -326,6 +326,12 @@
           superOnly: true,
         },
         {
+          href: "/nexon.html",
+          label: "Nexon / MapleStory",
+          icon: ICONS.epicAccounts,
+          superOnly: true,
+        },
+        {
           href: "/skin-accounts.html",
           label: "Skin Accounts",
           icon: ICONS.epicAccounts,
