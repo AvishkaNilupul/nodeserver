@@ -1,0 +1,80 @@
+"use strict";
+// Run every five minutes under flock; progress comes only from the M1 report.
+const fs = require("node:fs");
+const path = require("node:path");
+const crypto = require("node:crypto");
+const { DEFAULT_DIR, createStore } = require("../utils/rewardsStudio");
+const URL = "https://redeemhub.lets.game/rewards-studio";
+const terminal = new Set(["completed", "checked", "needs_attention"]);
+const day = at => new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Tokyo", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date(at));
+const hour = at => Number(new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Tokyo", hour: "2-digit", hourCycle: "h23" }).format(new Date(at)));
+const value = x => Number.isInteger(x) ? String(x) : "unknown";
+function streak(snapshot, name) {
+  const s = snapshot.progress.streaks[name];
+  return s ? `${value(s.days)}/${value(s.target)}` : "unknown";
+}
+function plan(snapshot, state, now = new Date(), setup = false) {
+  if (state.pending) return state.pending;
+  if (!snapshot) return null;
+  const today = day(now), r = snapshot.runner, p = snapshot.progress;
+  if (setup) {
+    if (state.initialized) return null;
+    return { key: "setup", kind: "setup", day: today, points: p.availablePoints, delivered: [], text:
+      `Rewards Studio — Telegram enabled\nCurrent balance: ${value(p.availablePoints)} points\nBing Search: ${streak(snapshot, "Bing Search Streak")}\nDaily Set: ${streak(snapshot, "Daily Set Streak")}\nA summary will follow each daily run, starting with the next run. A missed run or sign-in problem will be reported too.\n${URL}` };
+  }
+  if (!state.initialized) throw new Error("Run --setup before scheduling notifications");
+  const fresh = Number.isFinite(Date.parse(snapshot.receivedAt)) && +now - Date.parse(snapshot.receivedAt) <= 15 * 60000;
+  const finishedToday = fresh && r.lastAttemptAt && day(r.lastAttemptAt) === today && r.lastCheckedAt &&
+    Date.parse(r.lastCheckedAt) >= Date.parse(r.lastAttemptAt) && terminal.has(r.status);
+  if (finishedToday && state.summaryDay !== today) {
+    const delta = Number.isInteger(p.availablePoints) && Number.isInteger(state.points) ? p.availablePoints - state.points : null;
+    const attention = r.status === "needs_attention" || r.needsSession || r.needsBingSession;
+    return { key: `summary:${today}`, kind: "summary", day: today, points: p.availablePoints, delivered: [], text:
+      `Rewards Studio — ${today}\n${attention ? "Run needs attention; progress may be incomplete." : "Daily run checked."}\nBalance: ${value(p.availablePoints)} points\nBalance change since last report: ${delta === null ? "unknown" : (delta >= 0 ? "+" : "") + delta} points\nLevel: ${p.level || "unknown"} (${value(p.qualifyingPoints)}/750 monthly points)\nGold activities: ${value(p.levelUpCompleted)}/2\nBing Search: ${streak(snapshot, "Bing Search Streak")}\nDaily Set: ${streak(snapshot, "Daily Set Streak")}\nNitro: ${value(p.nitro.completedTasks)}/${value(p.nitro.taskCount)} tasks; ${value(p.nitro.searchDays)}/5 search days; ${value(p.nitro.months)}-month offer\n${r.needsSession || r.needsBingSession ? "Browser sign-in needs attention.\n" : ""}${URL}` };
+  }
+  if (hour(now) >= 21 && state.summaryDay !== today && state.alertDay !== today && state.setupDay !== today) {
+    return { key: `attention:${today}`, kind: "attention", day: today, delivered: [], text:
+      `Rewards Studio — daily run not confirmed (${today})\n${!fresh ? "M1 has not sent a recent status report. Check power, sleep and internet." : r.needsSession || r.needsBingSession ? "The browser sign-in needs attention." : !r.enabled ? "The daily routine is paused." : "No finished daily run has been reported yet. Check the dashboard."}\nNo new points assumed.\n${URL}` };
+  }
+  return null;
+}
+function save(file, state) {
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  const temp = file + "." + process.pid + ".tmp";
+  fs.writeFileSync(temp, JSON.stringify(state, null, 2), { mode: 0o600 });
+  fs.renameSync(temp, file);
+}
+async function deliver(event, state, recipients, send, persist) {
+  state.pending = event;
+  persist(state);
+  const ids = [...new Set(recipients.filter(Boolean))];
+  if (!ids.length) throw new Error("Telegram recipient is not configured");
+  for (const id of ids) {
+    const key = crypto.createHash("sha256").update(String(id)).digest("hex");
+    if (event.delivered.includes(key)) continue;
+    const result = await send(id, event.text);
+    if (!result?.ok) throw new Error("Telegram delivery not acknowledged; retry pending");
+    event.delivered.push(key);
+    persist(state);
+  }
+  if (event.kind === "setup") Object.assign(state, { initialized: true, setupDay: event.day, summaryDay: event.day, points: event.points });
+  if (event.kind === "summary") Object.assign(state, { summaryDay: event.day, points: event.points });
+  if (event.kind === "attention") state.alertDay = event.day;
+  state.lastDeliveredKey = event.key;
+  state.lastDeliveredAt = new Date().toISOString();
+  delete state.pending;
+  persist(state);
+}
+async function main() {
+  require("dotenv").config({ quiet: true });
+  const telegram = require("../utils/telegram");
+  const file = path.join(DEFAULT_DIR, "telegram-state.json");
+  let state = {};
+  try { state = JSON.parse(fs.readFileSync(file, "utf8")); } catch (e) { if (e.code !== "ENOENT") throw e; }
+  const event = plan(createStore().read(), state, new Date(), process.argv.includes("--setup"));
+  if (!event) return;
+  await deliver(event, state, telegram.getSuperChatIds(), telegram.sendToChat, s => save(file, s));
+  console.log("Rewards Telegram delivered: " + event.key);
+}
+if (require.main === module) main().catch(() => { console.error("Rewards Telegram failed; inspect private state and retry on next check"); process.exitCode = 1; });
+module.exports = { plan, deliver, day };
