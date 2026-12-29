@@ -28,6 +28,7 @@ test("new offer alerts deduplicate after delivery and reject stale scans", async
   s.offers={status:'checked',lastSuccessAt:'2026-12-30T09:59:00Z',items:[{title:'Free trial of Example',url:'https://rewards.bing.com/earn/quest/example',kind:'trial'}]};
   const event=plan(s,state,now);assert.equal(event.kind,'offers');assert.match(event.text,/renewal terms/);
   await deliver(event,state,['a'],async()=>({ok:true}),()=>{});assert.equal(plan(s,state,now),null);
+  assert.equal(plan({...s,offers:{...s.offers,items:[{...s.offers.items[0],title:'Expires in 3 days Example 1/5 tasks'}]}},state,now),null);
   assert.equal(plan({...s,offers:{...s.offers,lastSuccessAt:'2026-12-27T09:00:00Z'}},{...baseline,summaryDay:'2026-12-30'},now),null);
   assert.equal(plan({...s,offers:{...s.offers,status:'unavailable'}},{...baseline,summaryDay:'2026-12-30'},now),null);
 });

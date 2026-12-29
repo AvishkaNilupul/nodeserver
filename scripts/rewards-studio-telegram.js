@@ -9,7 +9,9 @@ const terminal = new Set(["completed", "checked", "needs_attention"]);
 const day = at => new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Tokyo", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date(at));
 const hour = at => Number(new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Tokyo", hour: "2-digit", hourCycle: "h23" }).format(new Date(at)));
 const value = x => Number.isInteger(x) ? String(x) : "unknown";
-const offerKey = item => crypto.createHash("sha256").update(item.url + "\n" + item.title).digest("hex");
+// Task counters and relative expiry labels change each day; the native quest
+// URL identifies the offer so those changes do not create repeat alerts.
+const offerKey = item => crypto.createHash("sha256").update(item.url).digest("hex");
 function freshOffers(snapshot, now) {
   const o = snapshot.offers;
   return o?.status === "checked" && o.lastSuccessAt && +now - Date.parse(o.lastSuccessAt) <= 36 * 3600000 ? o.items : [];
