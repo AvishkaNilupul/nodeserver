@@ -504,6 +504,17 @@ function settledWithin(promises, ms) {
   ]).finally(() => clearTimeout(timer));
 }
 
+// Accounts a set listing's order has claimed and not finished handing over:
+// orderId -> [{ accountId, login, password }]. In memory only: a restart in the
+// middle of a failing hand-over claims again, as every attempt did before.
+const setClaims = new Map();
+
+// Eldorado is limiting our requests. Nothing is wrong with the order, the offer
+// or the session; the same call works again shortly.
+function rateLimited(e) {
+  return Number((e && (e.status || (e.response && e.response.status))) || 0) === 429;
+}
+
 // Whether an offer id is one of the Epic account listings. A failed lookup
 // answers false, so the order falls back to the "no listing row" page.
 async function isEpicAccountOffer(offerId) {
@@ -989,7 +1000,19 @@ async function deliverOrder(order, { dryRun, unitGapMs }) {
       return out;
     };
 
-    const claimed = await unclaimedOnly(await claimAccountsForSet(set, qty));
+    // This claim is not tied to the order, so an attempt that fails after it
+    // leaves the accounts reserved and the next one reserves others. An order
+    // whose chat does not exist yet cannot be sent to, so nothing is claimed for
+    // it: same error, raised before the claim instead of after it.
+    if (!order.talkJsConversationId) {
+      throw new Error("Eldorado chat: order has no talkJsConversationId");
+    }
+
+    // An attempt that already claimed for this order may have sent the message
+    // and failed only on marking it delivered: hand the SAME accounts over again
+    // (the chat drops the repeated text), never a second set.
+    const claimed =
+      setClaims.get(orderId) || (await unclaimedOnly(await claimAccountsForSet(set, qty)));
     if (claimed.length < qty) {
       // Scoped to this set, never tag-wide (see claimAccountsForSet).
       await releaseSetForAccounts(
@@ -1004,9 +1027,11 @@ async function deliverOrder(order, { dryRun, unitGapMs }) {
           " accounts still held the full set UNCLAIMED at delivery time",
       };
     }
+    setClaims.set(orderId, claimed);
     const message = eldoradoAccountsMessage(claimed, qty);
     await mp.eldoradoSendOrderMessage(order, message);
     await mp.eldoradoMarkDelivered(orderId);
+    setClaims.delete(orderId);
     listing.units = (listing.units || []).concat(
       claimed.map((c) => ({
         contentId: "",
@@ -1194,11 +1219,11 @@ function noclaimAccountPriceUsd(order, qty, listing) {
 
 // A legacy reserved shelf can lose rewards or acquire a conflicting hold
 // between orders. Only reduce an active offer with proven ineligible units.
-async function capReservedStock(row, dryRun) {
+async function capReservedStock(row, dryRun, readOffer = mp.eldoradoOffer) {
   const units = undeliveredUnits(row);
   const eligible = (await eligibleReservedUnits(row, units)).length;
   if (eligible === units.length) return null;
-  const offer = await mp.eldoradoOffer(row.externalId);
+  const offer = await readOffer(row.externalId);
   if (offer?.offerState !== "Active") return null;
   if (eligible && !(Number(offer.quantity) > eligible)) return null;
 
@@ -1232,7 +1257,41 @@ async function capReservedStock(row, dryRun) {
 // past that point takes money for something the fulfiller then cannot hand over
 // — which is exactly how one Overwatch order sat undelivered, retrying every
 // tick, while the buyer waited.
-async function syncBundleStock({ dryRun = false } = {}) {
+//
+// How it reads Eldorado. It used to read every row's offer one by one with no
+// pause: about 350 requests in a burst every 15 minutes. Eldorado answered 429
+// in about two passes out of three (61 on 2026-12-25), the rest of that pass was
+// skipped in silence, and the order check beside it lost its turn about 70 times
+// a day. Now one pass reads the seller's own offer list (9 pages for 419 offers)
+// and uses it for one thing only: to leave alone an offer that already matches.
+// Anything that looks different is read on its own first, so every change is
+// still decided on a fresh read, exactly as before.
+//
+// Single reads are spaced, and capped per pass, so that a list that cannot be
+// read (every row then needs its own read) never becomes that burst again. A
+// pass that stops early, at the cap or at a 429, says so in stockSync.next and
+// the following pass starts from there, so no row is always the one left out.
+const STOCK_LIST_GAP_MS = 400;
+const STOCK_READ_GAP_MS = 1000;
+const STOCK_READS_PER_PASS = 100;
+const stockSync = {
+  next: null, // row id the next pass starts at, null = the top
+  limited: false, // the last pass ended on a 429
+  unreadable: new Set(), // offers already logged as unreadable (once per process)
+};
+
+// Would this row change anything on an offer in the state the list shows? The
+// same tests the loop below makes on the fresh read, in the same order.
+function stockNeedsLook(row, offer, real, bulkLive) {
+  if (offer.offerState === "Closed" && row.noclaimStock && !row.bulkOfferId) {
+    return real > 0 || !row.autoPaused;
+  }
+  if (real <= 0) return offer.offerState === "Active";
+  if (offer.offerState === "Paused" && row.autoPaused && bulkLive) return true;
+  return offer.quantity !== real;
+}
+
+async function syncBundleStock({ dryRun = false, readGapMs = STOCK_READ_GAP_MS } = {}) {
   const MarketplaceListing = require("../models/MarketplaceListing");
   const DropSet = require("../models/DropSet");
   const primary = String((getAutoFarm() || {}).tarkovBundleOfferId || "").trim();
@@ -1266,7 +1325,53 @@ async function syncBundleStock({ dryRun = false } = {}) {
     ],
   });
   const changes = [];
-  for (const row of rows) {
+  const from = stockSync.next ? rows.findIndex((r) => String(r._id) === stockSync.next) : -1;
+  const ordered = from > 0 ? rows.slice(from).concat(rows.slice(0, from)) : rows;
+  stockSync.next = null;
+  stockSync.limited = false;
+  if (!ordered.length) return changes;
+
+  let listed = new Map();
+  try {
+    for (const o of await listOwnOffers(STOCK_LIST_GAP_MS)) listed.set(String(o.id), o);
+  } catch (e) {
+    listed = new Map();
+    console.error("eldorado stock sync: could not read the offer list:", e.message);
+    if (rateLimited(e)) {
+      stockSync.next = String(ordered[0]._id);
+      stockSync.limited = true;
+      return changes;
+    }
+  }
+
+  let reads = 0;
+  let readsBefore = 0;
+  const readOffer = (id) => {
+    reads += 1;
+    return mp.eldoradoOffer(id);
+  };
+  // A failed call to Eldorado. A 429 ends the pass; anything else is this
+  // row's own problem and the next pass tries it again.
+  const failed = (what, row, e) => {
+    if (rateLimited(e)) stockSync.limited = true;
+    console.error("eldorado stock sync: " + what + " " + row.externalId + ":", e.message);
+  };
+
+  for (let at = 0; at < ordered.length; at++) {
+    const row = ordered[at];
+    if (stockSync.limited || reads >= STOCK_READS_PER_PASS) {
+      stockSync.next = String(row._id);
+      console.log(
+        "eldorado stock sync: stopped after " + at + " of " + ordered.length + " listings (" +
+          (stockSync.limited ? "Eldorado is limiting requests" : "read limit") +
+          "), carrying on from there next",
+      );
+      break;
+    }
+    // The pause after a row that was read comes here, before this row's stock is
+    // counted: a wait between the count and the read would let a sale slip in.
+    if (reads > readsBefore && readGapMs > 0) await keepAliveSleep(readGapMs);
+    readsBefore = reads;
     let real;
     if (row.noclaimStock) {
       // Asked FIRST: a no-claim row carries `set` too, and the set branch below
@@ -1301,10 +1406,10 @@ async function syncBundleStock({ dryRun = false } = {}) {
       real = 0;
     } else if (!row.autoClaimSet) {
       try {
-        const change = await capReservedStock(row, dryRun);
+        const change = await capReservedStock(row, dryRun, readOffer);
         if (change) changes.push(change);
       } catch (e) {
-        console.error("eldorado reserved stock " + row.externalId + ":", e.message);
+        failed("reserved stock", row, e);
       }
       continue;
     } else {
@@ -1342,10 +1447,15 @@ async function syncBundleStock({ dryRun = false } = {}) {
       else if (bulk && real < (Number(bulk.minQty) || 0)) real = 0;
       if (bulk && bulk.state !== "live") bulkLive = false;
     }
+    const seen = listed.get(String(row.externalId));
+    if (seen && !stockNeedsLook(row, seen, real, bulkLive)) continue;
     let offer = null;
     try {
-      offer = await mp.eldoradoOffer(row.externalId);
-    } catch {
+      offer = await readOffer(row.externalId);
+    } catch (e) {
+      // An offer Eldorado no longer has fails the same way on every pass.
+      if (rateLimited(e) || !stockSync.unreadable.has(row.externalId)) failed("read of", row, e);
+      if (!rateLimited(e)) stockSync.unreadable.add(row.externalId);
       continue;
     }
     if (!offer) continue;
@@ -1383,7 +1493,7 @@ async function syncBundleStock({ dryRun = false } = {}) {
           continue;
         }
       } catch (e) {
-        console.error("eldorado paused set check:", e.message);
+        failed("paused set check of", row, e);
         continue;
       }
     }
@@ -1408,7 +1518,7 @@ async function syncBundleStock({ dryRun = false } = {}) {
             row.qtyTarget = real;
             await row.save();
           } catch (e) {
-            console.error("eldorado reopen of sold-out " + row.externalId + ":", e.message);
+            failed("reopen of sold-out", row, e);
           }
         }
       } else if (!row.autoPaused) {
@@ -1424,7 +1534,14 @@ async function syncBundleStock({ dryRun = false } = {}) {
     if (real <= 0 && offer.offerState === "Active") {
       changes.push({ title: row.title, action: "pause (no claimable stock)" });
       if (!dryRun) {
-        await mp.eldoradoDelist(row.externalId).catch(() => {});
+        // The row says "paused" only once the offer is: a pause that failed
+        // leaves the offer on sale, and the next pass must find it that way.
+        try {
+          await mp.eldoradoDelist(row.externalId);
+        } catch (e) {
+          failed("pause of", row, e);
+          continue;
+        }
         row.autoPaused = true;
         row.lastError = "paused: no claimable stock";
         await row.save();
@@ -1435,7 +1552,14 @@ async function syncBundleStock({ dryRun = false } = {}) {
     if (real > 0 && offer.offerState === "Paused" && row.autoPaused && bulkLive) {
       changes.push({ title: row.title, action: "resume (" + real + " back in stock)" });
       if (!dryRun) {
-        await mp.eldoradoRelist(row.externalId).catch(() => {});
+        // Cleared only once the offer is back on sale. Cleared after a failed
+        // resume, it read as the owner's own pause and was never resumed again.
+        try {
+          await mp.eldoradoRelist(row.externalId);
+        } catch (e) {
+          failed("resume of", row, e);
+          continue;
+        }
         row.autoPaused = false;
         row.lastError = "";
         await row.save();
@@ -1443,7 +1567,11 @@ async function syncBundleStock({ dryRun = false } = {}) {
     }
     if (real > 0 && offer.quantity !== real) {
       changes.push({ title: row.title, action: offer.quantity + " -> " + real });
-      if (!dryRun) await mp.eldoradoSetQuantity(row.externalId, real).catch(() => {});
+      if (!dryRun) {
+        await mp
+          .eldoradoSetQuantity(row.externalId, real)
+          .catch((e) => failed("quantity of", row, e));
+      }
     }
   }
   return changes;
@@ -1496,12 +1624,50 @@ const ALERT_REASONS = new RegExp(
   "out of stock|no listing row|no unsold account|ambiguous|cannot be " +
     "identified|no sellable|free in the no-claim farm|AccountOffer is " +
     "missing|rendered empty|no free no-claim account|bulk pack short|" +
-    "long delivery stuck|not enough reserved stock|" +
+    "long delivery stuck|not enough reserved stock|still held the full set|" +
     SWITCHED_OFF_SKIPS.source,
   "i",
 );
 const alertedOrders = new Set();
+
+// Eldorado mints an order's chat LAZILY: a freshly paid order has no
+// talkJsConversationId until the chat is first opened (see orderChatReady in
+// eldoradoFarmService.js). Until then there is nothing to post into, and the
+// next 60-second tick after it appears delivers. That is a wait, not a failure:
+// the four orders that hit it between 2026-12-18 and 2026-12-26 all delivered
+// 67-70 s after payment, and each had already paged "the bot cannot ship it".
+//
+// It pages once the wait passes CHAT_WAIT_PAGE_MS, counted from the payment.
+// Eldorado's delivery guarantee on these orders is 20 minutes, so that leaves
+// 15 to open the order page, which starts the chat.
+const CHAT_WAIT_PAGE_MS = 5 * 60 * 1000;
+const NO_CHAT_YET = /order has no talkJsConversationId/;
+const chatWaitSince = new Map(); // orderId -> ms the wait is counted from
+
+// Both halves on purpose: another error on an order that also has no chat yet
+// is a real one and still pages at once.
+function waitingForChat(order, err) {
+  return !order.talkJsConversationId && NO_CHAT_YET.test(String((err && err.message) || ""));
+}
+
+// How long this order has been paid. An order row without a readable date is
+// counted from the first tick that saw it. `first` is true on that tick only.
+function chatWait(order, now = Date.now()) {
+  const id = String(order.id || "");
+  const first = !chatWaitSince.has(id);
+  if (first) {
+    const paidAt = Date.parse(order.deliveryStartedDate || order.createdDate || "");
+    chatWaitSince.set(id, Number.isFinite(paidAt) ? Math.min(paidAt, now) : now);
+  }
+  return { first, ms: now - chatWaitSince.get(id) };
+}
+
 const LONG_DELIVERY_STUCK = /long delivery stuck/i;
+
+// A delivery Eldorado refused for too many requests is tried again on the next
+// tick, so it pages only when that keeps happening: this many attempts in a row.
+const RATE_LIMIT_PAGE_AFTER = 3;
+const rateLimitedTries = new Map(); // orderId -> attempts in a row
 
 function alertsOperator(reason) {
   return ALERT_REASONS.test(String(reason || ""));
@@ -1583,7 +1749,7 @@ async function holdShortOffer(listing, set, orderId, missed) {
 
 // Returns true only on the tick that actually paged, so the tick's new log line
 // (S3) rides this same once-per-order gate instead of inventing a second one.
-async function alertUnfulfillable(order, why, { handoverUnknown = false } = {}) {
+async function alertUnfulfillable(order, why, { handoverUnknown = false, chatNotOpen = false } = {}) {
   const id = String((order && (order.id || order.orderId)) || "");
   // Once per order — and once more for an order going out one message per
   // unit: whatever stops it then (stuck, or any other reason raised while this
@@ -1591,7 +1757,9 @@ async function alertUnfulfillable(order, why, { handoverUnknown = false } = {}) 
   // earlier page said, because the buyer may now hold part of the order.
   const partSent =
     LONG_DELIVERY_STUCK.test(String(why || "")) || longDeliveryProgress.has(id);
-  const key = partSent ? id + ":long-delivery" : id;
+  // A chat that never opened is its own page too: whatever stops the order once
+  // it does open must still be heard.
+  const key = partSent ? id + ":long-delivery" : chatNotOpen ? id + ":chat" : id;
   if (!id || alertedOrders.has(key)) return false;
   alertedOrders.add(key);
   await require("./telegram")
@@ -1607,7 +1775,7 @@ async function alertUnfulfillable(order, why, { handoverUnknown = false } = {}) 
               order.title)) ||
             "(title unknown)",
         ).slice(0, 120) + "\n" +
-        "Buyer: " + ((order && (order.buyerName || order.buyer)) || "?") + "\n\n" +
+        "Buyer: " + ((order && (order.buyerUsername || order.buyerName || order.buyer)) || "?") + "\n\n" +
         "Reason: " + String(why || "").slice(0, 300) + "\n\n" +
         // S3: a kill-switch refusal has a different remedy from a missing row.
         // The accounts are on the shelf and one toggle ships them, so the
@@ -1629,6 +1797,10 @@ async function alertUnfulfillable(order, why, { handoverUnknown = false } = {}) 
             "every minute. If it has to be finished by hand, look at the chat " +
             "first and send only the missing units — the delivery guarantee " +
             "is running."
+          : chatNotOpen
+          ? "Open this order's page on Eldorado: that starts the chat, and the bot " +
+            "delivers by itself within about a minute. Nothing has been sent yet, so " +
+            "do not send it by hand as well — the delivery guarantee is running."
           : handoverUnknown
           ? "Check the order state and the buyer's chat before a manual handover. The worker will retry."
           : "This one needs delivering by hand, and the delivery guarantee is running."),
@@ -1748,6 +1920,7 @@ async function deliverPaidOrders() {
         (await farmService.deliverFarmOrder(order, { dryRun })) ||
         (await deliverOrder(order, { dryRun }));
       results.push(r);
+      rateLimitedTries.delete(String(order.id || ""));
       // Money is already taken on any of these; a human has to hear about it.
       // A FunPay resale result pages by itself (utils/funpayResale.js, once per
       // purchase and reason), and its reason can quote FunPay ("…out of stock"):
@@ -1781,7 +1954,33 @@ async function deliverPaidOrders() {
         );
     } catch (e) {
       const orderId = String(order.id || "");
+      if (waitingForChat(order, e)) {
+        const wait = chatWait(order);
+        if (wait.first) {
+          console.log("eldorado deliver " + orderId + ": waiting for Eldorado to open the order chat");
+        }
+        if (!dryRun && wait.ms >= CHAT_WAIT_PAGE_MS) {
+          await alertUnfulfillable(
+            order,
+            "The order chat is still not open " + Math.floor(wait.ms / 60000) +
+              " minutes after payment, so there is nowhere to post the delivery.",
+            { chatNotOpen: true },
+          );
+        }
+        results.push({ orderId, waiting: "chat-not-open" });
+        continue;
+      }
       console.error("eldorado deliver failed for " + orderId + ":", e.message);
+      if (rateLimited(e)) {
+        const tries = (rateLimitedTries.get(orderId) || 0) + 1;
+        rateLimitedTries.set(orderId, tries);
+        if (tries < RATE_LIMIT_PAGE_AFTER) {
+          results.push({ orderId, error: e.message });
+          continue;
+        }
+      } else {
+        rateLimitedTries.delete(orderId);
+      }
       if (!dryRun) {
         await alertUnfulfillable(order, "Unexpected delivery error. See the worker log for this order.", { handoverUnknown: true });
       }
@@ -1844,9 +2043,10 @@ function offersDueForRenewal(offers, now = Date.now(), windowMs = KEEPALIVE_WIND
     .map(({ o }) => o);
 }
 
-async function listOwnOffers() {
+async function listOwnOffers(gapMs = 0) {
   const out = [];
   for (let page = 1; page <= 20; page++) {
+    if (page > 1 && gapMs > 0) await keepAliveSleep(gapMs);
     const r = await mp.eldoradoMyListings(page, 50);
     const results = (r && r.results) || [];
     for (const x of results) {
@@ -2149,6 +2349,8 @@ const TICK_MS = 60 * 1000;
 // Stock drifts slowly; re-syncing every delivery tick would be a lot of API
 // calls for nothing, so it runs on its own slower clock.
 const STOCK_SYNC_MS = 15 * 60 * 1000;
+// After a pass that stopped early (see syncBundleStock).
+const STOCK_RESUME_MS = 3 * 60 * 1000;
 let started = false;
 
 function start() {
@@ -2176,12 +2378,13 @@ function start() {
         for (const c of changes) {
           console.log("eldorado stock sync: " + c.action + " — " + c.title);
         }
-        await rotateNoclaimOffers();
+        // Not while Eldorado is refusing requests: the next pass is minutes away.
+        if (!stockSync.limited) await rotateNoclaimOffers();
       }
     } catch (e) {
       console.error("eldorado stock sync error:", e.message);
     }
-    const t2 = setTimeout(stockTick, STOCK_SYNC_MS);
+    const t2 = setTimeout(stockTick, stockSync.next ? STOCK_RESUME_MS : STOCK_SYNC_MS);
     if (t2.unref) t2.unref();
   };
   const t2 = setTimeout(stockTick, 90 * 1000);
@@ -2266,6 +2469,12 @@ module.exports = {
   alertsOperator,
   alertUnfulfillable,
   alertedOrders,
+  RATE_LIMIT_PAGE_AFTER,
+  STOCK_READS_PER_PASS,
+  stockSync,
+  setClaims,
+  CHAT_WAIT_PAGE_MS,
+  chatWaitSince,
   holdShortOffer,
   shortHeldOrders,
   // Exported for tests/eldoradoLongDelivery*.test.js: the figures a long

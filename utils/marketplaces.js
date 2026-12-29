@@ -2541,6 +2541,54 @@ async function ggselResolveCategoryId(game) {
   return "";
 }
 
+// GGSel not answering at all. Its API returned HTTP 500 to every read on
+// 2026-12-26, then its protection stopped accepting connections from this server
+// (as on 2026-10-01, for ~10 h). Every failed stock read costs four requests and
+// up to 86 s of timeouts, and the guardian reads every GGSel listing in a row, so
+// its five-minute pass was on its way to two hours for every market it serves.
+//
+// After GG_DOWN_AFTER failed reads in a row the per-listing sweeps (stock and
+// status) are answered from memory for GG_DOWN_PAUSE_MS: the same "unreadable"
+// and the same reason, so callers behave as they did, but nothing is sent and
+// nothing is logged. The first read after the window is a real one. Any read
+// that works, from any caller, ends the pause at once. Only "no answer", 5xx and
+// 429 count; a refused key or an unknown offer is an answer. Same idea as the
+// Plati pause (dsNoteBlocked).
+const GG_DOWN_AFTER = 3;
+const GG_DOWN_PAUSE_MS = 15 * 60 * 1000;
+const ggDown = { fails: 0, since: 0, until: 0, reason: "", skipped: 0 };
+
+function ggNoteAnswered() {
+  if (ggDown.until) {
+    console.error(
+      "ggsel: reads work again (not answering since " + new Date(ggDown.since).toISOString() + ").",
+    );
+  }
+  Object.assign(ggDown, { fails: 0, since: 0, until: 0, reason: "", skipped: 0 });
+}
+
+function ggNoteFailed(e, now = Date.now()) {
+  const status = e && e.response && e.response.status;
+  if (status ? status < 500 && status !== 429 : !(e && (e.isAxiosError || e.code))) return;
+  ggDown.fails += 1;
+  if (!ggDown.since) ggDown.since = now;
+  if (ggDown.fails < GG_DOWN_AFTER || now < ggDown.until) return;
+  ggDown.reason = "request failed: " + (status ? "HTTP " + status : e.message || String(e));
+  ggDown.until = now + GG_DOWN_PAUSE_MS;
+  console.error(
+    "ggsel: not answering (" + ggDown.reason + "), pausing listing reads for " +
+      Math.round(GG_DOWN_PAUSE_MS / 60000) + " min" +
+      (ggDown.skipped ? " (" + ggDown.skipped + " reads skipped in the last pause)" : "") + ".",
+  );
+  ggDown.skipped = 0;
+}
+
+function ggReadsPaused(now = Date.now()) {
+  if (now >= ggDown.until) return false;
+  ggDown.skipped += 1;
+  return true;
+}
+
 // The single-offer payload is the only one carrying the real attached-unit
 // counts, and it also gates the autoselling flip and the activate that puts a
 // fed offer back on sale — so a momentary 504 from GGSel's gateway must not
@@ -2552,6 +2600,7 @@ async function ggselReadOffer(keys, offerId) {
       timeout: 20000,
     }),
   );
+  ggNoteAnswered();
   return (r.data && r.data.data) || r.data || {};
 }
 
@@ -2571,6 +2620,7 @@ async function ggselFindOfferInList(keys, offerId) {
       GG_API + "/offers?page=" + page + "&limit=" + GG_OFFERS_PAGE_SIZE,
       { headers: ggHeaders(keys), timeout: 20000 },
     );
+    ggNoteAnswered();
     const rows = Array.isArray(r.data && r.data.data) ? r.data.data : [];
     const row = rows.find((o) => String(o && o.id) === String(offerId));
     if (row) return row;
@@ -2627,6 +2677,7 @@ async function ggselAllOffers({ pageSize = 100, paceMs = 250 } = {}) {
 
 async function ggselOfferStockDetailed(offerId) {
   const keys = requireKeys("ggsel");
+  if (ggReadsPaused()) return { stock: null, reason: ggDown.reason };
   const errText = (e) =>
     e.response ? "HTTP " + e.response.status : e.message || String(e);
   let singleErr = null;
@@ -2653,6 +2704,7 @@ async function ggselOfferStockDetailed(offerId) {
     return { stock: null, reason };
   } catch (e) {
     const reason = "request failed: " + errText(e);
+    ggNoteFailed(e);
     console.error(
       "ggsel stock request failed for offer " + offerId + ": " + reason,
     );
@@ -2670,6 +2722,7 @@ async function ggselOfferStock(offerId) {
 // to it. Returns "" / null when unreadable — never assume "down" from that.
 async function ggselOfferStatus(offerId) {
   const keys = requireKeys("ggsel");
+  if (ggReadsPaused()) return null;
   try {
     const o = await ggselReadOffer(keys, offerId);
     return String((o && o.status) || "");
@@ -2679,7 +2732,8 @@ async function ggselOfferStatus(offerId) {
       // Absent from the seller's offer list entirely — it is not on sale.
       if (!row) return "gone";
       return String(row.status || "");
-    } catch {
+    } catch (listErr) {
+      ggNoteFailed(listErr);
       console.error(
         "ggsel status unreadable for offer " + offerId + ": " +
           (e.response ? "HTTP " + e.response.status : e.message),
@@ -7976,6 +8030,9 @@ module.exports = {
   digisellerProductStock,
   digisellerProductStockDetailed,
   digisellerBlockState,
+  GG_DOWN_AFTER,
+  GG_DOWN_PAUSE_MS,
+  ggDown,
   digisellerTakesNewStock,
   digisellerProductVisible,
   digisellerDelist,
