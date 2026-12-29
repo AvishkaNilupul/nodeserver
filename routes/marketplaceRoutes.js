@@ -15,6 +15,7 @@ const dsFulfiller = require("../utils/digisellerFulfiller");
 const gfFulfiller = require("../utils/gameflipFulfiller");
 const ggFulfiller = require("../utils/ggselFulfiller");
 const guardian = require("../utils/marketplaceGuardian");
+const { saleState } = require("../utils/listingSaleState");
 const guardianFixes = require("../utils/guardianFixes");
 const marketResearch = require("../utils/marketResearch");
 const mp = require("../utils/marketplaces");
@@ -1731,6 +1732,8 @@ router.get("/marketplaces/listings", requireSuperadmin, async (req, res) => {
         price: r.price,
         currency: r.currency,
         status: r.status,
+        // What to call the row: a paused offer still has status "active".
+        state: saleState(r),
         note: r.note,
         lastError: r.lastError,
         autoDeliver: !!r.autoDeliver,

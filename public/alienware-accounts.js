@@ -134,7 +134,7 @@
       detail.append(el("summary", "Description & redemption"), el("p", p.description));
       info.append(meta, el("h3", p.title), el("small", p.cutoff ? "Expires " + p.expires + " · Auto-delist " +
         new Date(p.cutoff).toUTCString() : "On hold until the redemption deadline is verified."), detail);
-      if (p.url) { const link = el("a", "View on Eldorado"); link.href = p.url; link.target = "_blank"; link.rel = "noopener noreferrer"; info.append(link); }
+      if (p.url && p.status === "active") { const link = el("a", "View on Eldorado"); link.href = p.url; link.target = "_blank"; link.rel = "noopener noreferrer"; info.append(link); }
       card.append(cover, info); container.append(card);
     }
     if (!cfg.listings.length) container.append(el("p", "No reviewed packs yet.", "empty"));

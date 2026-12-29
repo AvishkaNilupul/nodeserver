@@ -2,6 +2,7 @@
 const packs = require("../utils/codeShop/giveaways");
 const { publicAccount } = require("../utils/alienwareDashboard");
 const box = require("../utils/secretBox");
+const { saleState } = require("../utils/listingSaleState");
 
 function createShop({ Model, service, models, now = Date.now }) {
   const shop = () => service || require("../utils/codeShop/service").service;
@@ -53,7 +54,7 @@ function createShop({ Model, service, models, now = Date.now }) {
     const available = offers.length ? await SuppliedAccount.find({ offer: { $in: offers }, status: "available", conflict: "" })
       .select("offer").lean() : [];
     const live = offers.length ? await MarketplaceListing.find({ accountOffer: { $in: offers }, marketplace: "eldorado" })
-      .select("accountOffer externalId status price url").lean() : [];
+      .select("accountOffer externalId status autoPaused lastError price url").lean() : [];
     const listings = [...ids].map(id => {
       const pack = packs.profile(id, cfg), product = products.find(p => p.groupKeys.includes(packs.groupKey(id, cfg)));
       const matches = live.filter(l => String(l.accountOffer) === String(product?.offer));
@@ -62,8 +63,8 @@ function createShop({ Model, service, models, now = Date.now }) {
         /^[a-f0-9-]{36}$/i.test(listing?.externalId) ? "https://www.eldorado.gg/twitch-drops/oi/" + listing.externalId : "";
       const d = packs.dates(pack, cfg.expiryLeadHours);
       return { id, title: product?.texts?.title || pack.title, description: product?.texts?.description || packs.copy(pack).description,
-        price: listing?.price ?? product?.pricing?.priceUsd ?? 1, quantity: listing?.status === "active" ? available.filter(u => String(u.offer) === String(product?.offer)).length : 0,
-        status: listing?.status || (product?.publish?.lastError ? "publish error" :
+        price: listing?.price ?? product?.pricing?.priceUsd ?? 1, quantity: listing && saleState(listing) === "active" ? available.filter(u => String(u.offer) === String(product?.offer)).length : 0,
+        status: (listing && saleState(listing)) || (product?.publish?.lastError ? "publish error" :
           product?.status === "active" ? "awaiting publication" : product?.status || (!d ? "date needed" : d.cutoff <= now() ? "closed" : "preview")),
         url: link, cutoff: d && new Date(d.cutoff), expires: d?.expires, redeemBy: d?.redeemBy };
     });
