@@ -320,6 +320,12 @@
           superOnly: true,
         },
         {
+          href: "/rewards-studio",
+          label: "Rewards Studio",
+          icon: ICONS.radar,
+          superOnly: true,
+        },
+        {
           href: "/epic-accounts.html",
           label: "Epic accounts",
           icon: ICONS.epicAccounts,

@@ -230,6 +230,8 @@ app.use("/admin/arcade-studio", arcadeStudioRoutes.bodyParser);
 app.post("/webhooks/g2g/orders", globalLimiter, g2gSellerApiRoutes);
 app.use(express.json({ limit: "100kb" }));
 app.use(express.urlencoded({ extended: true, limit: "100kb" }));
+// Scoped M1 status publisher: no admin cookies or request-body audit payload.
+app.use(require("./routes/rewardsStudioRoutes").reporter);
 
 // Authenticated SSH-local handoff runs inside the existing SOOP farm process.
 app.use(require("./routes/soopStudioRoutes"));
@@ -438,6 +440,7 @@ app.use(adminAuthRoutes);
 app.use(twoFactorRoutes);
 // Phone-scoped ingestion and session-protected Alienware account dashboard.
 app.use(require("./routes/alienwareRoutes"));
+app.use(require("./routes/rewardsStudioRoutes"));
 // Per-admin self-service settings (e.g. linking a personal Telegram chat).
 // Each route guards with requireAdmin; kept out of the 2FA enforcement gate so
 // it stays reachable like the security page.
