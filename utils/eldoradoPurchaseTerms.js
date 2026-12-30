@@ -1,5 +1,7 @@
 "use strict";
 
+const { claimedLine } = require("./stockText");
+
 // Applies to Eldorado Items only. A game name (including Overwatch) alone
 // cannot distinguish a Twitch account from a set of redeem codes.
 const LIMIT = 2000;
@@ -115,6 +117,7 @@ function withPurchaseTerms({ title = "", description = "", kind } = {}) {
     .replace(/^- Already have (?:a bundle from [^\n]+|one of these rewards)\? [^\n]*a reward the account already has will not be added again\.$/gim, "")
     .replace(/^- Want (?:this reward|these rewards) on more than one account\? Buy one (?:code|bundle) per account\.$/gm, "")
     .replace("You receive a Twitch account with ALL of the above drops sitting unclaimed in its inventory. Log in, press Connect, and claim everything to YOUR OWN game account.", "One Twitch account with all listed drops unclaimed. Log in, connect your game account and claim them.")
+    .replace(claimedLine(), "One Twitch account with all listed drops already claimed and unlinked. Link your own game account to receive them.")
     .replace("💡 Buying more than one? Each purchase delivers a different account — every bundle can be claimed once per game account.", "One bundle per game account. Each purchase delivers a different account.")
     .replace(/\n{3,}/g, "\n\n");
   if (brief.length + lean.length <= LIMIT) return brief + lean;

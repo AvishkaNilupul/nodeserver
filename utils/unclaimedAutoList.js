@@ -727,6 +727,8 @@ function listingDescription(game, drops, marketplace, cls, opts = {}) {
     campaignName: "",
     postEvent: false,
     marketplace,
+    // G2G bundles from the Drop Archive borrow this copy: opts.claimed.
+    unclaimed: !opts.claimed,
   });
   let extra = [];
   const ub = bundlesMod();

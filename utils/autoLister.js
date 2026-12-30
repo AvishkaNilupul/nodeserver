@@ -45,6 +45,7 @@ const {
   AVAILABLE_DROP,
 } = require("./dropReservation");
 const settings = require("./settings");
+const { UNCLAIMED_LINE, claimedLine } = require("./stockText");
 const mp = require("./marketplaces");
 // Event bundles: which of a game's farmed waves belong to the same Twitch
 // event, what the merged bundle promises, and what it is worth. Pure + read
@@ -407,6 +408,9 @@ function buildDescription({
   postEvent,
   marketplace,
   extraLines = [],
+  // true only for no-claim stock, which the buyer connects and claims. Every
+  // auto-farm and Drop Archive account is claimed already.
+  unclaimed = false,
 }) {
   const support = {
     gameflip: "message me here on Gameflip",
@@ -460,9 +464,7 @@ function buildDescription({
   // buyer to claim them (the cross-buyer theft dropReservation exists to stop).
   lines.push(
     "",
-    "You receive a Twitch account with ALL of the above drops sitting " +
-      "unclaimed in its inventory. Log in, press Connect, and claim " +
-      "everything to YOUR OWN game account.",
+    unclaimed ? UNCLAIMED_LINE : claimedLine(game),
     "",
     "\ud83d\udc8e Please check the item list carefully before buying.",
     "",

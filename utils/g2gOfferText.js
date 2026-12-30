@@ -68,7 +68,8 @@ function titleFor(game, items, cls) {
   return "Twitch Drops | " + size;
 }
 
-async function offerText(game, items, ual = require("./unclaimedAutoList"), catalog) {
+// `claimed`: the offer sells Drop Archive accounts, whose drops are claimed.
+async function offerText(game, items, ual = require("./unclaimedAutoList"), catalog, { claimed = false } = {}) {
   // As in unclaimedAutoList, one drop per copy, matched against the full
   // catalog. A stored primary bundle key would hide secondary partial events.
   const drops = [];
@@ -87,7 +88,7 @@ async function offerText(game, items, ual = require("./unclaimedAutoList"), cata
   const title = titleFor(game, items, cls);
   // listingDescription inserts bundleDescriptionLines before Includes and
   // calls the house builder without re-prefixing a game-prefixed set.name.
-  const description = prose(ual.listingDescription(game, drops, "g2g", cls));
+  const description = prose(ual.listingDescription(game, drops, "g2g", cls, { claimed }));
   return { title, description: assertNoWebAddress(description) };
 }
 
