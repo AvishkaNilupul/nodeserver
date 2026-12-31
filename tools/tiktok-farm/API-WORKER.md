@@ -114,3 +114,5 @@ main computer gets the account back after 10 steady minutes, between jobs.
   backup afterwards; Telegram says so when one is missing.
 - Never point a backup at a server older than this change. It answers 404 and
   the backup stays idle, which is safe, but there is no takeover.
+- `sync-backup.sh` on the main computer (hourly LaunchAgent) copies new or changed
+  sign-ins to the backup. Settings: `backup-host.env` next to it, private, not in Git.
