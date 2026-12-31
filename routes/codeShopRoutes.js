@@ -849,14 +849,16 @@ function createCodeShopRoutes({ service, createHeld } = {}) {
       // One at a time: these are live offers.
       for (const row of rows) {
         const entry = { listingId: String(row._id), externalId: str(row.externalId) };
+        const saved = { ...rowSet };
         try {
-          await mp().eldoradoUpdateOffer(row.externalId, { ...patch });
+          const updated = await mp().eldoradoUpdateOffer(row.externalId, { ...patch, purchaseKind: "code" });
+          if (patch.description != null && updated?.description) saved.description = updated.description;
         } catch (err) {
           live.push({ ...entry, ok: false, error: str(err && err.message).slice(0, 300) || "Eldorado refused the change" });
           continue;
         }
         try {
-          await model("MarketplaceListing").updateOne({ _id: row._id }, { $set: rowSet });
+          await model("MarketplaceListing").updateOne({ _id: row._id }, { $set: saved });
           live.push({ ...entry, ok: true });
         } catch (err) {
           live.push({ ...entry, ok: false, error: "Eldorado was updated but the listing row was not: " + str(err && err.message).slice(0, 200) });

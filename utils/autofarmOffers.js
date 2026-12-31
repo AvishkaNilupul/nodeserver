@@ -1697,7 +1697,12 @@ function offerText(d, market, game, campaign, items, goneAt, v2 = null) {
       "\n\n⏳ These drops are unclaimed: connect your game account and claim them right after " +
       "delivery. Twitch removes unclaimed drops about a week after the event ends — claim these before " +
       utcStamp(goneAt - 24 * HOUR_MS) + ".";
-    description = description.slice(0, DESCRIPTION_MAX - line.length) + line;
+    // Fit the completed Eldorado copy together, including the deadline.
+    // Cutting it before adding the policy can remove rewards or instructions.
+    description = (market === MARKET ? description : description.slice(0, DESCRIPTION_MAX - line.length)) + line;
+  }
+  if (market === MARKET) {
+    description = require("./eldoradoPurchaseTerms").withPurchaseTerms({ title, description, kind: "drops" });
   }
   return { title, description };
 }

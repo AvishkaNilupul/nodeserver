@@ -37,6 +37,7 @@ const {
   FARM_TITLE_RE,
   SOURCE_MARKETS,
 } = require("./config");
+const { withPurchaseTerms } = require("../eldoradoPurchaseTerms");
 const { effectiveDiscount, round2 } = require("./pricing");
 const { connectFirstOffer, GUARANTEE_ONCE_CONNECTED } = require("../farmHandover");
 
@@ -355,7 +356,15 @@ function accountsDescription({
       shown: lines.slice(0, k),
       hidden: all.length - k,
     });
-    if (text.length <= max) return text;
+    if (text.length > max) continue;
+    if (market !== "eldorado") return text;
+    // Use the same counted overflow line as before, budgeting for the
+    // policy here so a pack's preview, listing row and actual offer agree.
+    try {
+      return withPurchaseTerms({ description: text, kind: "drops" });
+    } catch (e) {
+      if (e.code !== "ELDORADO_DESCRIPTION_LENGTH" || !k) throw e;
+    }
   }
   // Unreachable with the caps above (the fixed copy is ~1,300 characters);
   // never hand the publisher more than the market takes.
