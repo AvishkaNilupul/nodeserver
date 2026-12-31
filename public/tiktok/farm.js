@@ -137,6 +137,13 @@
     }
     const host = data.hosts?.filter((h) => h.online).sort((a, b) => b.reportedAt - a.reportedAt)[0] || data.hosts?.sort((a, b) => b.reportedAt - a.reportedAt)[0];
     const hostBox = $('#hostDetails'); hostBox.replaceChildren();
+    for (const computer of data.computers || []) {
+      const row = make('div', 'computer-row'), copy = make('div');
+      copy.append(make('strong', '', computer.host === 'main' ? 'Main MacBook' : 'Backup MacBook Air M1'), make('small', '', computer.lastSeen ? 'Last contact: ' + relative(computer.lastSeen) : 'Never connected'));
+      row.append(copy, computer.online ? badge(computer.working ? 'Farming ' + computer.working + ' accounts' : 'Standing by', computer.working ? 'good' : 'neutral')
+        : badge(computer.host === 'main' ? 'Asleep or offline' : 'Offline', computer.host === 'main' ? 'neutral' : 'warning'));
+      hostBox.append(row);
+    }
     $('#hostBadge').replaceWith(Object.assign(badge(host?.online ? 'Connected' : host ? 'Offline' : 'Waiting', host?.online ? 'good' : 'neutral'), { id: 'hostBadge' }));
     if (host) {
       hostBox.append(make('h3', 'host-name', 'API host'), make('p', 'host-sub', 'Shared API worker · ' + host.accounts.length + ' accounts'));

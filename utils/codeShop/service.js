@@ -507,6 +507,27 @@ function createService(overrides = {}) {
     return others.length ? 'the product "' + text(others[0].name) + '"' : "";
   }
 
+  // TikTok events hand out the same reward again under a new date. Eldorado
+  // allows one offer per product and calls a reworded copy a violation, so such
+  // a draft waits while an offer with exactly these rewards still has stock.
+  const TIKTOK_GROUP = /^(\d+):tiktok-/;
+  const rewardSet = (p) => {
+    const group = (Array.isArray(p.groupKeys) ? p.groupKeys : []).map(text).find((k) => TIKTOK_GROUP.test(k));
+    const labels = (Array.isArray(p.slots) ? p.slots : []).map((s) => text(s && s.label).trim().toLowerCase()).filter(Boolean);
+    return group && labels.length ? [TIKTOK_GROUP.exec(group)[1], ...labels.sort()].join("|") : "";
+  };
+  async function twinOnSale(p) {
+    const set = rewardSet(p);
+    if (!set) return "";
+    const live =
+      (await leanOf(deps.models.CodeProduct.find({ _id: { $ne: p._id }, status: "active" }, { texts: 1, name: 1, groupKeys: 1, slots: 1, offer: 1 }))) || [];
+    for (const other of live) {
+      if (!other.offer || rewardSet(other) !== set) continue;
+      if ((Number(await deps.stock().shelfFor(other.offer)) || 0) > 0) return '"' + (text(other.texts && other.texts.title) || text(other.name)) + '"';
+    }
+    return "";
+  }
+
   // Only with config.autoPublish: drafts with no problems, enough proposed
   // bundles and still proposed by the planner -> approve (which publishes).
   async function autoPublish() {
@@ -545,6 +566,20 @@ function createService(overrides = {}) {
             await modules.events.stamp("dup-title:" + text(p._id), {
               kind: "approve",
               msg: `Not auto-published: "${name}" has the same title as ${taken}; change its title in the Sales tab`,
+            });
+          } catch {
+            /* told next tick */
+          }
+          continue;
+        }
+        const twin = await twinOnSale(p);
+        if (twin) {
+          out.refused += 1;
+          out.products.push({ id: text(p._id), name, approved: false, problems: ["same rewards as " + twin] });
+          try {
+            await modules.events.stamp("dup-rewards:" + text(p._id), {
+              kind: "approve",
+              msg: `Waiting: "${text(p.texts && p.texts.title) || name}" has the same rewards as ${twin}, which still has stock; it goes on sale when that one is sold out`,
             });
           } catch {
             /* told next tick */

@@ -4,6 +4,11 @@ const { saleState } = require("../utils/listingSaleState");
 const OBJECT_ID = /^[a-f0-9]{24}$/;
 const shop = () => require("../utils/codeShop/service").service;
 const Stock = () => require("../models/CodeStock");
+// A campaign's page stops answering once it has ended, so a failed check backs
+// off instead of coming back every hour for ever: 1 h, 2 h, 4 h ... up to a week
+// for a reward that was verified before, a day for one that never was (it cannot
+// be sold until it is).
+const checkDelay = (fails, verified) => Math.min(3600e3 * 2 ** Math.min(fails - 1, 20), (verified ? 7 : 1) * 86400e3);
 
 async function inventoryStatus(rows, now = Date.now()) {
   const entries = rows.length ? await Stock().find({ loginId: /^tiktok:/, itemId: { $in: rows.map((r) => r._id) } })
@@ -64,11 +69,12 @@ function mount(router, { Model, authenticate, jsonOnly, wrap, admin, now }) {
     if (!OBJECT_ID.test(id || "") || !/^tiktok-\d{2}$/.test(account || "") || !/^[a-f0-9]{64}$/.test(codeHash || ""))
       return res.status(400).json({ error: "Invalid reward identity" });
     const query = { _id: id, account, state: "completed", codeHash };
-    const row = await Model.findOne(query).select("campaign task reward").lean();
+    const row = await Model.findOne(query).select("campaign task reward rewardCheckFails").lean();
     if (!row) return res.status(409).json({ error: "Stored reward does not match" });
     if (error) {
-      await Model.updateOne(query, { $set: { rewardCheckError: "Reward details could not be verified",
-        rewardNextCheckAt: new Date(now() + 3600e3) } }, { timestamps: false });
+      const fails = (row.rewardCheckFails || 0) + 1;
+      await Model.updateOne(query, { $set: { rewardCheckError: "Reward details could not be verified", rewardCheckFails: fails,
+        rewardNextCheckAt: new Date(now() + checkDelay(fails, Boolean(row.reward))) } }, { timestamps: false });
       return res.json({ ok: true, verified: false });
     }
     const parsed = parseReward(reward);
@@ -81,7 +87,7 @@ function mount(router, { Model, authenticate, jsonOnly, wrap, admin, now }) {
       await Model.updateOne(query, { $set: { rewardBlocked: true, rewardCheckError: "Verified reward details changed; review required" } }, { timestamps: false });
       return res.status(409).json({ error: "Stored reward identity changed" });
     }
-    await Model.updateOne(query, { $set: { reward: { ...parsed, verifiedAt: now() }, rewardCheckError: "",
+    await Model.updateOne(query, { $set: { reward: { ...parsed, verifiedAt: now() }, rewardCheckError: "", rewardCheckFails: 0,
       rewardNextCheckAt: new Date(now() + 6 * 3600e3) } }, { timestamps: false });
     res.json({ ok: true, verified: true });
   }));
@@ -113,4 +119,4 @@ function mount(router, { Model, authenticate, jsonOnly, wrap, admin, now }) {
       counts: Object.fromEntries(counts.map((c) => [c._id, c.count])), inventory: await inventoryStatus(pending, now()) });
   }));
 }
-module.exports = { mount, reveal, inventoryStatus };
+module.exports = { mount, reveal, inventoryStatus, checkDelay };

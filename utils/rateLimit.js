@@ -49,7 +49,7 @@ function isTikTokWorker(req) {
   let key;
   if (/^\/api\/tiktok-farm\/worker\/setup\/(poll|update|session)\/?$/.test(req.path)) {
     key = process.env.TIKTOK_SETUP_KEY;
-  } else if (/^\/api\/tiktok-farm\/worker\/(poll|catalog|update|stock|enrollment\/(poll|update))\/?$/.test(req.path)) {
+  } else if (/^\/api\/tiktok-farm\/worker\/(poll|backup-poll|catalog|update|stock|enrollment\/(poll|update))\/?$/.test(req.path)) {
     key = process.env.TIKTOK_WORKER_KEY;
   }
   return typeof key === "string" && key.length >= 32 &&

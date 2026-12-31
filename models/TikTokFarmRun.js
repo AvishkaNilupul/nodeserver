@@ -28,6 +28,7 @@ const schema = new mongoose.Schema({
   reward: mongoose.Schema.Types.Mixed,
   rewardNextCheckAt: Date,
   rewardCheckError: String,
+  rewardCheckFails: Number,
   rewardBlocked: { type: Boolean, default: false },
   revealedAt: Date,
 }, { timestamps: true });

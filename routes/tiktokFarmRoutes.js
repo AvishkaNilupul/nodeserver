@@ -5,6 +5,8 @@ const { requireSuperadmin, enforce2fa } = require("../middleware/auth");
 const { decrypt, encrypt, isEncrypted } = require("../utils/secretBox");
 const Run = require("../models/TikTokFarmRun");
 const Schedule = require("../models/TikTokFarmSchedule");
+const State = require("../models/TikTokFarmState");
+const { createHostGate, hostOf, HOSTS } = require("../utils/tiktokHosts");
 const { parseRuntime, groupHosts, summaryPipeline } = require("../utils/tiktokFarmDashboard");
 const { mountOnboarding, parseCredential } = require("./tiktokFarmOnboarding");
 const farmShop = require("./tiktokFarmShop");
@@ -16,6 +18,8 @@ const OBJECT_ID = /^[a-f0-9]{24}$/;
 // window without permitting a stale worker to authorize a claim.
 const LEASE_MS = 180_000;
 const ONLINE_MS = 45_000;
+// A computer that is standing by asks only once a minute.
+const COMPUTER_ONLINE_MS = 150_000;
 const CATALOG_MS = 15 * 60_000;
 const UPCOMING_MS = 30 * 60_000;
 const SCAN_MS = 4 * 60_000;
@@ -31,7 +35,7 @@ const FAILURE_PHASES = new Set([
 ]);
 const hash = (value) => createHash("sha256").update(value).digest();
 
-function createRouter({ Model = Run, Automation = Schedule, workerKey = () => process.env.TIKTOK_WORKER_KEY,
+function createRouter({ Model = Run, Automation = Schedule, HostState = State, workerKey = () => process.env.TIKTOK_WORKER_KEY,
   setupKey = () => process.env.TIKTOK_SETUP_KEY, now = Date.now } = {}) {
   const router = express.Router();
   const seen = new Map();
@@ -42,6 +46,8 @@ function createRouter({ Model = Run, Automation = Schedule, workerKey = () => pr
   const scans = new Map();
   const runtimes = new Map();
   const heartbeatSaved = new Map();
+  const gate = createHostGate({ now });
+  const hostSaved = new Map();
   const online = (account) => seen.has(account) && now() - seen.get(account) < ONLINE_MS;
   const retired = (account) => typeof account === "string" && SLOT.test(account) &&
     Automation.exists({ account, retiredAt: { $ne: null } });
@@ -106,6 +112,16 @@ function createRouter({ Model = Run, Automation = Schedule, workerKey = () => pr
       } catch (error) { heartbeatSaved.delete(account); throw error; }
     }
   }
+  // Last contact per computer, for the alerts: they must survive a restart.
+  // Best effort, a failed write must never cost a worker its poll.
+  async function saveHost(host) {
+    if (hostSaved.has(host) && now() - hostSaved.get(host) < 60_000) return;
+    hostSaved.set(host, now());
+    const { accounts } = gate.view(host);
+    try {
+      await HostState.updateOne({ key: "host:" + host }, { $set: { at: new Date(now()), "data.accounts": accounts } }, { upsert: true });
+    } catch { hostSaved.delete(host); }
+  }
   const sweep = async (account) => {
     const expired = { ...(account && { account }), active: true, state: "running",
       leaseUntil: { $lte: new Date(now()) } };
@@ -166,7 +182,14 @@ function createRouter({ Model = Run, Automation = Schedule, workerKey = () => pr
       claimed24h: result.claimed24h + row.claimed24h, review: result.review + row.review,
       lastClaimAt: row.lastClaimAt && (!result.lastClaimAt || row.lastClaimAt > result.lastClaimAt) ? row.lastClaimAt : result.lastClaimAt,
     }), { codes: 0, claimed24h: 0, review: 0, lastClaimAt: null });
-    res.json({ accounts, retiredAccounts, runs, codes, codeCount: totals.codes, totals, hosts: groupHosts(accounts),
+    const saved = new Map((await HostState.find({ key: { $in: HOSTS.map((host) => "host:" + host) } }).lean())
+      .map((row) => [row.key.slice(5), row]));
+    const computers = HOSTS.map((host) => {
+      const { last, working } = gate.view(host);
+      const lastSeen = Math.max(last || 0, +(saved.get(host)?.at || 0)) || null;
+      return { host, lastSeen, online: Boolean(last && now() - last < COMPUTER_ONLINE_MS), working };
+    });
+    res.json({ accounts, retiredAccounts, runs, codes, codeCount: totals.codes, totals, hosts: groupHosts(accounts), computers,
       serverTime: now(), setupOnline: setupOnline(), autoScanMinutes: AUTO_SCAN_MS / 60_000 });
   }));
   router.get("/api/tiktok-farm/inventory", ...admin, wrap(async (req, res) => {
@@ -379,7 +402,7 @@ function createRouter({ Model = Run, Automation = Schedule, workerKey = () => pr
     const result = await farmShop.reveal(Model, req.params.id, now());
     res.status(result.status || 200).json(result.error ? { error: result.error } : { code: result.code });
   }));
-  router.post("/api/tiktok-farm/worker/poll", authenticate, jsonOnly, wrap(async (req, res) => {
+  const poll = (host) => wrap(async (req, res) => {
     const { account, scanCapable, jobId, apiRoute } = req.body || {};
     if (typeof account !== "string" || !SLOT.test(account) ||
         (jobId !== undefined && (typeof jobId !== "string" || !OBJECT_ID.test(jobId)))) {
@@ -388,6 +411,11 @@ function createRouter({ Model = Run, Automation = Schedule, workerKey = () => pr
     // Retired slots remain reserved for their history and inventory. A stale
     // worker must not advertise presence or acquire any new work for them.
     if (await retired(account)) return res.json({ job: null, retired: true });
+    const { allowed, changed } = gate.ask(account, host);
+    await saveHost(host);
+    if (!allowed) return res.json({ job: null, standby: true });
+    // The other computer can no longer answer a scan it was given.
+    if (changed) scans.delete(account);
     for (const [slot, lastSeen] of seen) {
       if (now() - lastSeen >= ONLINE_MS && !(scans.get(slot)?.expiresAt > now())) {
         seen.delete(slot);
@@ -419,7 +447,9 @@ function createRouter({ Model = Run, Automation = Schedule, workerKey = () => pr
       }
     }
     if (!run && !jobId && req.body.stockCapable === true && !await Model.exists({ account, active: true })) {
+      // A code past its own deadline can never be sold: nothing left to check.
       const stock = await Model.findOneAndUpdate({ account, state: "completed", code: { $exists: true },
+        "reward.useBy": { $not: { $lte: now() } },
         $or: [{ rewardNextCheckAt: { $exists: false } }, { rewardNextCheckAt: { $lte: new Date(now()) } }] },
       { $set: { rewardNextCheckAt: new Date(now() + 3600e3) } },
       { returnDocument: "after", sort: { rewardNextCheckAt: 1, createdAt: 1 }, timestamps: false })
@@ -427,9 +457,14 @@ function createRouter({ Model = Run, Automation = Schedule, workerKey = () => pr
       if (stock) return res.json({ job: null, stock: { id: String(stock._id), account, campaign: stock.campaign,
         room: stock.room, task: stock.task, anchor: stock.anchor || "0", codeHash: stock.codeHash } });
     }
+    if (!run) gate.idle(account, host);
     res.json({ job: run ? { id: String(run._id), account, campaign: run.campaign, room: run.room, task: run.task,
       anchor: run.anchor, automatic: run.automatic === true, lease } : null });
-  }));
+  });
+  router.post("/api/tiktok-farm/worker/poll", authenticate, jsonOnly, poll("main"));
+  // The standby computer has its own address: a server without the host gate
+  // answers 404 here instead of taking it for a second main computer.
+  router.post("/api/tiktok-farm/worker/backup-poll", authenticate, jsonOnly, poll("backup"));
   router.post("/api/tiktok-farm/worker/catalog", authenticate, jsonOnly, wrap(async (req, res) => {
     const { account, id, events, upcoming = [], campaigns = [], partial = false, error, apiRoute } = req.body || {};
     if (await retired(account)) return res.status(409).json({ error: "Account retired" });
@@ -446,6 +481,7 @@ function createRouter({ Model = Run, Automation = Schedule, workerKey = () => pr
       return res.status(400).json({ error: "Invalid catalog" });
     }
     scans.delete(account);
+    gate.contact(account, hostOf(req.body.host));
     await heartbeat(account, req.workerRuntime);
     if (["phone", "mac"].includes(apiRoute)) apiRoutes.set(account, apiRoute);
     const candidates = events.map(({ campaign, room, anchor, task, name, duration, remaining, endsAt }) =>
@@ -491,6 +527,7 @@ function createRouter({ Model = Run, Automation = Schedule, workerKey = () => pr
         $max: { seconds },
       }, { returnDocument: "after" }).select("account stopRequested").lean();
       if (!row) return res.status(409).json({ error: "Lease expired or stop requested" });
+      gate.contact(row.account, hostOf(req.body.host));
       await heartbeat(row.account, req.workerRuntime);
       return res.json({ stop: row.stopRequested });
     }

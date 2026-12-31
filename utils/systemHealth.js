@@ -91,6 +91,8 @@ const REAL_DEPS = {
   // (its sessions, the last campaign scan, the egress), so like the loops above
   // this is the instance the server started and never a fresh, empty one.
   soopFarm: () => loadedModule("./soopFarm"),
+  tiktokAlert: () => loadedModule("./tiktokFarmAlert"),
+  TikTokFarmState: () => require("../models/TikTokFarmState"),
   // The auto-lister the server started, for its last pass (held in memory).
   // autolist.running reads it only when no ledger row is `listed`.
   unclaimedAutoListLoaded: () => loadedModule("./unclaimedAutoList"),
@@ -3119,6 +3121,40 @@ const CHECKS = [
           "imported on the SOOP page (Accounts → Import accounts). The farm " +
           "re-checks every login six-hourly and whenever a drops call is refused.",
         items: capItems(v.items),
+      };
+    },
+  },
+
+  {
+    id: "tiktok.farm",
+    title: "TikTok farm is collecting and covered",
+    group: "loops",
+    severity: "warn",
+    // Same rules as the Telegram alerts (utils/tiktokFarmAlert.js), so this row
+    // and the messages cannot disagree.
+    async run(ctx) {
+      const threshold = "0 problems; fail when no computer is collecting";
+      const alert = ctx.dep("tiktokAlert");
+      if (!alert || typeof alert.farmAlert !== "function") {
+        return { status: "unknown", measured: null, threshold, summary: "The TikTok alert loop is not running in this process" };
+      }
+      const { problems } = await alert.farmAlert().look();
+      const pass = await ctx.dep("TikTokFarmState").findOne({ key: "alert-pass" }).lean();
+      const late = pass && ageMs(pass.at, ctx.now()) > 4 * alert.PASS_MS;
+      const stopped = problems.some((p) => p.key === "stopped");
+      const messages = alert.compose(problems).map((m) => m.text);
+      return {
+        status: stopped ? "fail" : problems.length || late ? "warn" : "ok",
+        measured: problems.length,
+        threshold,
+        summary: late
+          ? "The TikTok alert loop has not finished a pass for " + fmtAge(ageMs(pass.at, ctx.now()))
+          : problems.length
+            ? messages[0].split("\n")[0]
+            : "Every TikTok account is collecting and no reward waits for a check",
+        detail: "One MacBook collects and a second one stands by. The same checks are sent to Telegram every " +
+          alert.PASS_MS / 60000 + " minutes, each problem once.",
+        items: capItems(messages.map((text) => ({ problem: text }))),
       };
     },
   },
