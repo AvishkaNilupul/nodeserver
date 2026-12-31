@@ -24,11 +24,14 @@ const PROFILES = Object.freeze({
 const RESERVES = { gameNo: "930009", name: "World of Tanks", host: "wargaming.net", path: "/shop/redeem/", type: 1 };
 const STATE_ID = { gameNo: "930010", name: "OneState", host: "onestate.com", path: "/promocode", type: 1 };
 const TANKY = { gameNo: "930016", name: "World of Tanks", host: "wargaming.net", path: "/shop/redeem/", type: 1 };
+// Minecraft: same game, but another promotion with its own terms and redeem link.
+const COLD_FISH = { gameNo: "930018", name: "Minecraft", host: "www.minecraft.net", path: "/redeem", type: 1 };
 const WINTERLANDS = { gameNo: "930017", name: "Free Fire", host: "reward.ff.garena.com", path: "/en", type: 1 };
 function profileFor(r) {
   // The third reward of this campaign redeems on the EU site and stays with 930003.
   if (r?.gameId === "7277642444328522756" && r.campaign === "7712429199717829383" && r.redeemUrl === "https://wargaming.net/shop/redeem/") return TANKY;
   if (r?.gameId === "7291117239749954306" && r.campaign === "7712753257810758421") return WINTERLANDS;
+  if (r?.gameId === "7287906317673466625" && r.campaign === "7717431036258323207") return COLD_FISH;
   if (r?.gameId === "7277642444328522756" && (r.giftId === "7281452504616536580" || r.redeemUrl === "https://wargaming.net/shop/redeem/")) return RESERVES;
   if (r?.gameId === "7278453307944521732" && (r.giftId === "7281554737704521732" || r.name === "$10k State Bucks ID")) return STATE_ID;
   return PROFILES[r?.gameId];
@@ -101,6 +104,11 @@ const GIFTS = {
       name: "Woodpecker - Dawn Creator  - 3 days", label: "1x Woodpecker - Dawn Creator (3 days)" },
     "7283343815208522500": { campaign: "7712753257810758421", task: "7712032893958146817",
       name: "Decennium Glory Token * 5", item: "Decennium Glory Token", count: 5 },
+  },
+  // The native picture shows it worn on the character's head.
+  "930018": {
+    "7283280817704521476": { campaign: "7717431036258323207", task: "7720599781948541703",
+      name: "Cold Fish", label: "1x Cold Fish (Head Cosmetic)" },
   },
 };
 function matchingGift(r, profile) {

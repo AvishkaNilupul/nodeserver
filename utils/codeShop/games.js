@@ -158,6 +158,14 @@ const GUIDES = {
     goodToKnow: ["- Items with a number of days are temporary. Check each listed duration."],
     deliveryHelp: "Sign in at https://reward.ff.garena.com/en with the account linked to Free Fire. Guest and India accounts cannot redeem here. Check your character and region, redeem each code separately and check your in-game mail.",
   },
+  "930018": {
+    displayName: "Minecraft Bedrock (Non-transferable)", marketGame: "Minecraft", accountWord: "Microsoft",
+    eligibilityNotice: "NON-TRANSFERABLE. This is a promotional code. Minecraft's terms say it is for the person who earned it and is limited to one per person and Microsoft account. Microsoft may remove redeemed codes or suspend accounts if it suspects abuse. Requires Minecraft Bedrock Edition, a Microsoft account and internet access. Region restrictions may apply.",
+    howTo: ["1. Open minecraft.net/redeem and sign in with your Microsoft account.",
+      "2. Enter the code and follow the prompts to claim the item."],
+    goodToKnow: ["- The game is sold separately. Java Edition alone does not qualify."],
+    deliveryHelp: "Non-transferable promotional code, one per person and Microsoft account. Microsoft may remove redeemed codes or suspend accounts if it suspects abuse. Requires Minecraft Bedrock Edition. Sign in at https://www.minecraft.net/redeem to redeem it.",
+  },
   "12": {
     owCodes: true,
     displayName: "Overwatch 2",
