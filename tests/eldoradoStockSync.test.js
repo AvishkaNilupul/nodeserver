@@ -285,3 +285,95 @@ test("policy catch-up is limited to two offers and stops on a rate limit", async
   await sync();
   assert.equal(updates.mock.callCount(), 4);
 });
+
+// --- the last one sold ------------------------------------------------------
+// A sale took the only account of a set and the offer stayed on sale
+// for 15 minutes, until the next stock sync.
+function soldRow(t, id, quantity, real, extra = {}) {
+  add(id, "Active", quantity, real);
+  const r = Object.assign(row(id), extra);
+  const marks = [];
+  t.mock.method(MarketplaceListing, "findOne", async (q) => {
+    assert.equal(q.status, "active");
+    assert.equal(q.bulkOfferId, null);
+    return q.externalId === id ? r : null;
+  });
+  t.mock.method(MarketplaceListing, "updateOne", async (q, patch) => {
+    assert.deepEqual(q, { _id: "row-" + id, status: "active" });
+    marks.push(patch.$set);
+  });
+  return marks;
+}
+
+test("delivering the last account takes the offer off sale in the same tick", async (t) => {
+  setOrder("last1");
+  offers.x = { id: "x", offerState: "Active", quantity: 1 };
+  candidates = [{ accountId: "a1", login: "login-a1" }];
+  mp.eldoradoSendOrderMessage = async () => {};
+  mp.eldoradoMarkDelivered = async () => { calls.push("delivered"); candidates = []; };
+  const marks = [];
+  t.mock.method(MarketplaceListing, "updateOne", async (q, patch) => void marks.push(patch.$set));
+  const r = await f.deliverPaidOrders();
+  assert.equal(r.results[0].delivered, 1);
+  assert.deepEqual(calls, ["delivered", "read x", "pause x"]);
+  assert.deepEqual(marks, [{ autoPaused: true, lastError: "paused: no claimable stock" }]);
+});
+
+test("two orders for one offer are both delivered before it is paused, once", async (t) => {
+  setOrder("two1");
+  offers.x = { id: "x", offerState: "Active", quantity: 2 };
+  mp.eldoradoPaidOrders = async () => ["two1", "two2"].map((id) => ({ id, offerId: "x", sellerId: "s", purchaseQuantity: 1, talkJsConversationId: "chat" }));
+  mp.eldoradoSendOrderMessage = async () => {};
+  mp.eldoradoMarkDelivered = async (id) => { calls.push("delivered " + id); candidates = candidates.slice(1); };
+  t.mock.method(MarketplaceListing, "updateOne", async () => {});
+  await f.deliverPaidOrders();
+  assert.deepEqual(calls, ["delivered two1", "delivered two2", "read x", "pause x"]);
+});
+
+test("after a sale the quantity is only ever lowered", async (t) => {
+  const marks = soldRow(t, "less", 5, 3);
+  await f.lowerSoldStock("less");
+  assert.deepEqual(calls, ["read less", "quantity less 3"]);
+  calls = [];
+  stock.less = 9;
+  assert.equal(await f.lowerSoldStock("less"), null);
+  assert.deepEqual(calls, ["read less"]);
+  assert.deepEqual(marks, []);
+});
+
+test("an offer already paused, closed or unknown is left alone", async (t) => {
+  soldRow(t, "p", 1, 0);
+  for (const state of ["Paused", "Closed"]) {
+    offers.p.offerState = state;
+    assert.equal(await f.lowerSoldStock("p"), null);
+  }
+  assert.equal(await f.lowerSoldStock("not-ours"), null);
+  assert.deepEqual(calls, ["read p", "read p"]);
+});
+
+test("a stock count that failed never pauses an offer", async (t) => {
+  soldRow(t, "c", 1, null);
+  assert.equal(await f.lowerSoldStock("c"), null);
+  const shop = require("../routes/shopRoutes");
+  t.mock.method(shop, "availableAccountsForSet", async () => { throw new Error("database down"); });
+  t.mock.method(console, "error", () => {});
+  Object.assign(row("c"), { accountOffer: null, autoClaimSet: true, set: "s1" });
+  assert.equal(await f.lowerSoldStock("c"), null);
+  assert.deepEqual(calls, []);
+});
+
+test("a no-claim offer is counted from the no-claim shelf", async (t) => {
+  const marks = soldRow(t, "n", 1, 7, { noclaimStock: true, autoClaimSet: true });
+  t.mock.method(require("../utils/noclaimStock"), "stockForListing", async () => 0);
+  await f.lowerSoldStock("n");
+  assert.deepEqual(calls, ["read n", "pause n"]);
+  assert.equal(marks.length, 1);
+});
+
+test("a pause that failed is not recorded, and the delivery still counts", async (t) => {
+  const marks = soldRow(t, "e", 1, 0);
+  t.mock.method(console, "error", () => {});
+  fail["pause e"] = err(500);
+  assert.equal(await f.lowerSoldStock("e"), null);
+  assert.deepEqual(marks, []);
+});
