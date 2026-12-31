@@ -780,6 +780,7 @@ async function publishClaimAtSale(
     r = await mp.eldoradoPublish({
       title,
       description,
+      purchaseKind: "drops",
       priceUsd,
       quantity,
       minQuantity: minOf(el.minQuantity),
@@ -857,7 +858,7 @@ async function publishClaimAtSale(
       externalId: String(externalId || ""),
       url: r.url || "",
       title,
-      description,
+      description: name === "eldorado" ? r.description ?? description : description,
       price,
       status: "active",
       qtyTarget: quantity,

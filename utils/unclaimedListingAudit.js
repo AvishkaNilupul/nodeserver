@@ -1200,7 +1200,10 @@ async function applyRebundle(listing, { dryRun = true } = {}) {
   } else if (listing.marketplace === "ggsel") {
     await mp.ggselUpdateOffer(listing.externalId, { title: plan.title, description: plan.description });
   } else if (listing.marketplace === "eldorado") {
-    await mp.eldoradoUpdateOffer(listing.externalId, { title: plan.title, description: plan.description });
+    const updated = await mp.eldoradoUpdateOffer(listing.externalId, {
+      title: plan.title, description: plan.description, purchaseKind: "drops",
+    });
+    plan.description = updated?.description ?? plan.description;
   }
   await MarketplaceListing.updateOne(
     { _id: listing._id },

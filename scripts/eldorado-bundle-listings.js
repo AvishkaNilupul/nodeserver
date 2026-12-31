@@ -209,7 +209,7 @@ async function main() {
         externalId: pub.externalId,
         url: pub.url || "",
         title: r.title,
-        description,
+        description: pub.description ?? description,
         price: r.price,
         status: "active",
         origin: "manual",

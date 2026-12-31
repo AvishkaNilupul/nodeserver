@@ -18,6 +18,8 @@ const { withG2gSessionLock } = require("./g2gSessionLock");
 const { encrypt, decrypt } = require("./secretBox");
 const { gameflipGone } = require("./gameflipGone");
 
+const { withPurchaseTerms } = require("./eldoradoPurchaseTerms");
+
 // Which credential fields each marketplace needs.
 const FIELDS = {
   gameflip: ["apiKey", "apiSecret"],
@@ -6179,6 +6181,7 @@ async function eldoradoPublish({
   game,
   title,
   description,
+  purchaseKind,
   priceUsd,
   quantity = 1,
   minQuantity = 1,
@@ -6192,6 +6195,7 @@ async function eldoradoPublish({
   if (!coverImagePath) {
     throw new Error("Eldorado: a cover image is required (the API rejects offers without one)");
   }
+  const buyerText = withPurchaseTerms({ title, description, kind: purchaseKind });
   const env = await eldoradoResolveGame(game);
   const mainOfferImage = await eldoradoUploadImage(coverImagePath);
   const offerImages = [];
@@ -6204,7 +6208,7 @@ async function eldoradoPublish({
   }
   const details = {
     offerTitle: String(title).slice(0, 160),
-    description: String(description || "").slice(0, 2000),
+    description: buyerText,
     tradeEnvironmentValues: [{ id: env.id, name: env.name, value: env.value }],
     offerAttributeIdValues: [],
     attributes: [],
@@ -6237,6 +6241,7 @@ async function eldoradoPublish({
   return {
     // `externalId` is the name every other connector returns and the shared
     // publish route reads; `id` is kept for callers that already use it.
+    description: buyerText,
     externalId: id,
     id,
     url: eldoradoOfferUrl(id ? { id } : null),
@@ -6286,6 +6291,20 @@ async function eldoradoOffer(offerId) {
 async function eldoradoUpdateOffer(offerId, patch = {}) {
   const cur = await eldoradoOffer(offerId);
   if (!cur) throw new Error("Eldorado: offer " + offerId + " not found");
+  // The background copy pass starts from a list page. Never replay that
+  // snapshot over a sale, a stock change or a newer seller edit.
+  if (patch.expectedOffer) {
+    const expected = patch.expectedOffer;
+    if (cur.pricePerUnit?.currency !== "USD" || !(cur.pricePerUnit.amount > 0) ||
+        cur.tradeEnvironmentValues?.length !== 1 || !cur.tradeEnvironmentValues[0]?.id) {
+      throw new Error("Eldorado: unexpected listing price or game for policy update");
+    }
+    const same = ["id", "category", "gameId", "offerState", "offerTitle", "description", "quantity"]
+      .every(key => cur[key] === expected[key]);
+    if (!same || String(cur.gameId) !== ELD_GAME_ID || cur.category !== ELD_CATEGORY) {
+      throw new Error("Eldorado: listing changed during policy update");
+    }
+  }
   const env =
     patch.game != null
       ? await eldoradoResolveGame(patch.game)
@@ -6294,13 +6313,27 @@ async function eldoradoUpdateOffer(offerId, patch = {}) {
           name: ((cur.tradeEnvironmentValues || [])[0] || {}).name || "Game",
           value: ((cur.tradeEnvironmentValues || [])[0] || {}).value || "Other",
         };
+  const title = String(patch.title ?? cur.offerTitle ?? "").slice(0, 160);
+  // A sold-out offer cannot be edited at zero. Apply the terms when an
+  // existing restock operation reopens it. Leave ordinary price/stock edits alone.
+  const reopening = cur.offerState === "Closed" && Number(patch.quantity) > 0;
+  const quantity =
+    patch.quantity != null ? Math.max(1, parseInt(patch.quantity, 10) || 1) : cur.quantity;
+  // Eldorado refuses the whole edit when one of the offer's own discount tiers
+  // is above the new quantity (eldDiscountRefusal), so a sold-out offer that
+  // got a few accounts back stayed Closed. A tier nobody can reach is dropped,
+  // as eldSetQuantityVia does. Tiers the caller passes are sent as they are.
+  const keptTiers =
+    patch.quantity != null
+      ? (cur.volumeDiscounts || []).filter(
+          (t) => t && Number(t.quantity) > 1 && Number(t.quantity) <= quantity,
+        )
+      : cur.volumeDiscounts || [];
   const details = {
-    offerTitle: String(
-      patch.title != null ? patch.title : cur.offerTitle || "",
-    ).slice(0, 160),
-    description: String(
-      patch.description != null ? patch.description : cur.description || "",
-    ).slice(0, 2000),
+    offerTitle: title,
+    description: patch.description != null || reopening
+      ? withPurchaseTerms({ title, description: patch.description ?? cur.description, kind: patch.purchaseKind })
+      : cur.description || "",
     tradeEnvironmentValues: [{ id: env.id, name: env.name, value: env.value }],
     offerAttributeIdValues: cur.offerAttributeIdValues || [],
     attributes: cur.attributes || [],
@@ -6314,12 +6347,9 @@ async function eldoradoUpdateOffer(offerId, patch = {}) {
             : (cur.pricePerUnit && cur.pricePerUnit.amount) || ELD_MIN_PRICE,
         currency: "USD",
       },
-      quantity:
-        patch.quantity != null
-          ? Math.max(1, parseInt(patch.quantity, 10) || 1)
-          : cur.quantity,
+      quantity,
       minQuantity: patch.minQuantity != null ? patch.minQuantity : cur.minQuantity || 1,
-      volumeDiscounts: patch.volumeDiscounts || cur.volumeDiscounts || [],
+      volumeDiscounts: patch.volumeDiscounts || keptTiers,
     },
     mainOfferImage: patch.mainOfferImage || cur.mainOfferImage,
     offerImages: patch.offerImages || cur.offerImages || [],

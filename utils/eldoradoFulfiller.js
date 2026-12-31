@@ -26,6 +26,7 @@ const {
 } = require("./dropReservation");
 const { getAutoFarm, getAccountListingSettings } = require("./settings");
 const mp = require("./marketplaces");
+const { needsPurchaseTerms, withPurchaseTerms } = require("./eldoradoPurchaseTerms");
 const UnclaimedAccount = require("../models/UnclaimedAccount");
 const farmService = require("./eldoradoFarmService");
 const { packSizeOf, accountsForUnits, packsFor, packMismatch } = require("./bulkPacks/packMath");
@@ -551,6 +552,9 @@ async function deliverOrder(order, { dryRun, unitGapMs }) {
     // Same for a Steam account offer (utils/steamSales.js, docs/STEAM-SALES.md).
     if (await require("./steamSales").isSteamOffer(offerId).catch(() => false)) {
       return { orderId, skipped: "Steam account offer, delivered by Eldorado itself" };
+    }
+    if (offerId && await require("../models/NexonListing").exists({ externalId: offerId })) {
+      return { orderId, skipped: "Nexon account offer, delivered by Eldorado itself" };
     }
     if (await require('../models/LeagueListing').exists({externalId: String(offerId)})) {
       return { orderId, skipped: 'League account offer, delivered by Eldorado itself' };
@@ -1511,7 +1515,8 @@ async function syncBundleStock({ dryRun = false, readGapMs = STOCK_READ_GAP_MS }
         changes.push({ title: row.title, action: "reopen (sold out, " + real + " back in stock)" });
         if (!dryRun) {
           try {
-            await mp.eldoradoUpdateOffer(row.externalId, { quantity: real });
+            const updated = await mp.eldoradoUpdateOffer(row.externalId, { quantity: real });
+            if (updated?.description) row.description = updated.description;
             await mp.eldoradoRelist(row.externalId);
             row.autoPaused = false;
             row.lastError = "";
@@ -1571,6 +1576,33 @@ async function syncBundleStock({ dryRun = false, readGapMs = STOCK_READ_GAP_MS }
         await mp
           .eldoradoSetQuantity(row.externalId, real)
           .catch((e) => failed("quantity of", row, e));
+      }
+    }
+  }
+  // The same list catches items created in the seller dashboard and stock
+  // that returned via the quantity-only endpoint. No extra reads in the
+  // steady state. Give order delivery, stock and rate-limit recovery priority.
+  if (!dryRun && !stockSync.limited && !stockSync.next && reads + 4 <= STOCK_READS_PER_PASS) {
+    let attempts = 0;
+    for (const o of listed.values()) {
+      if (!needsPurchaseTerms(o)) continue;
+      if (attempts >= 2) break;
+      try {
+        const description = withPurchaseTerms({ title: o.offerTitle, description: o.description });
+        if (readGapMs > 0) await keepAliveSleep(readGapMs);
+        attempts++;
+        const after = await mp.eldoradoUpdateOffer(o.id, { description, expectedOffer: o });
+        if (after?.description !== description || after.offerState !== o.offerState) {
+          throw new Error("listing description or sale state did not verify");
+        }
+        await MarketplaceListing.updateOne(
+          { marketplace: "eldorado", externalId: o.id, title: o.offerTitle, description: o.description },
+          { $set: { description } },
+        );
+        changes.push({ title: o.offerTitle, action: "added purchase terms" });
+      } catch (e) {
+        failed("purchase terms for", { externalId: o.id }, e);
+        if (stockSync.limited) break;
       }
     }
   }
@@ -1831,6 +1863,64 @@ function eldoradoOfflineHold(af) {
 
 const offlineHoldSent = new Set();
 
+// Right after a delivery, take an offer that just sold its last unit off sale.
+//
+// The offers handled here claim their stock at sale time, and nothing told
+// Eldorado the shelf was empty until the next stock sync, up to 15 minutes
+// later. On 2026-12-31 a sale took the only account of its set at 06:33Z
+// and the offer stayed Active at quantity 1 until 06:48Z: anyone could have paid
+// for stock we did not have. A row with its own reserved units is not looked at,
+// because deliverOrder already pushes that row's quantity.
+//
+// It only ever lowers: a pause when nothing is left, a smaller quantity when
+// less is left than Eldorado shows. Resuming and raising stay with the sync,
+// which also repeats this work if a call here fails. A failed stock count is
+// not an empty shelf, and nothing here may fail an order already delivered.
+async function lowerSoldStock(offerId) {
+  const MarketplaceListing = require("../models/MarketplaceListing");
+  try {
+    const row = await MarketplaceListing.findOne({
+      marketplace: "eldorado",
+      externalId: String(offerId || ""),
+      status: "active",
+      bulkOfferId: null,
+      $or: [{ autoClaimSet: true }, { accountOffer: { $ne: null } }, { noclaimStock: true }],
+    });
+    if (!row) return null;
+
+    let real;
+    if (row.noclaimStock) {
+      real = await require("./noclaimStock").stockForListing(row);
+    } else if (row.accountOffer) {
+      real = await require("./suppliedStock").stockFor(row);
+    } else {
+      const set = await require("../models/DropSet").findById(row.set).lean();
+      if (!set) return null;
+      const { availableAccountsForSet } = require("../routes/shopRoutes");
+      real = notListed(await availableAccountsForSet(set), await loginsOnActiveListings()).length;
+    }
+    if (typeof real !== "number" || !Number.isFinite(real)) return null;
+
+    const offer = await mp.eldoradoOffer(row.externalId);
+    if (!offer || offer.offerState !== "Active") return null;
+    if (real > 0) {
+      if (!(Number(offer.quantity) > real)) return null;
+      await mp.eldoradoSetQuantity(row.externalId, real);
+      return { title: row.title, action: offer.quantity + " -> " + real };
+    }
+    await mp.eldoradoDelist(row.externalId);
+    // Same marks as the sync's own pause, so it resumes when stock returns.
+    await MarketplaceListing.updateOne(
+      { _id: row._id, status: "active" },
+      { $set: { autoPaused: true, lastError: "paused: no claimable stock" } },
+    );
+    return { title: row.title, action: "pause (last one sold)" };
+  } catch (e) {
+    console.error("eldorado stock after sale " + offerId + ":", e.message);
+    return null;
+  }
+}
+
 async function deliverPaidOrders() {
   const af = getAutoFarm() || {};
   if (!af.eldoradoAutoDeliver) return { skipped: "eldoradoAutoDeliver off" };
@@ -1872,6 +1962,7 @@ async function deliverPaidOrders() {
   }
 
   const results = [];
+  const soldOffers = new Set();
   for (const order of orders) {
     try {
       // PER-OFFER OFFLINE HOLD. Post the canned "away" reply once and leave the
@@ -1952,6 +2043,7 @@ async function deliverPaidOrders() {
           "eldorado delivered " + r.orderId + ":",
           r.delivered + " account(s)",
         );
+      if (r.delivered && order.offerId) soldOffers.add(String(order.offerId));
     } catch (e) {
       const orderId = String(order.id || "");
       if (waitingForChat(order, e)) {
@@ -1986,6 +2078,11 @@ async function deliverPaidOrders() {
       }
       results.push({ orderId, error: e.message });
     }
+  }
+  // After every order of this tick, so a paid buyer is always served first.
+  for (const offerId of soldOffers) {
+    const change = await lowerSoldStock(offerId);
+    if (change) console.log("eldorado stock after sale: " + change.action + " — " + change.title);
   }
   return { orders: orders.length, results };
 }
@@ -2458,6 +2555,7 @@ module.exports = {
   deliverOrder,
   deliverPaidOrders,
   syncBundleStock,
+  lowerSoldStock,
   renewExpiringOffers,
   renewOffer,
   reportKeepAlive,

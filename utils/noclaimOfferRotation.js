@@ -350,10 +350,14 @@ function tarkovStockPatch(live, quantity) {
   if (!Number.isSafeInteger(quantity) || quantity < 1 || quantity < Number(live.minQuantity || 1)) {
     throw new Error("the new Tarkov bundle has no advertisable stock");
   }
-  const volumeDiscounts = (live.volumeDiscounts || []).filter(
+  return { quantity, volumeDiscounts: tiersUpTo(live, quantity) };
+}
+
+// The offer's own quantity-discount tiers that `quantity` can still reach.
+function tiersUpTo(live, quantity) {
+  return (live.volumeDiscounts || []).filter(
     (tier) => tier && Number(tier.quantity) > 1 && Number(tier.quantity) <= quantity,
   );
-  return { quantity, volumeDiscounts };
 }
 
 function verifyTarkovStock(before, after, quantity) {
@@ -465,6 +469,7 @@ async function rotateRow(d, row, ctx) {
   const updated = await d.mp.eldoradoUpdateOffer(ext, {
     title: ctx.title,
     description: ctx.description,
+    purchaseKind: "drops",
     mainOfferImage: ctx.image,
     offerImages: [],
     ...stockPatch,
@@ -488,7 +493,7 @@ async function rotateRow(d, row, ctx) {
         set: ctx.set._id,
         requiredDrops: d.ncs.requiredDropsForSet(ctx.set),
         title: ctx.title,
-        description: ctx.description,
+        description: updated.description ?? ctx.description,
         lastError: "",
         note:
           "no-claim auto-delivery: an account is claimed when an order lands — rotated " +
@@ -522,7 +527,11 @@ async function rotateRow(d, row, ctx) {
         const adjusted = await d.mp.eldoradoUpdateOffer(ext, tarkovStockPatch(updated, stock));
         verifyTarkovStock(updated, adjusted, stock);
       }
-    } else if (closed) await d.mp.eldoradoUpdateOffer(ext, { quantity: stock });
+    } else if (closed) {
+      // The text edit above went in at quantity 1, which no tier survives: put
+      // back the ones the real stock reaches.
+      await d.mp.eldoradoUpdateOffer(ext, { quantity: stock, volumeDiscounts: tiersUpTo(live, stock) });
+    }
     await d.mp.eldoradoRelist(ext);
     await d.MarketplaceListing.updateOne(
       { _id: row._id, set: ctx.set._id },
@@ -704,11 +713,14 @@ async function rotationPass(opts = {}) {
         const target = await targetSet(d, pick.items, { game, price: set.price, fromSet: set, now });
         const text = await d.text(target.set, { tarkov });
         if (!str(text && text.title).trim()) throw new Error("no title for the new bundle");
+        const description = paused.some(r => !packs.has(String(r._id)))
+          ? require("./eldoradoPurchaseTerms").withPurchaseTerms({ ...text, kind: "drops" })
+          : text.description || "";
         if (tarkov) await checkTarkovTitle(d, text.title, group[0].externalId);
         cover = await d.buildCover(target.set);
         if (!cover) throw new Error("cover image not built");
         const image = await d.mp.eldoradoUploadImage(cover);
-        ctx = { set: target.set, created: target.created, title: text.title, description: text.description || "", image, now, tarkov };
+        ctx = { set: target.set, created: target.created, title: text.title, description, image, now, tarkov };
       } catch (e) {
         out.errors.push({ set: setId, label, error: e.message });
         continue;

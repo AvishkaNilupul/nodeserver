@@ -310,6 +310,7 @@ async function applyText(d, row, live, ctx) {
     updated = await d.mp.eldoradoUpdateOffer(ext, {
       title: ctx.title,
       description: ctx.description,
+      purchaseKind: "drops",
       mainOfferImage: ctx.image,
       offerImages: [],
     });
@@ -332,7 +333,7 @@ async function applyText(d, row, live, ctx) {
     {
       $set: {
         title: ctx.title,
-        description: ctx.description,
+        description: updated.description ?? ctx.description,
         note: ctx.note,
         rebundledAt: new Date(ctx.now),
       },
@@ -359,16 +360,21 @@ async function applyText(d, row, live, ctx) {
 
 // Title, description and uploaded cover for a set. Throws; the caller decides
 // what a failure means.
-async function listingCopy(d, set, tarkov, externalId) {
+async function listingCopy(d, set, tarkov, externalId, hasSingles) {
   const text = await d.text(set, { tarkov });
   if (!str(text && text.title).trim()) throw new Error("no title for the bundle");
+  // A failed size check must leave every row on its original set. Packs
+  // produce their own bounded text using the pack size and counted overflow.
+  const description = hasSingles
+    ? require("./eldoradoPurchaseTerms").withPurchaseTerms({ ...text, kind: "drops" })
+    : text.description || "";
   if (tarkov) await rot.checkTarkovTitle(d, text.title, externalId);
   let cover = "";
   try {
     cover = await d.buildCover(set);
     if (!cover) throw new Error("cover image not built");
     const image = await d.mp.eldoradoUploadImage(cover);
-    return { title: text.title, description: text.description || "", image };
+    return { title: text.title, description, image };
   } finally {
     if (cover) d.unlink(cover);
   }
@@ -539,7 +545,7 @@ async function growPass(opts = {}) {
         setsDone++;
         let copy;
         try {
-          copy = await listingCopy(d, set, tarkov, group[0].externalId);
+          copy = await listingCopy(d, set, tarkov, group[0].externalId, readable.some(r => !isPack(r)));
         } catch (e) {
           out.errors.push({ set: setId, label, error: e.message });
           continue;
@@ -656,7 +662,7 @@ async function growPass(opts = {}) {
             "Made " + new Date(now).toISOString().slice(0, 10) + " by the no-claim offer grow: the accounts behind set " +
             String(set._id) + " (" + bundleLabel(set.items) + ") now also hold " + addedLabel(pick.added) + ".",
         });
-        const copy = await listingCopy(d, target.set, tarkov, group[0].externalId);
+        const copy = await listingCopy(d, target.set, tarkov, group[0].externalId, group.some(r => !isPack(r)));
         if (tarkov) live.set(str(group[0].externalId), await capTarkovStock(d, group[0], target.set));
         ctx = { ...copy, set: target.set, created: target.created, now, note: baseNote(set._id, target.set._id, now) };
       } catch (e) {

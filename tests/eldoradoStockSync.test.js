@@ -219,3 +219,161 @@ test("a delivery refused with 429 pages only when it keeps happening", async () 
 test("a set order with no account left to hand over pages", () => {
   assert.equal(f.alertsOperator("only 0 of 1 accounts still held the full set UNCLAIMED at delivery time"), true);
 });
+
+test("policy retry waits for real stock, preserves pauses and never edits a closed or invalid tier offer", async (t) => {
+  function item(id, state, quantity, tiers = []) {
+    add(id, state, quantity, quantity);
+    Object.assign(offers[id], {
+      gameId: "235", category: "CustomItem", offerTitle: "Rust Twitch Drops",
+      description: "One Twitch account", volumeDiscounts: tiers,
+    });
+  }
+  item("sold", "Closed", 0);
+  item("discount", "Paused", 4, [{ quantity: 5, percentage: 10 }]);
+  item("new", "Active", 4);
+  item("held", "Paused", 1);
+  item("other", "Active", 1);
+  offers.other.category = "Account";
+  const mirror = [];
+  t.mock.method(MarketplaceListing, "updateOne", async (filter, patch) => {
+    assert.equal(filter.marketplace, "eldorado");
+    assert.equal(filter.description, "One Twitch account");
+    assert.deepEqual(Object.keys(patch.$set), ["description"]);
+    mirror.push(filter.externalId);
+  });
+  t.mock.method(mp, "eldoradoUpdateOffer", async (id, patch) => {
+    assert.deepEqual(Object.keys(patch).sort(), ["description", "expectedOffer"]);
+    assert.deepEqual(patch.expectedOffer, offers[id]);
+    assert.match(patch.description, /^BEFORE BUYING & REFUND POLICY/);
+    offers[id].description = patch.description;
+    return offers[id];
+  });
+  await sync({ dryRun: true });
+  assert.deepEqual(mirror, []);
+  await sync();
+  assert.deepEqual(mirror, ["new", "held"]);
+  assert.equal(offers.held.offerState, "Paused");
+  assert.equal(offers.sold.quantity, 0);
+  await sync();
+  assert.equal(mirror.length, 2);
+  offers.sold.offerState = "Active";
+  offers.sold.quantity = stock.sold = 1;
+  offers.discount.quantity = stock.discount = 5;
+  await sync();
+  assert.deepEqual(mirror, ["new", "held", "sold", "discount"]);
+  assert.deepEqual(calls, []);
+});
+
+test("policy catch-up is limited to two offers and stops on a rate limit", async t => {
+  for (const id of ["x", "y", "z"]) {
+    add(id, "Active", 2, 2);
+    Object.assign(offers[id], {
+      gameId: "235", category: "CustomItem", offerTitle: "Game Twitch Drops", description: "Twitch inventory",
+    });
+  }
+  t.mock.method(MarketplaceListing, "updateOne", async () => {});
+  const updates = t.mock.method(mp, "eldoradoUpdateOffer", async (id, patch) => {
+    offers[id].description = patch.description;
+    return offers[id];
+  });
+  updates.mock.mockImplementationOnce(async () => { throw err(429); });
+  await sync();
+  assert.equal(updates.mock.callCount(), 1);
+  assert.equal(f.stockSync.limited, true);
+  await sync();
+  assert.equal(updates.mock.callCount(), 3);
+  await sync();
+  assert.equal(updates.mock.callCount(), 4);
+});
+
+// --- the last one sold ------------------------------------------------------
+// A sale took the only account of a set and the offer stayed on sale
+// for 15 minutes, until the next stock sync.
+function soldRow(t, id, quantity, real, extra = {}) {
+  add(id, "Active", quantity, real);
+  const r = Object.assign(row(id), extra);
+  const marks = [];
+  t.mock.method(MarketplaceListing, "findOne", async (q) => {
+    assert.equal(q.status, "active");
+    assert.equal(q.bulkOfferId, null);
+    return q.externalId === id ? r : null;
+  });
+  t.mock.method(MarketplaceListing, "updateOne", async (q, patch) => {
+    assert.deepEqual(q, { _id: "row-" + id, status: "active" });
+    marks.push(patch.$set);
+  });
+  return marks;
+}
+
+test("delivering the last account takes the offer off sale in the same tick", async (t) => {
+  setOrder("last1");
+  offers.x = { id: "x", offerState: "Active", quantity: 1 };
+  candidates = [{ accountId: "a1", login: "login-a1" }];
+  mp.eldoradoSendOrderMessage = async () => {};
+  mp.eldoradoMarkDelivered = async () => { calls.push("delivered"); candidates = []; };
+  const marks = [];
+  t.mock.method(MarketplaceListing, "updateOne", async (q, patch) => void marks.push(patch.$set));
+  const r = await f.deliverPaidOrders();
+  assert.equal(r.results[0].delivered, 1);
+  assert.deepEqual(calls, ["delivered", "read x", "pause x"]);
+  assert.deepEqual(marks, [{ autoPaused: true, lastError: "paused: no claimable stock" }]);
+});
+
+test("two orders for one offer are both delivered before it is paused, once", async (t) => {
+  setOrder("two1");
+  offers.x = { id: "x", offerState: "Active", quantity: 2 };
+  mp.eldoradoPaidOrders = async () => ["two1", "two2"].map((id) => ({ id, offerId: "x", sellerId: "s", purchaseQuantity: 1, talkJsConversationId: "chat" }));
+  mp.eldoradoSendOrderMessage = async () => {};
+  mp.eldoradoMarkDelivered = async (id) => { calls.push("delivered " + id); candidates = candidates.slice(1); };
+  t.mock.method(MarketplaceListing, "updateOne", async () => {});
+  await f.deliverPaidOrders();
+  assert.deepEqual(calls, ["delivered two1", "delivered two2", "read x", "pause x"]);
+});
+
+test("after a sale the quantity is only ever lowered", async (t) => {
+  const marks = soldRow(t, "less", 5, 3);
+  await f.lowerSoldStock("less");
+  assert.deepEqual(calls, ["read less", "quantity less 3"]);
+  calls = [];
+  stock.less = 9;
+  assert.equal(await f.lowerSoldStock("less"), null);
+  assert.deepEqual(calls, ["read less"]);
+  assert.deepEqual(marks, []);
+});
+
+test("an offer already paused, closed or unknown is left alone", async (t) => {
+  soldRow(t, "p", 1, 0);
+  for (const state of ["Paused", "Closed"]) {
+    offers.p.offerState = state;
+    assert.equal(await f.lowerSoldStock("p"), null);
+  }
+  assert.equal(await f.lowerSoldStock("not-ours"), null);
+  assert.deepEqual(calls, ["read p", "read p"]);
+});
+
+test("a stock count that failed never pauses an offer", async (t) => {
+  soldRow(t, "c", 1, null);
+  assert.equal(await f.lowerSoldStock("c"), null);
+  const shop = require("../routes/shopRoutes");
+  t.mock.method(shop, "availableAccountsForSet", async () => { throw new Error("database down"); });
+  t.mock.method(console, "error", () => {});
+  Object.assign(row("c"), { accountOffer: null, autoClaimSet: true, set: "s1" });
+  assert.equal(await f.lowerSoldStock("c"), null);
+  assert.deepEqual(calls, []);
+});
+
+test("a no-claim offer is counted from the no-claim shelf", async (t) => {
+  const marks = soldRow(t, "n", 1, 7, { noclaimStock: true, autoClaimSet: true });
+  t.mock.method(require("../utils/noclaimStock"), "stockForListing", async () => 0);
+  await f.lowerSoldStock("n");
+  assert.deepEqual(calls, ["read n", "pause n"]);
+  assert.equal(marks.length, 1);
+});
+
+test("a pause that failed is not recorded, and the delivery still counts", async (t) => {
+  const marks = soldRow(t, "e", 1, 0);
+  t.mock.method(console, "error", () => {});
+  fail["pause e"] = err(500);
+  assert.equal(await f.lowerSoldStock("e"), null);
+  assert.deepEqual(marks, []);
+});

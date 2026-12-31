@@ -511,7 +511,9 @@ function realDeps() {
 
 async function bundleText(d, set, game, action = {}) {
   if (d.settings?.getAutoFarm?.()?.g2gTitleV2 === true) {
-    return require("./g2gOfferText").offerText(game, set.items, d.ual?.());
+    // Only bundles sold from the archive are written here (homes bring their
+    // own text), and those accounts are claimed already.
+    return require("./g2gOfferText").offerText(game, set.items, d.ual?.(), undefined, { claimed: true });
   }
   if (action.title && action.description) return { title: action.title, description: action.description };
   return d.text(set, game);
