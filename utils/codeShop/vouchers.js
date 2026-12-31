@@ -58,4 +58,21 @@ function findVoucher(...values) {
 
 const isVoucher = (...values) => findVoucher(...values) !== null;
 
-module.exports = { VOUCHER_PATTERNS, findVoucher, isVoucher };
+// A raffle can name its prize only by its event ("Christmas special reward")
+// while the picture is the credit's own logo: ".../Npay.png" was 5,000 Naver
+// Pay points, listed as a code for the game "music" (2026-12-31). Only the
+// file's own name is read, never the host or the folders of the address.
+const VOUCHER_FILE = /^(?:n[\s_-]*pay|naver[\s_-]*pay|nexon[\s_-]*cash|네이버[\s_-]*페이|넥슨[\s_-]*캐시)(?![a-z])/i;
+
+function isVoucherImage(url) {
+  const file = text(url).split(/[?#]/)[0].split("/").pop();
+  let name = file;
+  try {
+    name = decodeURIComponent(file);
+  } catch {
+    /* not an encoded name: read it as it is */
+  }
+  return VOUCHER_FILE.test(name.normalize("NFC"));
+}
+
+module.exports = { VOUCHER_PATTERNS, findVoucher, isVoucher, isVoucherImage };

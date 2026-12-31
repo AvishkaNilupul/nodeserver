@@ -37,7 +37,7 @@ const { guideFor } = require("./games");
 const { DEFAULTS, marketsForGame } = require("./config");
 const { createLabeler, cleanLabel } = require("./labels");
 const { startingPriceUsd } = require("./startingPrice");
-const { isVoucher } = require("./vouchers");
+const { isVoucher, isVoucherImage } = require("./vouchers");
 const { paced } = require("../breathe");
 
 const HOUR_MS = 60 * 60 * 1000;
@@ -496,7 +496,7 @@ function createPlanner(deps = {}) {
     for (const r of rows || []) {
       const key = text(r.groupKey);
       if (!key) continue;
-      if (namesVoucher(r)) {
+      if (namesVoucher(r) || isVoucherImage(r.image)) {
         vouchers += 1;
         continue;
       }

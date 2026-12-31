@@ -32,6 +32,10 @@ const HOUR_MS = 60 * MINUTE_MS;
 const FIRST_TICK_MS = 90 * 1000;
 const TICK_MS = 5 * MINUTE_MS;
 const ADOPTABLE_EVERY_MS = 30 * MINUTE_MS;
+// Eldorado's refusal for asking too fast, as publish.js stores it: raw from the
+// steps before the create, or worded by the create itself. Nothing beside it.
+const RATE_LIMITED_RE = /^eldorado: (?:Request failed with status code 429|[^;]*\(HTTP 429\)[^;]*)$/;
+const RATE_LIMIT_RETRY_MS = 30 * MINUTE_MS;
 const DEFAULT_SCAN_HOURS = 12;
 const ERROR_MAX = 300;
 
@@ -382,7 +386,23 @@ function createService(overrides = {}) {
   // At most ONE product goes up on PlayerAuctions per run: it throttles writes
   // (about 25 s apart) and nothing spaces them centrally (06 plan, C5); the
   // rest wait for the next tick, five minutes on.
+  // The one exception is a rate limit: Eldorado refused the request (429), so
+  // nothing was made, and waiting is the whole cure. Three offers with stock sat
+  // unpublished for up to two weeks on one (2026-12-31). One such product is
+  // tried per run, RATE_LIMIT_RETRY_MS after its last attempt.
   const autoFailed = new Set();
+  const rateRetryAt = new Map();
+
+  function rateLimitedOnly(lastError) {
+    return RATE_LIMITED_RE.test(text(lastError).trim());
+  }
+
+  function rateRetryDue(p) {
+    const stored = toMs(p.publish && p.publish.lastAttemptAt);
+    const tried = rateRetryAt.get(text(p._id));
+    const last = Math.max(stored === null ? 0 : stored, tried === undefined ? 0 : tried);
+    return now() - last >= RATE_LIMIT_RETRY_MS;
+  }
 
   async function publishPending() {
     const { ALLOWED_MARKETS } = require("./publish");
@@ -399,12 +419,14 @@ function createService(overrides = {}) {
     for (const p of products) {
       if (text(p.origin) === "adopted") continue;
       if (p.groupKeys?.some(k => /:arena-/.test(k)) && !cfg.sources?.alienware) continue;
-      if (text(p.publish && p.publish.lastError).trim()) continue;
+      const lastError = text(p.publish && p.publish.lastError).trim();
+      const limited = rateLimitedOnly(lastError);
+      if (lastError && !(limited && rateRetryDue(p))) continue;
       if (autoFailed.has(text(p._id))) continue;
       const markets = [...new Set((Array.isArray(p.markets) ? p.markets : []).map(text))].filter(
         (m) => ALLOWED_MARKETS.includes(m) && enabled[m] === true,
       );
-      if (markets.length) due.push({ p, markets });
+      if (markets.length) due.push({ p, markets, limited });
     }
     if (!due.length) return out;
 
@@ -415,7 +437,8 @@ function createService(overrides = {}) {
     const hadKeys = new Set((had || []).map((r) => text(r.accountOffer) + "|" + text(r.marketplace)));
 
     let paThisRun = false;
-    for (const { p, markets } of due) {
+    let limitedThisRun = false;
+    for (const { p, markets, limited } of due) {
       const name = text(p.name) || text(p._id);
       let attempting = false;
       try {
@@ -424,6 +447,11 @@ function createService(overrides = {}) {
         if (missing.includes("playerauctions") && paThisRun) continue;
         const shelf = Number(await deps.stock().shelfFor(p.offer)) || 0;
         if (shelf < 1) continue;
+        if (limited) {
+          if (limitedThisRun) continue;
+          limitedThisRun = true;
+          rateRetryAt.set(text(p._id), now());
+        }
         if (missing.includes("playerauctions")) paThisRun = true;
 
         out.attempted += 1;
@@ -436,7 +464,9 @@ function createService(overrides = {}) {
         out.published += ok;
         if (res.error || results.some((r) => r && r.error)) {
           out.failed += 1;
-          autoFailed.add(text(p._id));
+          const errors = results.filter((r) => r && r.error).map((r) => text(r.market) + ": " + text(r.error));
+          if (!res.error && rateLimitedOnly(errors.join("; "))) rateRetryAt.set(text(p._id), now());
+          else autoFailed.add(text(p._id));
         }
         out.products.push({
           id: text(p._id),

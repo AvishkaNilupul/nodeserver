@@ -52,6 +52,9 @@ const CATEGORY = "CustomItem";
 const PAGE_SIZE = 50;
 const MAX_PAGES = 3;
 const MAX_QUERIES = 3;
+// Eldorado's search answers HTTP 400 ("input too big") above 50 characters
+// (measured 2026-12-31: 50 works, 51 does not).
+const QUERY_MAX = 50;
 const PACE_MS = 1500;
 const TIMEOUT_MS = 20000;
 const TOP_OFFERS = 15;
@@ -85,6 +88,14 @@ function cleanText(v) {
   return typeof v === "string" ? v.trim() : "";
 }
 
+// Search words cut to what the market accepts, at a word when there is one.
+function clipQuery(q) {
+  const s = cleanText(q);
+  if (s.length <= QUERY_MAX) return s;
+  const cut = s.lastIndexOf(" ", QUERY_MAX);
+  return s.slice(0, cut > 0 ? cut : QUERY_MAX).replace(/[\s|+&,(-]+$/, "");
+}
+
 // The owner's pinned queries when there are any; else up to 3:
 // the two longest slot labels (ties keep slot order) and the game's name on
 // its own. The search is already inside Eldorado's "Twitch Drops" category,
@@ -96,7 +107,8 @@ function queriesFor(product, guide) {
   const saved = p.competitors && Array.isArray(p.competitors.queries) ? p.competitors.queries.map(cleanText).filter(Boolean) : [];
   const seen = new Set();
   const out = [];
-  const add = (q) => {
+  const add = (raw) => {
+    const q = clipQuery(raw);
     const key = normalise(q);
     if (!key || seen.has(key)) return;
     seen.add(key);

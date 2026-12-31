@@ -22,6 +22,7 @@
 
 const fsp = require("fs/promises");
 const { checkBuyerText } = require("./textGuard");
+const { isVoucherImage } = require("./vouchers");
 
 const ALLOWED_MARKETS = Object.freeze(["eldorado", "playerauctions"]);
 const ELDORADO_MIN_USD = 0.5;
@@ -243,6 +244,10 @@ function createPublisher(deps = {}) {
         out.push("Giveaway listing needs the source enabled and at least 36 hours of expiry protection");
       if (markets.some(m => m !== "eldorado")) out.push("Giveaway codes are enabled only on Eldorado");
     }
+    // The label may not say so, but the reward's own picture does (vouchers.js).
+    slots.forEach((s, i) => {
+      if (isVoucherImage(s && s.image)) out.push("label " + (i + 1) + " is store credit, not a game reward (its picture is the credit's logo)");
+    });
     if (!str(p.marketGame).trim()) out.push("no marketplace game name");
     return out;
   }
