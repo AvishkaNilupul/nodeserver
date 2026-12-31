@@ -100,7 +100,8 @@ const GUIDES = {
   },
   "930011": {
     displayName: "Rocket League", marketGame: "Rocket League", accountWord: "Rocket League",
-    // Both tiers must fit the title. The description and code lines keep all six items.
+    // The title names all six items (texts.js itemsTitle); titleLabel is for a bundle too long for that.
+    itemLabels: (label) => label.replace(/^Bundle [23] - /, "").split(" + "),
     titleLabel: (label) => label.replace(/^(Bundle [23] - [^+]+) \+ .+$/, "$1 & more"),
     howTo: ["1. Launch Rocket League and open Settings > Extras > Redeem Code.",
       "2. Enter each code exactly as delivered, including dashes, and select OK.",
