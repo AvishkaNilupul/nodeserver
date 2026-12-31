@@ -23,7 +23,12 @@ const PROFILES = Object.freeze({
 // redemption contract. Never put them in that product's group or image lookup.
 const RESERVES = { gameNo: "930009", name: "World of Tanks", host: "wargaming.net", path: "/shop/redeem/", type: 1 };
 const STATE_ID = { gameNo: "930010", name: "OneState", host: "onestate.com", path: "/promocode", type: 1 };
+const TANKY = { gameNo: "930016", name: "World of Tanks", host: "wargaming.net", path: "/shop/redeem/", type: 1 };
+const WINTERLANDS = { gameNo: "930017", name: "Free Fire", host: "reward.ff.garena.com", path: "/en", type: 1 };
 function profileFor(r) {
+  // The third reward of this campaign redeems on the EU site and stays with 930003.
+  if (r?.gameId === "7277642444328522756" && r.campaign === "7712429199717829383" && r.redeemUrl === "https://wargaming.net/shop/redeem/") return TANKY;
+  if (r?.gameId === "7291117239749954306" && r.campaign === "7712753257810758421") return WINTERLANDS;
   if (r?.gameId === "7277642444328522756" && (r.giftId === "7281452504616536580" || r.redeemUrl === "https://wargaming.net/shop/redeem/")) return RESERVES;
   if (r?.gameId === "7278453307944521732" && (r.giftId === "7281554737704521732" || r.name === "$10k State Bucks ID")) return STATE_ID;
   return PROFILES[r?.gameId];
@@ -65,8 +70,12 @@ const GIFTS = {
         "7719445125792992020": "7719445125793008404" } },
     "7281605186088544516": { campaign: "7711974252425251604", task: "7712753052788427541",
       name: "Gold Stash Voucher*2", item: "Gold Stash Voucher", count: 2 },
-    "7281451622952537604": { campaign: "7717941298166467348", task: "7718515875547990805",
-      name: "Gold Stash Voucher*1", item: "Gold Stash Voucher" },
+    "7281451622952537604": { name: "Gold Stash Voucher*1", item: "Gold Stash Voucher",
+      tasks: { "7717941298166467348": "7718515875547990805", "7719476592367487796": "7719511271716637461",
+        "7721962773857143572": "7722037854134094613" } },
+    // The leading space is part of the native name.
+    "7281830913576526340": { campaign: "7713453172607257396", task: "7713453172614400789",
+      name: " Gold Stash Voucher *3", item: "Gold Stash Voucher", count: 3 },
     "7281486379560562948": { campaign: "7717941298166467348", task: "7718515875548007189", name: "Avatar - Infinix" },
     "7282152432168530436": { campaign: "7717941298166467348", task: "7718515875548023573",
       name: "Avatar Frame- Infinix", item: "Avatar Frame - Infinix" },
@@ -75,6 +84,23 @@ const GIFTS = {
     "7281554737704524804": { campaign: "7708281200264350471", name: "Groza - Generación al aire (7 días)",
       label: "Groza - Generacion al aire (7 days)" },
     "7281595128360523012": { campaign: "7708281200264350471", name: "Katana - Torrente tranquilo" },
+  },
+  "930016": {
+    "7281540830760535300": { campaign: "7712429199717829383", task: "7712429199717862151",
+      name: "Personal Reserves +50% Combat XP 1h.", count: 3,
+      label: "3x Personal Reserves (+50% Combat XP, 1 hour each)" },
+    "7281813618216523780": { campaign: "7712429199717829383", task: "7712429199717878535",
+      name: "\"Red Hat Battalion\" 2D Style", label: "1x Red Hat Battalion 2D Style" },
+  },
+  "930017": {
+    "7281830913576532484": { campaign: "7712753257810758421", task: "7712032893958097665",
+      name: "Voice Pack - Happy New Year! - 30 days", label: "1x Voice Pack - Happy New Year! (30 days)" },
+    "7283343815208521220": { campaign: "7712753257810758421", task: "7712032893958114049",
+      name: "Gold Vault Voucher * 5", item: "Gold Vault Voucher", count: 5 },
+    "7282152432168534276": { campaign: "7712753257810758421", task: "7712032893958130433",
+      name: "Woodpecker - Dawn Creator  - 3 days", label: "1x Woodpecker - Dawn Creator (3 days)" },
+    "7283343815208522500": { campaign: "7712753257810758421", task: "7712032893958146817",
+      name: "Decennium Glory Token * 5", item: "Decennium Glory Token", count: 5 },
   },
 };
 function matchingGift(r, profile) {
