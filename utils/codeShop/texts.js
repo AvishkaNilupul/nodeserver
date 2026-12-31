@@ -252,7 +252,9 @@ function buildTitle(display, items, eventPart = "", n = items.length) {
   return bare.length <= TITLE_MAX ? bare : bare.slice(0, TITLE_MAX).trimEnd();
 }
 
-// A game whose codes each unlock several named items: buyers search for the
+const TIKTOK_SLOT_RE = /^\d+:tiktok-/;
+
+// A TikTok bundle, or a game whose codes each unlock several named items: buyers search for the
 // items, so all of them go in the title and the event date only if it still
 // fits. null when even the items alone are too long.
 function itemsTitle(display, items, n, eventPart = "") {
@@ -402,7 +404,13 @@ function defaultTexts({ slots, guide, useBy, now, eventStarts, cfg } = {}) {
       ...require("./owBundle").copy({ labels, display, facts, eventShort, useByText, one: n === 1 }),
     };
   }
-  const named = g.itemLabels && n > 1 ? [...new Set(labels.flatMap(g.itemLabels))] : [];
+  let named = [];
+  if (n > 1 && g.itemLabels) named = [...new Set(labels.flatMap(g.itemLabels))];
+  else if (n > 1 && slots.every((s) => TIKTOK_SLOT_RE.test(String((s && s.slotKey) || "")))) {
+    // Owner 2026-12-31: a TikTok bundle names every item instead of "+ more".
+    // A plain "1x " says nothing in a title and costs room.
+    named = titleItems(labels.map((l) => l.replace(/^1x\s+(?=\S)/i, "")), { dropEvent: !!eventPart });
+  }
   return {
     title: (named.length && itemsTitle(display, named, n, eventPart)) || buildTitle(display, items, eventPart, n),
     description: buildDescription({ display, labels, guide: g, redeemBy, validUntil, eventLong, eventCount }),
