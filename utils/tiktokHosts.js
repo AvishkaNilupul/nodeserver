@@ -36,19 +36,29 @@ function createHostGate({ now = Date.now, silentMs = SILENT_MS, steadyMs = STEAD
     return slot;
   }
 
-  // A poll. allowed: this computer may be given work. changed: it has just
-  // taken the account over from the other one. The account counts as busy from
+  const mainIsSteady = (slot) => !!slot.main && now() - slot.main.since >= steadyMs && now() - slot.main.last <= gapMs;
+
+  // A poll. allowed: this computer may be given work. changed: the account has
+  // just moved to the other computer. The account counts as busy from
   // here until idle(): while the answer is being prepared, and for as long as
   // the computer works on what it was given (it only asks again once done).
   function ask(account, host) {
     const slot = contact(account, host);
     if (slot.owner === host) {
+      // The backup only asks between jobs, so this is the moment to hand back.
+      // Waiting for a poll with nothing to do could take hours: there is often
+      // one more reward to check.
+      if (host === "backup" && mainIsSteady(slot)) {
+        slot.owner = "main";
+        slot.busy = false;
+        return { allowed: false, changed: true };
+      }
       slot.busy = true;
       return { allowed: true, changed: false };
     }
     const other = slot[host === "main" ? "backup" : "main"];
     const otherGone = now() - (other ? other.last : startedAt) >= silentMs;
-    const handBack = host === "main" && !slot.busy && now() - slot.main.since >= steadyMs;
+    const handBack = host === "main" && !slot.busy && mainIsSteady(slot);
     if (!otherGone && !handBack) return { allowed: false, changed: false };
     slot.owner = host;
     slot.busy = true;

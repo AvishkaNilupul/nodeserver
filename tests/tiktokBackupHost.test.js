@@ -63,12 +63,40 @@ test("the main computer gets the account back after 10 steady minutes, never in 
   assert.equal(idlePoll(gate, "a", "backup"), false);
 });
 
+test("a backup that always finds one more thing to do still hands the account back", () => {
+  let t = 0;
+  const gate = createHostGate({ now: () => t });
+  t = 5 * MIN;
+  assert.equal(gate.ask("a", "backup").allowed, true);
+  const back = t;
+  let returned = null;
+  for (; t < back + 30 * MIN && returned === null; t += 6000) {
+    if (t % 12_000 === 0) gate.ask("a", "backup"); // given work every time: never idle()
+    if (gate.ask("a", "main").allowed) returned = t - back;
+  }
+  assert.ok(returned >= 10 * MIN && returned <= 10.5 * MIN, "handed back at " + returned / MIN + " min");
+  assert.equal(gate.ask("a", "backup").allowed, false);
+});
+
+test("the backup keeps an account when the main computer was steady but has just gone quiet", () => {
+  let t = 0;
+  const gate = createHostGate({ now: () => t });
+  t = 5 * MIN;
+  gate.ask("a", "backup"); // a long job starts
+  for (const end = t + 11 * MIN; t < end; t += 6000) { gate.contact("a", "backup"); gate.ask("a", "main"); }
+  t += 3 * MIN; // the lid was closed before the job ended
+  gate.contact("a", "backup");
+  assert.equal(gate.ask("a", "backup").allowed, true);
+});
+
 test("two polls answered at the same moment cannot both be given work", () => {
   let t = 0;
   const gate = createHostGate({ now: () => t });
   t = 5 * MIN;
-  for (; t < 20 * MIN; t += 30_000) { idlePoll(gate, "a", "backup"); gate.contact("a", "main"); }
+  for (; t < 15 * MIN; t += 30_000) { idlePoll(gate, "a", "backup"); gate.contact("a", "main"); }
+  t -= 1;
   assert.equal(gate.ask("a", "backup").allowed, true); // answer still being prepared
+  t += 1; // and in that moment the main computer has been steady for 10 minutes
   assert.equal(gate.ask("a", "main").allowed, false);
   gate.idle("a", "backup");
   assert.equal(gate.ask("a", "main").allowed, true);
@@ -153,10 +181,9 @@ test("routes: takeover, one worker per account, durable contact and no checks of
   }
   assert.equal((await call("worker/update", { id: second.id, lease: second.lease, phase: "claiming", seconds: 800, host: "backup" })).status, 200);
   assert.equal((await call("worker/update", { id: second.id, lease: second.lease, status: "completed", seconds: 800, code: "FIXTURE-CODE-1", host: "backup" })).status, 200);
-  assert.equal((await backup()).stock.account, account, "it checks the new reward first");
-  assert.equal((await main()).standby, true, "a reward check counts as work too");
-  assert.equal((await backup()).stock, undefined);
-  assert.equal((await main()).standby, undefined, "handed back once the backup is idle");
+  const after = await backup();
+  assert.deepEqual([after.standby, after.stock], [true, undefined], "handed back when the backup asks for its next job");
+  assert.equal((await main()).stock.account, account, "the main computer carries on with the new reward");
   assert.equal((await backup()).standby, true);
 
   const state = await call("state", undefined, true);

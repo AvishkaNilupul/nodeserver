@@ -413,9 +413,9 @@ function createRouter({ Model = Run, Automation = Schedule, HostState = State, w
     if (await retired(account)) return res.json({ job: null, retired: true });
     const { allowed, changed } = gate.ask(account, host);
     await saveHost(host);
-    if (!allowed) return res.json({ job: null, standby: true });
-    // The other computer can no longer answer a scan it was given.
+    // The computer that had the account can no longer answer a scan it was given.
     if (changed) scans.delete(account);
+    if (!allowed) return res.json({ job: null, standby: true });
     for (const [slot, lastSeen] of seen) {
       if (now() - lastSeen >= ONLINE_MS && !(scans.get(slot)?.expiresAt > now())) {
         seen.delete(slot);
