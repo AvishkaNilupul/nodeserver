@@ -27,8 +27,9 @@
 //   2. An account that can deliver the set of ANY live claim-at-sale no-claim
 //      offer — whatever the game or market — is on a shelf already, and is
 //      never the base of a second one.
-//   3. The bundle is the fullest one at least `minHolders` of the other
+//   3. The bundle is the fullest one at least 5 (WIDE_HOLDERS) of the other
 //      accounts hold in full, built from copies that outlast the bundle lead.
+//      Only a game with no such bundle falls back to one `minHolders` hold.
 //      It is refused when an account that IS on a shelf holds it too: the
 //      stock sync would count that account on both offers, and the layer only
 //      splits a shelf between offers of the SAME set. (So accounts that
@@ -80,6 +81,8 @@ const DESCRIPTION_MAX = 2000;
 const SAME_SET_MS = 60 * 24 * HOUR_MS;
 const RETRY_AFTER_MS = HOUR_MS;
 const MAX_TRIES_PER_DAY = 3;
+// Holders that make a bundle the game's pick whatever `minHolders` says.
+const WIDE_HOLDERS = 5;
 // No-claim bot accounts holding a game's drops before the game counts as theirs.
 const FLEET_GAME_MIN = 3;
 // How long a game is left alone after one of its offers was taken down.
@@ -306,6 +309,17 @@ function pickBundle(holders, minHolders) {
     }
   }
   return best;
+}
+
+// The bundle to offer for a game. A low `minHolders` lets a game with a few
+// accounts be listed at all; it must not let the longer bundle of three
+// accounts beat the one twenty hold, which would leave the other seventeen
+// unsellable behind it (rule 3). So a widely held bundle always comes first.
+function bundleFor(holders, minHolders) {
+  return (
+    pickBundle(holders, Math.max(minHolders, WIDE_HOLDERS)) ||
+    (minHolders < WIDE_HOLDERS ? pickBundle(holders, minHolders) : null)
+  );
 }
 
 // The `need` copies of one item an account will hold the longest, as
@@ -740,7 +754,7 @@ async function plan({ deps, now = Date.now() } = {}) {
   const out = [];
   const seen = new Set();
   for (const [key, G] of byGame) {
-    const best = pickBundle(G.holders, c.minHolders);
+    const best = bundleFor(G.holders, c.minHolders);
     if (!best) continue;
     const items = [...best.items.values()].map((v) => ({
       itemKey: v.itemKey, name: v.name, game: v.game, image: v.image || "", qty: v.qty,
@@ -1858,6 +1872,7 @@ module.exports = {
   cfg,
   // pure, tested
   pickBundle,
+  bundleFor,
   longestLived,
   utcStamp,
   offerPrice,

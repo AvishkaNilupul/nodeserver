@@ -6317,6 +6317,18 @@ async function eldoradoUpdateOffer(offerId, patch = {}) {
   // A sold-out offer cannot be edited at zero. Apply the terms when an
   // existing restock operation reopens it. Leave ordinary price/stock edits alone.
   const reopening = cur.offerState === "Closed" && Number(patch.quantity) > 0;
+  const quantity =
+    patch.quantity != null ? Math.max(1, parseInt(patch.quantity, 10) || 1) : cur.quantity;
+  // Eldorado refuses the whole edit when one of the offer's own discount tiers
+  // is above the new quantity (eldDiscountRefusal), so a sold-out offer that
+  // got a few accounts back stayed Closed. A tier nobody can reach is dropped,
+  // as eldSetQuantityVia does. Tiers the caller passes are sent as they are.
+  const keptTiers =
+    patch.quantity != null
+      ? (cur.volumeDiscounts || []).filter(
+          (t) => t && Number(t.quantity) > 1 && Number(t.quantity) <= quantity,
+        )
+      : cur.volumeDiscounts || [];
   const details = {
     offerTitle: title,
     description: patch.description != null || reopening
@@ -6335,12 +6347,9 @@ async function eldoradoUpdateOffer(offerId, patch = {}) {
             : (cur.pricePerUnit && cur.pricePerUnit.amount) || ELD_MIN_PRICE,
         currency: "USD",
       },
-      quantity:
-        patch.quantity != null
-          ? Math.max(1, parseInt(patch.quantity, 10) || 1)
-          : cur.quantity,
+      quantity,
       minQuantity: patch.minQuantity != null ? patch.minQuantity : cur.minQuantity || 1,
-      volumeDiscounts: patch.volumeDiscounts || cur.volumeDiscounts || [],
+      volumeDiscounts: patch.volumeDiscounts || keptTiers,
     },
     mainOfferImage: patch.mainOfferImage || cur.mainOfferImage,
     offerImages: patch.offerImages || cur.offerImages || [],

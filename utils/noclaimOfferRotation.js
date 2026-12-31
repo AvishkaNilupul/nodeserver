@@ -350,10 +350,14 @@ function tarkovStockPatch(live, quantity) {
   if (!Number.isSafeInteger(quantity) || quantity < 1 || quantity < Number(live.minQuantity || 1)) {
     throw new Error("the new Tarkov bundle has no advertisable stock");
   }
-  const volumeDiscounts = (live.volumeDiscounts || []).filter(
+  return { quantity, volumeDiscounts: tiersUpTo(live, quantity) };
+}
+
+// The offer's own quantity-discount tiers that `quantity` can still reach.
+function tiersUpTo(live, quantity) {
+  return (live.volumeDiscounts || []).filter(
     (tier) => tier && Number(tier.quantity) > 1 && Number(tier.quantity) <= quantity,
   );
-  return { quantity, volumeDiscounts };
 }
 
 function verifyTarkovStock(before, after, quantity) {
@@ -523,7 +527,11 @@ async function rotateRow(d, row, ctx) {
         const adjusted = await d.mp.eldoradoUpdateOffer(ext, tarkovStockPatch(updated, stock));
         verifyTarkovStock(updated, adjusted, stock);
       }
-    } else if (closed) await d.mp.eldoradoUpdateOffer(ext, { quantity: stock });
+    } else if (closed) {
+      // The text edit above went in at quantity 1, which no tier survives: put
+      // back the ones the real stock reaches.
+      await d.mp.eldoradoUpdateOffer(ext, { quantity: stock, volumeDiscounts: tiersUpTo(live, stock) });
+    }
     await d.mp.eldoradoRelist(ext);
     await d.MarketplaceListing.updateOne(
       { _id: row._id, set: ctx.set._id },
