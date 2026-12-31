@@ -38,6 +38,7 @@ const {
   SOURCE_MARKETS,
 } = require("./config");
 const { withPurchaseTerms } = require("../eldoradoPurchaseTerms");
+const { claimedLine } = require("../stockText");
 const { effectiveDiscount, round2 } = require("./pricing");
 const { connectFirstOffer, GUARANTEE_ONCE_CONNECTED } = require("../farmHandover");
 
@@ -254,7 +255,7 @@ function packLines(market, n) {
   return lines;
 }
 
-function composeAccounts({ market, source, n, heading, shown, hidden }) {
+function composeAccounts({ market, source, n, heading, shown, hidden, game }) {
   const lines = packLines(market, n);
   lines.push("", heading, "", "Each account holds the whole bundle:");
   if (shown.length) {
@@ -273,11 +274,7 @@ function composeAccounts({ market, source, n, heading, shown, hidden }) {
         "rewards yourself.",
     );
   } else {
-    lines.push(
-      "Every account is a separate Twitch account with ALL of the above " +
-        "drops sitting unclaimed in its inventory. Log in, press Connect, and " +
-        "claim everything to YOUR OWN game account.",
-    );
+    lines.push(claimedLine(game, { pack: true }));
   }
   lines.push("");
   if (market === "gameflip") {
@@ -301,7 +298,8 @@ function composeAccounts({ market, source, n, heading, shown, hidden }) {
       "once per game account — so " + n + " accounts are " + n +
       " full bundles for " + n + " different game accounts.",
     "",
-    "⚜️ Please claim the drops within the first hour after delivery. " +
+    "⚜️ Please " + (source === "noclaim" ? "claim" : "redeem") +
+      " the drops within the first hour after delivery. " +
       "The accounts are guaranteed at the moment of delivery.",
     "",
     "💬 Any issue or question — message me here on " +
@@ -355,6 +353,7 @@ function accountsDescription({
       heading,
       shown: lines.slice(0, k),
       hidden: all.length - k,
+      game,
     });
     if (text.length > max) continue;
     if (market !== "eldorado") return text;
@@ -375,6 +374,7 @@ function accountsDescription({
     heading,
     shown: [],
     hidden: all.length,
+    game,
   }).slice(0, max);
 }
 
