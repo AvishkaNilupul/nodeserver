@@ -15,6 +15,7 @@ const mongoose = require("mongoose");
 const { plainMessage } = require("./errors");
 const { encrypt, decrypt } = require("../secretBox");
 const { normalizeInventoryItem } = require("./normalize");
+const { paced } = require("../breathe");
 
 const DIVISIONS = ["available", "acquired", "expired"];
 const CODE_FIELDS = ["itemCode", "code", "pinNo", "couponNo"];
@@ -283,11 +284,23 @@ function createInventoryService({ models, getClient, activity, paceMs = 2500, no
     );
   }
 
+  // summary().totals and nothing else, counted by the database. The farm asks
+  // once a minute; reading every stored row for four numbers held the whole
+  // server for 0.5 to 1.2 s each time (21,318 rows, 2026-12-25).
+  async function totals() {
+    const t = now();
+    const count = (filter) => Item().countDocuments(filter);
+    const [available, acquired, expired, expiringSoon] = await Promise.all([
+      ...DIVISIONS.map((division) => count({ division })),
+      count({ division: "available", expiresAt: { $gte: new Date(t), $lte: new Date(t + SOON_MS) } }),
+    ]);
+    return { available, acquired, expired, expiringSoon };
+  }
+
   async function summary() {
-    const rows = await Item()
-      .find({})
-      .select("loginId division name kind gameNo gameName image expiresAt syncedAt")
-      .lean();
+    const rows = await paced(
+      Item().find({}).select("loginId division name kind gameNo gameName image expiresAt syncedAt").lean(),
+    );
     const t = now();
     const totals = { available: 0, acquired: 0, expired: 0, expiringSoon: 0 };
     const games = new Map();
@@ -437,6 +450,7 @@ function createInventoryService({ models, getClient, activity, paceMs = 2500, no
     syncMany: (ids) => batch.enqueue(ids),
     status: () => batch.status(),
     summary,
+    totals,
     forAccount,
     claim,
     reveal,

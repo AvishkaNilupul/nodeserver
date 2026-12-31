@@ -48,21 +48,68 @@ function sameIdentity(a, b) {
     (a.clientSecret && a.clientSecret === b.clientSecret) || (a.twitchId && str(a.twitchId) === str(b.twitchId)));
 }
 
+// rows -> (row) => every row that is sameIdentity() with it, in list order.
+function identityIndex(rows) {
+  const maps = {login: new Map(), secret: new Map(), twitch: new Map()};
+  const keysOf = r => ({login: lower(r.login || r.username || r.twitchLogin), secret: r.clientSecret, twitch: str(r.twitchId)});
+  rows.forEach((row, at) => {
+    for (const [kind, key] of Object.entries(keysOf(row))) {
+      if (!key) continue;
+      if (!maps[kind].has(key)) maps[kind].set(key, []);
+      maps[kind].get(key).push(at);
+    }
+  });
+  return row => {
+    const found = new Set();
+    for (const [kind, key] of Object.entries(keysOf(row))) if (key) for (const at of maps[kind].get(key) || []) found.add(at);
+    return [...found].sort((a, b) => a - b).map(at => rows[at]);
+  };
+}
+
+// rows -> (account ids) => the rows kept by `keep` for any of them, in list order.
+function accountIndex(rows, idOf, keep) {
+  const map = new Map();
+  rows.forEach((row, at) => {
+    if (!keep(row)) return;
+    const key = str(idOf(row));
+    if (!map.has(key)) map.set(key, []);
+    map.get(key).push(at);
+  });
+  return ids => [...ids].flatMap(id => map.get(id) || []).sort((a, b) => a - b).map(at => rows[at]);
+}
+
+const once = make => {
+  let made = null;
+  return (...args) => (made || (made = make()))(...args);
+};
+
 function evaluateArchiveRows({listing, units, set, accounts, pools, skins, drops, assignments, cutoff, rented, isRented, orderId, reservation = "reserved"}) {
   const required = requiredItems(set);
   const games = new Set((set?.items || []).map(gameOf).filter(Boolean));
   const eligible = [], rejected = [];
   const counted = new Set();
+  // Looked up per unit, so each list is walked once instead of once per unit
+  // (2,000 units held the whole server for 1 to 2 s, 2026-12-25).
+  const accountsLike = once(() => identityIndex(accounts));
+  const poolsLike = once(() => identityIndex(pools));
+  const skinsLike = once(() => identityIndex(skins));
+  const skinsOf = once(() => accountIndex(skins, s => s.botAccountId, () => true));
+  const gameRowsOf = once(() => accountIndex(drops, d => d.account, d => required.has(str(d.itemKey)) || games.has(gameOf(d))));
+  const assignedOf = once(() => accountIndex(
+    assignments.flatMap(row => (row.units || []).map(u => ({row, unit: u}))),
+    x => x.unit.accountId, x => x.unit.orderId || x.unit.messagedAt || x.unit.deliveredAt));
+  const accountById = new Map();
+  for (const a of accounts) if (!accountById.has(str(a._id))) accountById.set(str(a._id), a);
   for (const unit of units || []) {
     let why = "";
-    const account = accounts.find(a => str(a._id) === str(unit.accountId));
+    const account = accountById.get(str(unit.accountId));
     const twins = account ? [account] : [];
     for (let n = 0; n < twins.length; n++) {
-      for (const a of accounts) if (!twins.includes(a) && sameIdentity(a, twins[n])) twins.push(a);
+      for (const a of accountsLike(twins[n])) if (!twins.includes(a)) twins.push(a);
     }
     const twinIds = new Set(twins.map(a => str(a._id)));
-    const relatedPools = account ? pools.filter(p => twins.some(t => sameIdentity(p, t))) : [];
-    const gameRows = drops.filter(d => twinIds.has(str(d.account)) && (required.has(str(d.itemKey)) || games.has(gameOf(d))));
+    const relatedPools = [...new Set(twins.flatMap(t => poolsLike(t)))];
+    const gameRows = gameRowsOf(twinIds);
     if (!set || !required.size || !games.size) why = "bundle identity is missing";
     else if (!advertisedMatchesSet(listing, set)) why = "advertised bundle no longer matches its source set";
     else if (!account || !lower(account.login) || lower(account.login) !== lower(unit.login)) why = "reserved identity is missing or changed";
@@ -73,15 +120,13 @@ function evaluateArchiveRows({listing, units, set, accounts, pools, skins, drops
     // Historical spent/listed pool notes do not own another game. The owner
     // permits cross-game resale; manualSold remains a global review gate.
     else if (relatedPools.some(p => (p.soldGames || []).some(g => [...games].some(game => normGame(game) === normGame(g))))) why = "this game was already sold";
-    else if (skins.some(s => twinIds.has(str(s.botAccountId)) || twins.some(t => sameIdentity(s, t)))) why = "whole-account skin hold";
+    else if (skinsOf(twinIds).length || twins.some(t => skinsLike(t).length)) why = "whole-account skin hold";
     else if (twins.some(a => isRented(rented, a)) || relatedPools.some(p => isRented(rented, {...p, login: p.username}))) why = "rental hold";
     else if (gameRows.some(d => d.manualSold === true || d.manuallySold === true)) why = "game rewards were manually sold";
     else if (gameRows.some(d => d.connected === true || d.state === "connected")) why = "game rewards are connected";
     else if (gameRows.some(d => d.soldAt != null && (reservation === "available" || str(d.soldToUsername) !== "g2g" || str(d.soldSetId) !== str(listing.set) || d.soldResellerId || d.soldBulkOrderId))) why = "game is reserved to another owner";
     else {
-      const attached = assignments.flatMap(row => (row.units || [])
-        .filter(u => twinIds.has(str(u.accountId)) && (u.orderId || u.messagedAt || u.deliveredAt))
-        .map(u => ({row, unit: u})));
+      const attached = assignedOf(twinIds);
       if (attached.some(x => !(orderId && str(x.row._id) === str(listing._id) && str(x.unit.orderId) === str(orderId))))
         why = "account is also assigned to another order";
       else if (attached.length > 1 || attached.some(x => str(x.unit.accountId) !== str(unit.accountId)))

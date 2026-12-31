@@ -28,6 +28,7 @@
 //
 // Pure: no DB, no network, no clock but the injected `now`.
 const farmSizing = require("../farmSizing");
+const { finish } = require("../breathe");
 const A = require("./analyze");
 const { normGame } = require("./setIdentity");
 const { MARKETS, VENUES, netOf, floorFor } = require("./venues");
@@ -426,7 +427,7 @@ const snapDown = (p) => Math.floor(p * 20 + 1e-9) / 20;
  * price is not proof anyone bought it.
  */
 function gamePrice(ctx, { gameKey, market, orders, ordersByMarket, research, liveAsks }) {
-  const { sales, now, tr } = ctx;
+  const { now, tr } = ctx;
   const floor = floorFor(market);
   const reasons = [];
   let anchor = 0;
@@ -474,8 +475,7 @@ function gamePrice(ctx, { gameKey, market, orders, ordersByMarket, research, liv
   }
   if (!anchor) {
     try {
-      const ev = A.evidenceFromLedger(sales, now, { market, gameKey }, A.pricedOf(ctx));
-      const r = require("../pricing").priceListing({ evidence: ev, itemCount: 1, marketplace: market });
+      const r = A.enginePriceOf(ctx, { market, gameKey, itemCount: 1 });
       if (r && r.price > 0) {
         anchor = r.price;
         basis = "engine (" + r.basis + ")";
@@ -742,7 +742,12 @@ const DEFAULT_SIZING = {
   maxAccounts: farmSizing.HARD_MAX_ACCOUNTS,
 };
 
-function gameBoard({ ledger, prepared, research = [], tasks = [], signals = [], connected = [], now, fees = {}, ctx, sizing = {}, gameCaps = {}, noClaimGames = [], shelfCaps = {}, reuseOnlyGames = [] }) {
+function gameBoard(input) {
+  return finish(gameBoardSteps(input));
+}
+
+// The same, in steps the server can pause between.
+function* gameBoardSteps({ ledger, prepared, research = [], tasks = [], signals = [], connected = [], now, fees = {}, ctx, sizing = {}, gameCaps = {}, noClaimGames = [], shelfCaps = {}, reuseOnlyGames = [] }) {
   const sz = { ...DEFAULT_SIZING, ...sizing };
   // utils/settings.isReuseOnlyGame matches the EXACT normalised label.
   const reuseKeys = new Set((reuseOnlyGames || []).map(gk).filter(Boolean));
@@ -774,9 +779,12 @@ function gameBoard({ ledger, prepared, research = [], tasks = [], signals = [], 
   }
   const stance = engineStance(tasks, now);
   const engineAll = engineCounts({ signals, connected, now });
+  yield;
   const engineClean = engineCounts({ signals, connected, now, dropSaleKeys: ledger.suspectSaleKeys });
+  yield;
   // Bulk-pack deliveries are demand (accounts consumed) but never price evidence.
   const union = soldUnion({ sales: sales.concat(ledger.demandOnly || []), connected, now });
+  yield;
 
   // Priced, order-level sales by game and market (180d).
   const priced = A.perOrder(A.windowed(sales, now, PRICE_WINDOW_DAYS)).filter((s) => s.gameKey);
@@ -829,9 +837,12 @@ function gameBoard({ ledger, prepared, research = [], tasks = [], signals = [], 
     ...engineAll.keys(),
   ]);
 
+  yield;
   const rows = [];
+  let gamesDone = 0;
   for (const key of keys) {
     if (!key) continue;
+    if (++gamesDone % 10 === 0) yield;
     const names = gameName.get(key);
     const game = names ? [...names.entries()].sort((a, b) => b[1] - a[1])[0][0] : key;
     const rs = researchByKey.get(key) || null;
@@ -1095,5 +1106,6 @@ module.exports = {
   engineStance,
   taskHistory,
   gameBoard,
+  gameBoardSteps,
   lightRow,
 };
