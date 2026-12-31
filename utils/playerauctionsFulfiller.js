@@ -36,6 +36,7 @@ const UnclaimedAccount = require("../models/UnclaimedAccount");
 const copy = require("./playerauctionsCopy");
 const proof = require("./playerauctionsProof");
 const farmService = require("./playerauctionsFarmService");
+const { backgroundSlot } = require("./playerauctionsPace");
 
 // Distinct from the Shop / Gameflip / GGSel / Digiseller / Eldorado tags so the
 // same account can never be handed out twice across platforms.
@@ -561,7 +562,7 @@ async function stillActive(listing) {
 //
 // An update REPLACES the offer and issues a new offerId, so this only writes
 // when the live number actually differs from what we can deliver.
-async function syncUnclaimedStock({ dryRun = false } = {}) {
+async function syncUnclaimedStock({ dryRun = false, slot = backgroundSlot } = {}) {
   const af = getAutoFarm() || {};
   if (af.playerauctionsSyncStock === false) return [];
   // Both stock sources drift without an order being placed here: the no-claim
@@ -612,11 +613,18 @@ async function syncUnclaimedStock({ dryRun = false } = {}) {
       // Nothing to sell. Hide rather than set quantity 0 — a zero-stock offer
       // is still an offer, and hiding is the reversible half of the pair.
       if (!row.autoPaused) {
-        changes.push({ offerId: row.externalId, title: row.title, action: "hide (no sellable stock)" });
         if (!dryRun) {
-          await mp.playerauctionsHide(row.externalId).catch((e) =>
-            console.error("playerauctions hide:", e.message),
-          );
+          await slot();
+          if ((await activeState(row)) === false) continue;
+          // A refused hide leaves the offer ON SALE. Mark it hidden only when it
+          // is: a row marked early is never hidden again, and the next buyer
+          // pays for stock we do not have.
+          try {
+            await mp.playerauctionsHide(row.externalId);
+          } catch (e) {
+            console.error("playerauctions hide:", e.message);
+            continue;
+          }
           row.autoPaused = true;
           row.lastError = row.unclaimedGame
             ? "hidden: " + BY_GAME_RETIRED
@@ -630,6 +638,7 @@ async function syncUnclaimedStock({ dryRun = false } = {}) {
           }
           await row.save();
         }
+        changes.push({ offerId: row.externalId, title: row.title, action: "hide (no sellable stock)" });
       }
       continue;
     }
@@ -637,19 +646,32 @@ async function syncUnclaimedStock({ dryRun = false } = {}) {
     if (state !== true) continue;
     // Only bring back what WE hid — never override a deliberate pause.
     if (row.autoPaused) {
-      changes.push({ offerId: row.externalId, title: row.title, action: "display (" + real + " back in stock)" });
       if (!dryRun) {
-        await mp.playerauctionsDisplay(row.externalId).catch((e) =>
-          console.error("playerauctions display:", e.message),
-        );
+        await slot();
+        if (!(await stillActive(row))) continue;
+        try {
+          await mp.playerauctionsDisplay(row.externalId);
+        } catch (e) {
+          console.error("playerauctions display:", e.message);
+          continue; // still hidden: the next pass tries again
+        }
         row.autoPaused = false;
         row.lastError = "";
         await row.save();
       }
+      changes.push({ offerId: row.externalId, title: row.title, action: "display (" + real + " back in stock)" });
     }
     if (Number.isFinite(advertised) && advertised !== real) {
-      changes.push({ offerId: row.externalId, title: row.title, action: advertised + " -> " + real });
-      if (!dryRun) await syncStock(row);
+      let refused = false;
+      if (!dryRun) {
+        await slot();
+        refused = (await syncStock(row)) === null;
+      }
+      changes.push({
+        offerId: row.externalId,
+        title: row.title,
+        action: advertised + " -> " + real + (refused ? " (not accepted, tried again next time)" : ""),
+      });
     }
   }
   return changes;
@@ -1364,6 +1386,11 @@ function start() {
       if (af.playerauctionsAutoDeliver && (mp.keyStatus().playerauctions || {}).configured) {
         for (const c of await syncUnclaimedStock()) {
           console.log("playerauctions stock sync: " + c.action + " — " + c.title);
+        }
+        if (af.playerauctionsRenew !== false) {
+          for (const c of await require("./playerauctionsRenewer").renewPass()) {
+            console.log("playerauctions renewer: " + c.action + " — " + c.title);
+          }
         }
       }
     } catch (e) {

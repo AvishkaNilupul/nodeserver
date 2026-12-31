@@ -356,6 +356,9 @@ const AUTO_FARM_DEFAULTS = {
   // ship. PlayerAuctions penalises late/failed delivery directly, so overselling
   // is more expensive here than on other marketplaces.
   playerauctionsSyncStock: true,
+  // Offers end after 30 days. Send the ones about to end again, and put bundles
+  // whose offer ended back on sale (utils/playerauctionsRenewer.js).
+  playerauctionsRenew: true,
 
   // --- G2G (utils/marketplaces.js + utils/g2gFulfiller.js) ---
   // Publishes farmed bundles into G2G's Game Items category as ONE offer whose
