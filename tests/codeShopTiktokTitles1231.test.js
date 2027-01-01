@@ -170,7 +170,7 @@ test("a TikTok bundle names every item in the title", () => {
 
 test("other sources and single codes keep their title; too many items fall back to the short form", () => {
   const [display, day, labels] = BUNDLES[0];
-  assert.match(texts(display, day, labels, (i) => `429:16479:${i}:1`).title, /4 Codes Bundle \| Event .* \+ more/);
+  assert.match(texts(display, day, labels, (i) => `429:arena-16479:${i}:1`).title, /4 Codes Bundle \| Event .* \+ more/);
   assert.match(texts("Marathon", "2026-12-08", ["1x Pixel Tick Profile Emblem"]).title, /^Marathon \| Event 8 Dec 2026 \| 1x Pixel Tick Profile Emblem \| Redeem Code/);
   const long = texts("Game", day, Array.from({ length: 6 }, (_, i) => `1x A Rather Long Reward Name Number ${"ABCDEF"[i]}`)).title;
   assert.ok(long.length <= 160 && / \+ more/.test(long));

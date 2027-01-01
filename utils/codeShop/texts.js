@@ -266,6 +266,47 @@ function itemsTitle(display, items, n, eventPart = "") {
   return null;
 }
 
+// Owner 2027-01-01: a broadcast-event bundle (both farms, so the same rewards
+// get the same title and the duplicate-title check still catches a twin) that
+// would end in "+ more" names every item instead. The event date always stays:
+// weekly events repeat the same rewards. Too long -> the item names get
+// shorter in the title only; still too long -> as many short names as fit.
+const EVENT_SLOT_RE = /^\d+:(?:chzzk-)?\d+:/;
+
+function shorterLabels(labels) {
+  const short = labels.map((l) => l
+    .replace(EVENT_SUFFIX_RE, "")
+    .replace(/^(?:OWCS )?World Finals\s+(?:Guangzhoun?\s+)?(?:20\d\d\s+)?(?=\S)/i, "")
+    .replace(/\bNameCard\b/i, "Name Card")
+    .replace(/^(\d+ Cheer) Event Currency Icon(?:_Day [\d&]+)?$/i, "$1"));
+  // "OWCS Home X Skin" + "OWCS Away X Skin" -> "OWCS Home + Away X Skin".
+  const HOME_AWAY = /^OWCS (Home|Away) (.+ Skin)$/i;
+  const sides = new Map();
+  for (const l of short) {
+    const m = HOME_AWAY.exec(l);
+    if (m) sides.set(m[2].toLowerCase(), (sides.get(m[2].toLowerCase()) || new Set()).add(m[1].toLowerCase()));
+  }
+  return short.flatMap((l) => {
+    const m = HOME_AWAY.exec(l);
+    if (!m || sides.get(m[2].toLowerCase()).size < 2) return [l];
+    return m[1].toLowerCase() === "home" ? [`OWCS Home + Away ${m[2]}`] : [];
+  });
+}
+
+function eventBundleTitle(display, labels, n, eventPart) {
+  const head = [display, `${n} Redeem Codes`];
+  const day = eventPart.replace(/ \d{4}$/, "");
+  const full = titleItems(labels, { dropEvent: !!eventPart });
+  const short = titleItems(shorterLabels(labels));
+  for (const items of [full, short]) {
+    for (const tail of [[eventPart, "Instant Auto Delivery"], [eventPart], [day]]) {
+      const title = [...head, items.join(" + "), ...tail].filter(Boolean).join(" | ");
+      if (title.length <= TITLE_MAX) return title;
+    }
+  }
+  return buildTitle(display, short, eventPart, n);
+}
+
 // The once-per-account line names a box or pack reward when there is one, and
 // a second line says what a buyer sees when the account already got it: the
 // redeem page answers "not eligible" (a buyer's own words, 2026-10-19).
@@ -392,6 +433,14 @@ function defaultTexts({ slots, guide, useBy, now, eventStarts, cfg } = {}) {
   const titleLabels = g.titleLabel && n > 1 ? labels.map(g.titleLabel) : labels;
   const items = titleItems(titleLabels, { dropEvent: !!eventPart });
 
+  const shopTitle = () => {
+    const title = buildTitle(display, items, eventPart, n);
+    const cut = n > 1 && !title.includes(items.join(" + "));
+    return cut && !g.itemLabels && slots.every((s) => EVENT_SLOT_RE.test(String((s && s.slotKey) || "")))
+      ? eventBundleTitle(display, labels, n, eventPart)
+      : title;
+  };
+
   if (g.owCodes) {
     const facts = [
       eventLong && (eventCount > 1
@@ -400,7 +449,7 @@ function defaultTexts({ slots, guide, useBy, now, eventStarts, cfg } = {}) {
       useByText && (near ? "REDEEM BY " : "VALID UNTIL ") + useByText,
     ].filter(Boolean);
     return {
-      title: buildTitle(display, items, eventPart, n),
+      title: shopTitle(),
       ...require("./owBundle").copy({ labels, display, facts, eventShort, useByText, one: n === 1 }),
     };
   }
@@ -412,7 +461,7 @@ function defaultTexts({ slots, guide, useBy, now, eventStarts, cfg } = {}) {
     named = titleItems(labels.map((l) => l.replace(/^1x\s+(?=\S)/i, "")), { dropEvent: !!eventPart });
   }
   return {
-    title: (named.length && itemsTitle(display, named, n, eventPart)) || buildTitle(display, items, eventPart, n),
+    title: (named.length && itemsTitle(display, named, n, eventPart)) || shopTitle(),
     description: buildDescription({ display, labels, guide: g, redeemBy, validUntil, eventLong, eventCount }),
     deliveryTemplate:
       `Thank you for your order! Your ${display} code bundle` +
