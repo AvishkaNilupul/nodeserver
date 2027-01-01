@@ -66,6 +66,9 @@ def report_fingerprint(snapshot):
     promo = snapshot.get('promoCalendar', {})
     if promo.get('status') not in (None, 'not_running', 'unavailable'):
         value['promo'] = [promo.get('id'), [(d['day'], d['state']) for d in promo.get('days', [])]]
+        status = promo.get('automation', {}).get('status')
+        if status not in (None, 'disabled', 'not_running', 'checked'):
+            value['promo'].append(status)
     steam = snapshot.get('steamAutomation', {})
     value['steam'] = {k:steam.get(k) for k in ('status', 'steamID', 'phase', 'lastError', 'verifiedArp')}
     if value['steam']['phase'] in ROUTINE_STEAM:

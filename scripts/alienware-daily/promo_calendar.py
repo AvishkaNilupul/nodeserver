@@ -1,9 +1,7 @@
-"""Read the site's occasional promotional calendar. Read-only on purpose.
+"""Parse the native promotional calendar and report rewards still needing attention.
 
-A few times a year (New Year, sponsor weeks) every page carries a calendar with
-one free reward per day. Collecting a day needs the site's own CAPTCHA check, so
-that click belongs to the account owner. This module only tells what is ready;
-it has no request code and must never get any.
+The optional Pi browser claim step lives in promo_claims; this parser never sends
+requests. A CAPTCHA widget alone does not imply a visible challenge is required.
 """
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -50,6 +48,10 @@ class Calendar(HTMLParser):
             self.days.append(self.day)
         if self.day is None:
             return
+        if 'promotional-calendar__day-claim' in classes and re.fullmatch(r'[0-9]+', a.get('data-id', '')):
+            self.day['rewardId'] = a['data-id']
+        if 'promotional-calendar__day-claimed' in classes and re.fullmatch(r'claimed-[0-9]+', a.get('id', '')):
+            self.day['rewardId'] = a['id'].split('-')[1]
         if 'promotional-calendar__day-claim' in classes and visible(a) and 'disabled' not in a:
             self.day['ready'] = True
         if 'promotional-calendar__day-claimed' in classes and visible(a):
@@ -82,7 +84,8 @@ def describe(html, *, now=None):
     for item in calendar.days[:60]:
         title = ' '.join(' '.join(item['title']).split())[:120] or 'Reward'
         state = 'claimed' if item['claimed'] else ('ready' if item['ready'] else 'closed')
-        result['days'].append({'day': str(item['day'])[:10], 'title': title, 'state': state})
+        result['days'].append({'day': str(item['day'])[:10], 'title': title, 'state': state,
+                               **({'rewardId': item['rewardId']} if item.get('rewardId') else {})})
     result['status'] = 'running' if result['days'] else 'layout_changed'
     result['id'] = hashlib.sha256('|'.join(d['day'] + d['title'] for d in result['days']).encode()).hexdigest()[:12]
     return result
@@ -97,7 +100,12 @@ def summary(calendar):
     days = calendar['days']
     ready = [f"day {d['day']} ({d['title']})" for d in days if d['state'] == 'ready']
     done = sum(d['state'] == 'claimed' for d in days)
-    return f"Holiday calendar: {done}/{len(days)} claimed" + ('; ready now: ' + ', '.join(ready) if ready else '')
+    line = f"Holiday calendar: {done}/{len(days)} claimed" + ('; ready now: ' + ', '.join(ready) if ready else '')
+    automation = calendar.get('automation', {})
+    status = automation.get('status')
+    if status not in (None, 'disabled', 'not_running', 'checked'):
+        line += '; automatic claim: ' + status.replace('_', ' ')
+    return line
 
 
 def alerts(state, calendar, account, send, now):
@@ -111,7 +119,7 @@ def alerts(state, calendar, account, send, now):
         return state
     sent = state.setdefault('promoAlerts', {})
     how = (f"Open {LINK} signed in as {account}, press the calendar icon at the top and press the claim button. "
-           "It has a CAPTCHA check, so it needs your click.")
+           "Use the native button for rewards still needing attention.")
     ready = [d for d in calendar['days'] if d['state'] == 'ready']
     if not ready:
         key = 'calendar:' + calendar['id']

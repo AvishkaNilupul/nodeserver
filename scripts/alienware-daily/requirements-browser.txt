@@ -1,0 +1,2 @@
+# Pi only; use the OS Chromium and Xvfb packages.
+playwright==1.66.1

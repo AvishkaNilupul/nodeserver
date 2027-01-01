@@ -540,6 +540,10 @@ def visit(directory, account):
         publish_phase(directory, account, "birthday")
         birthday = bonus.birthday(account_html)
         account_html = request_html(opener, "/control-center")
+        publish_phase(directory, account, "promo_calendar")
+        import promo_claims
+        promo_result = promo_claims.run(directory, jar, account, account_html)
+        account_html = request_html(opener, "/control-center")
         publish_phase(directory, account, "site_time")
         account_html, time_result = time_on_site(opener, account_html, account)
         publish_phase(directory, account, "simple_quests")
@@ -580,7 +584,7 @@ def visit(directory, account):
             result["opportunities"] = {"status": "unavailable", "items": []}
         try:
             import promo_calendar
-            result["promoCalendar"] = promo_calendar.describe(account_html)
+            result["promoCalendar"] = {**promo_calendar.describe(account_html), "automation": promo_result}
         except Exception:
             result["promoCalendar"] = {"status": "unavailable", "days": []}
         # Reuse the browser's ordinary read-only ARP log, scoped to this UTC day.
