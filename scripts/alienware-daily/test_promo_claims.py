@@ -92,7 +92,7 @@ class ClaimTests(unittest.TestCase):
     def test_raw_browser_errors_are_redacted_and_claim_journal_survives(self):
         with tempfile.TemporaryDirectory() as d, patch.dict(os.environ,{'ALIENWARE_DEVICE':'Pi'}):
             root=Path(d);(root/'promo-claims.json').write_text(json.dumps({'enabled':True,'account':'Owner','browser':sys.executable}))
-            def fail(*args):
+            def fail(*args, **kwargs):
                 state=args[-2];state['claims']['150:1384']={'status':'submitting','arp':10,'beforeBalance':100}
                 claims.write_state(args[-1],state)
                 raise RuntimeError('secret-cookie-and-token')
@@ -110,7 +110,7 @@ class JournalDurabilityTests(unittest.TestCase):
         self.assertEqual(state['claims']['150:1384']['status'],'claimed_verified')
 
 class BrowserOutcomeTests(unittest.TestCase):
-    def scenario(self, outcome='success', credit=True):
+    def scenario(self, outcome='success', credit=True, widget_timeout=False):
         from types import SimpleNamespace
         from unittest.mock import MagicMock
         class Timeout(Exception): pass
@@ -121,7 +121,7 @@ class BrowserOutcomeTests(unittest.TestCase):
         snapshots=[(ready,{'redeemableArp':100},promo_calendar.describe(ready)['days'])]*2
         snapshots.append((done,{'redeemableArp':110 if credit else 100},promo_calendar.describe(done)['days']))
         index=iter(snapshots)
-        page=MagicMock();page.expect_response.return_value.__enter__.return_value.value.json.return_value={'success':outcome!='rejected'}
+        page=MagicMock();page.evaluate.return_value=False;page.expect_response.return_value.__enter__.return_value.value.json.return_value={'success':outcome!='rejected'}
         if outcome=='timeout':page.expect_response.return_value.__exit__.side_effect=Timeout()
         button_mock=MagicMock()
         def clicked(**kwargs):
@@ -134,10 +134,18 @@ class BrowserOutcomeTests(unittest.TestCase):
         @contextmanager
         def session():yield p
         @contextmanager
-        def launch(*args):yield 'http://127.0.0.1:12345'
+        def launch(*args, **kwargs):yield 'http://127.0.0.1:12345'
         api=SimpleNamespace(sync_playwright=session,TimeoutError=Timeout)
+        listeners={}
+        page.on.side_effect=lambda event,callback:listeners.update({event:callback})
+        solve=None
+        if widget_timeout:
+            def solve(page,submitted,deadline):
+                listeners['request'](SimpleNamespace(url='https://www.alienwarearena.com/promotional-calendar/claim/150/1384',method='POST',post_data='{"token":"fixture-only-pass"}'))
+                self.assertTrue(submitted())
+                raise Timeout()
         with patch.dict(sys.modules,{'playwright.sync_api':api}),patch.object(claims,'chromium',launch),patch.object(claims,'browser_cookies',return_value=[]),patch.object(claims,'native_snapshot',side_effect=lambda *args:next(index,snapshots[-1])),patch.object(claims,'claim_button',return_value=button_mock),patch.object(claims,'visible_challenge',return_value=True):
-            result=claims.browser_run(root,None,'Owner',{'browser':sys.executable},state,path)
+            result=claims.browser_run(root,None,'Owner',{'browser':sys.executable},state,path,solve=solve)
         self.assertEqual(button_mock.click.call_count,1)
         context.close.assert_called_once()
         browser.close.assert_called_once()
@@ -161,6 +169,15 @@ class BrowserOutcomeTests(unittest.TestCase):
         self.assertEqual(result['status'],'requires_interaction')
         self.assertEqual(state['claims']['150:1384']['status'],'requires_interaction')
         self.assertEqual(result['arpCredited'],0)
+
+    def test_widget_teardown_timeout_waits_for_native_result_after_submission(self):
+        result,state=self.scenario(widget_timeout=True)
+        self.assertEqual(result['status'],'claimed_verified')
+        self.assertEqual(result['arpCredited'],10)
+        record=state['claims']['150:1384']
+        self.assertEqual(record['requestMethod'],'POST')
+        self.assertEqual(record['tokenLength'],17)
+        self.assertNotIn('fixture-only-pass',json.dumps(record))
 
     def test_native_rejection_is_not_treated_as_credit(self):
         result,state=self.scenario('rejected')

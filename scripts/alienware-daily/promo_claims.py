@@ -14,17 +14,19 @@ from pathlib import Path
 import re
 import select
 import signal
+import socket
 import subprocess
 import tempfile
 import time
 from urllib.parse import urlsplit
+from urllib.request import urlopen
 
 import promo_calendar
 
 ORIGIN = 'https://www.alienwarearena.com'
 BUDGET = 180
 MAX_CLAIMS = 6
-TERMINAL = {'claimed_verified', 'claimed_pending_credit', 'needs_review', 'requires_interaction', 'rejected'}
+TERMINAL = {'claimed_verified', 'claimed_pending_credit', 'needs_review', 'requires_interaction', 'rejected', 'solver_blocked'}
 
 
 class Refused(Exception):
@@ -68,7 +70,7 @@ def browser_cookies(jar):
             continue
         if cookie.name not in ('PHPSESSID', 'home_site'):
             continue
-        result.append({'name': cookie.name, 'value': cookie.value, 'domain': cookie.domain,
+        result.append({'name': cookie.name, 'value': cookie.value, 'domain': '.alienwarearena.com' if cookie.name == 'PHPSESSID' else cookie.domain,
                        'path': cookie.path, 'secure': True, 'httpOnly': cookie.has_nonstandard_attr('HttpOnly')})
     if sum(c['name'] == 'PHPSESSID' for c in result) != 1:
         raise Refused('session_cookie_ambiguous')
@@ -87,10 +89,13 @@ def reconcile(state, identity, days, balance):
             record['checkedAt'] = stamp()
 
 
-def eligible(state, identity, days):
+def eligible(state, identity, days, solve_captcha=False):
     return [d for d in days if d['state'] == 'ready' and arp_amount(d) is not None
             and re.fullmatch(r'[0-9]+', d.get('rewardId', ''))
-            and identity + ':' + d['rewardId'] not in state['claims']]
+            and (identity + ':' + d['rewardId'] not in state['claims'] or (
+                solve_captcha and state['claims'][identity + ':' + d['rewardId']].get('status') == 'requires_interaction'
+                and state['claims'][identity + ':' + d['rewardId']].get('requestSent') is False
+                and state['claims'][identity + ':' + d['rewardId']].get('solverAttempted') is not True))]
 
 
 @contextmanager
@@ -126,7 +131,7 @@ def chromium(directory, executable, headless=False):
                 os.close(read_fd)
                 if write_fd is not None:
                     os.close(write_fd)
-        with tempfile.TemporaryDirectory(prefix='.promo-browser-', dir=directory) as temporary:
+        with tempfile.TemporaryDirectory(prefix='.promo-browser-', dir=directory, ignore_cleanup_errors=True) as temporary:
             with browser_process(directory, executable, temporary, environment, die_with_parent, headless) as endpoint:
                 yield endpoint
     finally:
@@ -145,23 +150,34 @@ def stop_process(process):
 
 @contextmanager
 def browser_process(directory, executable, temporary, environment, die_with_parent, headless):
+    with socket.socket() as reservation:
+        reservation.bind(('127.0.0.1', 0))
+        debug_port = reservation.getsockname()[1]
     process = subprocess.Popen(
         [executable, *(['--headless=new'] if headless else []), '--remote-debugging-address=127.0.0.1',
-         '--remote-debugging-port=0', '--user-data-dir=' + temporary,
+         '--remote-debugging-port=' + str(debug_port), '--user-data-dir=' + temporary,
          '--no-first-run', '--no-default-browser-check', '--disable-dev-shm-usage', 'about:blank'],
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         preexec_fn=die_with_parent, env=environment)
     try:
         deadline = time.monotonic() + 20
-        port_file = Path(temporary) / 'DevToolsActivePort'
-        while not port_file.exists():
+        endpoint = 'http://127.0.0.1:' + str(debug_port)
+        while True:
             if process.poll() is not None or time.monotonic() > deadline:
                 raise Refused('browser_unavailable')
-            time.sleep(.2)
-        port = int(port_file.read_text().splitlines()[0])
-        if not 1024 <= port <= 65535 or os.getpgid(process.pid) != os.getpgrp():
+            try:
+                with urlopen(endpoint + '/json/version', timeout=1) as response:
+                    version = json.load(response)
+                if not version.get('webSocketDebuggerUrl', '').startswith('ws://127.0.0.1:' + str(debug_port) + '/'):
+                    raise Refused('browser_supervision_failed')
+                break
+            except Refused:
+                raise
+            except Exception:
+                time.sleep(.2)
+        if os.getpgid(process.pid) != os.getpgrp():
             raise Refused('browser_supervision_failed')
-        yield 'http://127.0.0.1:' + str(port)
+        yield endpoint
     finally:
         stop_process(process)
 
@@ -202,8 +218,9 @@ def visible_challenge(page):
     return False
 
 
-def browser_run(directory, jar, account, config, state, path):
+def browser_run(directory, jar, account, config, state, path, solve=None):
     from playwright.sync_api import sync_playwright, TimeoutError as BrowserTimeout
+    from promo_captcha import SolverError
     started = time.monotonic()
     def remaining(cap):
         value = min(cap, int((BUDGET - (time.monotonic() - started)) * 1000))
@@ -218,6 +235,7 @@ def browser_run(directory, jar, account, config, state, path):
             context.add_cookies(browser_cookies(jar))
             page = context.new_page()
             page.set_default_timeout(10000)
+            result['browserAutomationFlag'] = page.evaluate('navigator.webdriver')
             page.goto(ORIGIN + '/control-center', wait_until='load', timeout=remaining(45000))
             html, before, days = native_snapshot(page, account)
             identity = calendar_id(html)
@@ -230,30 +248,65 @@ def browser_run(directory, jar, account, config, state, path):
                 html, before, days = native_snapshot(page, account)
                 if calendar_id(html) != identity:
                     raise Refused('calendar_changed')
-                available = eligible(state, identity, days)
+                available = eligible(state, identity, days, solve_captcha=solve is not None)
                 if not available:
                     break
                 day = available[0]
                 button = claim_button(page, day['rewardId'])
                 record = {'status': 'submitting', 'at': stamp(), 'arp': arp_amount(day),
-                          'beforeBalance': before['redeemableArp'], 'rewardId': day['rewardId'], 'requestSent': False}
+                          'beforeBalance': before['redeemableArp'], 'rewardId': day['rewardId'], 'requestSent': False, 'solverAttempted': solve is not None}
                 key = identity + ':' + day['rewardId']
                 previous = state['claims'].get(key)
                 if previous is not None:
-                    record['previousAttempts'] = previous.get('previousAttempts', [])
+                    record['previousAttempts'] = previous.get('previousAttempts', []) + [{k:v for k,v in previous.items() if k != 'previousAttempts'}]
                 state['claims'][key] = record
                 write_state(path, state)
                 endpoint_path = '/promotional-calendar/claim/' + identity + '/' + day['rewardId']
                 def observed(request):
                     if urlsplit(request.url).netloc == 'www.alienwarearena.com' and urlsplit(request.url).path == endpoint_path:
                         record['requestSent'] = True
+                        record['requestMethod'] = request.method
+                        try:
+                            token = json.loads(request.post_data or '{}').get('token')
+                            record['tokenType'] = type(token).__name__
+                            record['tokenLength'] = len(token) if isinstance(token, str) else 0
+                        except Exception:
+                            record['tokenUnreadable'] = True
+                        write_state(path, state)
+                def received(response):
+                    if urlsplit(response.url).netloc == 'www.alienwarearena.com' and urlsplit(response.url).path == endpoint_path:
+                        info = {'httpStatus': response.status}
+                        try:
+                            value = response.json()
+                            info['success'] = value.get('success') is True
+                            error_text = str(value.get('errors', value.get('error', ''))).lower()
+                            info['captchaRejected'] = 'captcha' in error_text
+                            info['alreadyClaimed'] = 'already' in error_text
+                        except Exception:
+                            info['responseUnreadable'] = True
+                        record['nativeResponse'] = info
                         write_state(path, state)
                 page.on('request', observed)
+                page.on('response', received)
                 try:
                     with page.expect_response(lambda r: urlsplit(r.url).netloc == 'www.alienwarearena.com'
-                                              and urlsplit(r.url).path == endpoint_path, timeout=remaining(40000)) as response:
+                                              and urlsplit(r.url).path == endpoint_path, timeout=remaining(160000 if solve else 40000)) as response:
                         button.click(timeout=10000)
+                        if solve is not None:
+                            try:
+                                result['captcha'] = solve(page, lambda: record['requestSent'], started + BUDGET)
+                            except (BrowserTimeout, SolverError):
+                                # Widget teardown can race its final native click. Once a
+                                # claim left the browser, wait for the site acknowledgement.
+                                if not record['requestSent']:
+                                    raise
+                                result['captcha'] = {'status': 'submitted_waiting_native_result'}
                     acknowledged = response.value.json().get('success') is True
+                except SolverError as error:
+                    record['status'] = result['status'] = 'needs_review' if record['requestSent'] else 'solver_blocked'
+                    record['error'] = result['error'] = str(error)
+                    write_state(path, state)
+                    break
                 except BrowserTimeout:
                     record['status'] = 'requires_interaction' if visible_challenge(page) else 'needs_review'
                     write_state(path, state)
@@ -261,6 +314,7 @@ def browser_run(directory, jar, account, config, state, path):
                     break
                 finally:
                     page.remove_listener('request', observed)
+                    page.remove_listener('response', received)
                 if not acknowledged:
                     record['status'] = result['status'] = 'rejected'
                     write_state(path, state)
@@ -320,7 +374,7 @@ def run(directory, jar, account, html):
         state['account'] = account
         reconcile(state, identity, calendar['days'], before['redeemableArp'])
         write_state(path, state)
-        if not eligible(state, identity, calendar['days']):
+        if not eligible(state, identity, calendar['days'], solve_captcha=config.get('solveCaptcha') is True):
             ready = [d for d in calendar['days'] if d['state'] == 'ready']
             blocked = [state['claims'].get(identity + ':' + d.get('rewardId', ''), {}).get('status') for d in ready]
             status = next((s for s in blocked if s in TERMINAL), 'attention_required') if ready else 'checked'
@@ -331,7 +385,12 @@ def run(directory, jar, account, html):
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 return {**result, 'status': 'browser_busy'}
-            return browser_run(directory, jar, account, config, state, path)
+            solve = None
+            if config.get('solveCaptcha') is True:
+                from promo_captcha import solve_native
+                base = Path(__file__).resolve().parent
+                solve = lambda page, submitted, deadline: solve_native(page, base, account, submitted, deadline)
+            return browser_run(directory, jar, account, config, state, path, solve=solve)
     except Exception as error:
         code = str(error) if isinstance(error, Refused) else 'browser_or_storage_error'
         # Never include network exceptions, HTML, CAPTCHA tokens or cookies.
