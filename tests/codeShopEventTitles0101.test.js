@@ -31,7 +31,7 @@ test("an event bundle names every item instead of + more", () => {
   }
 });
 
-test("both farms give the same rewards the same title, so a twin is caught", () => {
+test("both farms name the same rewards the same way", () => {
   assert.equal(texts("Dokkaebi World", "2026-12-30", POUCHES, "429:chzzk-2300").title, SIX[0][3]);
 });
 
@@ -54,4 +54,10 @@ test("the event date stays, and a very large bundle still fits", () => {
   assert.ok(big.length <= 160 && / \+ more/.test(big) && big.includes("Event 6 Dec 2026") && big.includes("Home + Away Junker Queen Skin"), big);
   const oneSide = texts("Overwatch 2", "2026-12-06", ["OWCS Home Shion Skin", ...Array.from({ length: 7 }, (_, i) => `A Long Spray Name Number ${i}`)]).title;
   assert.ok(!oneSide.includes("Away"));
+});
+
+test("plain watch rewards read as one short line", () => {
+  const five = [15, 30, 60, 90, 120].map((m) => `Reward for watching a total of ${m} min`);
+  assert.equal(texts("Petit Planet", "2026-12-22", five, "9274125:chzzk-2260").title,
+    "Petit Planet | 5 Redeem Codes | Watch Rewards 15 + 30 + 60 + 90 + 120 min | Event 22 Dec 2026 | Instant Auto Delivery");
 });

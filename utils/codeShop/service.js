@@ -493,18 +493,39 @@ function createService(overrides = {}) {
 
   // --- autoPublish -----------------------------------------------------------------
 
+  // Which broadcast farm a product's codes come from: "soop", "chzzk" or "".
+  const farmOf = (p) => {
+    const keys = (Array.isArray(p && p.groupKeys) ? p.groupKeys : []).map(text);
+    if (!keys.length) return "";
+    if (keys.every((k) => /^\d+:chzzk-\d+$/.test(k))) return "chzzk";
+    return keys.every((k) => /^\d+:\d+$/.test(k)) ? "soop" : "";
+  };
+
   // The live offer or product already using this draft's title, or "".
+  // Owner 2027-01-01: the two broadcast farms do not wait for each other (the
+  // CHZZK side is only a few bundles), so a title of the other one is no hit.
   async function titleTaken(p) {
     const title = text(p && p.texts && p.texts.title).trim();
     if (!title) return "";
-    const rows =
-      (await leanOf(deps.models.MarketplaceListing.find({ marketplace: "eldorado", status: "active", title }, { externalId: 1 }))) || [];
-    if (rows.length) return "the live Eldorado offer " + text(rows[0].externalId);
-    const others =
+    const farm = farmOf(p);
+    const otherFarm = (q) => !!farm && !!farmOf(q) && farmOf(q) !== farm;
+    const others = (
       (await leanOf(
-        deps.models.CodeProduct.find({ _id: { $ne: p._id }, status: { $in: ["active", "paused"] }, "texts.title": title }, { name: 1 }),
-      )) || [];
-    return others.length ? 'the product "' + text(others[0].name) + '"' : "";
+        deps.models.CodeProduct.find(
+          { _id: { $ne: p._id }, status: { $in: ["active", "paused"] }, "texts.title": title },
+          { name: 1, groupKeys: 1, offer: 1 },
+        ),
+      )) || []
+    );
+    const free = new Set(others.filter((q) => otherFarm(q) && q.offer).map((q) => text(q.offer)));
+    const rows = (
+      (await leanOf(
+        deps.models.MarketplaceListing.find({ marketplace: "eldorado", status: "active", title }, { externalId: 1, accountOffer: 1 }),
+      )) || []
+    ).filter((r) => !(r.accountOffer && free.has(text(r.accountOffer))));
+    if (rows.length) return "the live Eldorado offer " + text(rows[0].externalId);
+    const hit = others.find((q) => !otherFarm(q));
+    return hit ? 'the product "' + text(hit.name) + '"' : "";
   }
 
   // TikTok events hand out the same reward again under a new date. Eldorado

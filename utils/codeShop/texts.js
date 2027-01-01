@@ -273,11 +273,18 @@ function itemsTitle(display, items, n, eventPart = "") {
 // shorter in the title only; still too long -> as many short names as fit.
 const EVENT_SLOT_RE = /^\d+:(?:chzzk-)?\d+:/;
 
+const WATCH_RE = /^(?:Reward for watching (?:for )?a total of (\d+) min|(\d+) min Watch Reward)$/i;
+
 function shorterLabels(labels) {
+  // "Reward for watching a total of 15 min", "... 30 min" -> "Watch Rewards 15 + 30 min".
+  const watch = labels.map((l) => WATCH_RE.exec(l));
+  if (labels.length > 1 && watch.every(Boolean)) return [`Watch Rewards ${watch.map((m) => m[1] || m[2]).join(" + ")} min`];
   const short = labels.map((l) => l
     .replace(EVENT_SUFFIX_RE, "")
     .replace(/^(?:OWCS )?World Finals\s+(?:Guangzhoun?\s+)?(?:20\d\d\s+)?(?=\S)/i, "")
     .replace(/\bNameCard\b/i, "Name Card")
+    .replace(/^(\d+) x (?=\S)/i, "$1x ")
+    .replace(/ x (\d+)$/i, " x$1")
     .replace(/^(\d+ Cheer) Event Currency Icon(?:_Day [\d&]+)?$/i, "$1"));
   // "OWCS Home X Skin" + "OWCS Away X Skin" -> "OWCS Home + Away X Skin".
   const HOME_AWAY = /^OWCS (Home|Away) (.+ Skin)$/i;
