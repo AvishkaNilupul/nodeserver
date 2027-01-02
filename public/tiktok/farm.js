@@ -257,13 +257,14 @@
     set('#catalogCoverage', fresh + ' of ' + data.accounts.length + ' accounts have a recent feed. ' + partial + ' partial. Saved feeds are marked below.');
     const campaignBox = $('#activeCampaigns'); campaignBox.replaceChildren();
     if (!campaigns.size) empty(campaignBox, 'No campaign feed yet', 'Check events when a worker is connected.');
-    const labels = { eligible: 'Reward available', 'no-live-room': 'Waiting for LIVE', 'no-eligible-task': 'No eligible watch task', incomplete: 'Check incomplete' };
+    const labels = { eligible: 'Reward available', 'no-live-room': 'Waiting for LIVE', 'no-eligible-task': 'No eligible watch task', 'link-required': 'Needs a linked game account', incomplete: 'Check incomplete' };
     for (const campaign of [...campaigns.values()].sort((a, b) => (a.endsAt || Infinity) - (b.endsAt || Infinity))) {
       const card = make('article', 'event'); if (campaign.game) card.append(make('div', 'eyebrow', campaign.game)); card.append(make('h3', '', campaign.name));
       const tiers = make('div', 'tiers'); for (const seconds of campaign.watchSeconds || []) tiers.append(make('span', '', duration(seconds))); card.append(tiers);
       if (campaign.endsAt) card.append(make('small', '', 'Ends ' + date(campaign.endsAt)));
       const list = make('dl'); for (const worker of campaign.workers) { const item = make('div'); item.append(make('dt', '', worker.account), make('dd', '', (labels[worker.campaignStatus] || worker.campaignStatus) + (worker.catalog?.stale ? ' · saved' : ''))); list.append(item); } card.append(list);
-      if (campaign.otherTasks) card.append(make('small', '', 'Also lists tasks that need separate action.')); campaignBox.append(card);
+      if (campaign.workers.some(worker => worker.campaignStatus === 'link-required')) card.append(make('small', '', 'Rewards go straight to a linked game account, so there is no code to collect.'));
+      else if (campaign.otherTasks) card.append(make('small', '', 'Also lists tasks that need separate action.')); campaignBox.append(card);
     }
     const future = $('#upcoming'); future.replaceChildren(); if (!upcoming.size) empty(future, 'No upcoming events reported', 'This reflects the latest available account feeds.');
     for (const event of upcoming.values()) { const card = make('article', 'event'); card.append(make('h3', '', event.name), make('p', '', event.startsAt ? 'Starts ' + date(event.startsAt) : 'Start time not published')); future.append(card); }

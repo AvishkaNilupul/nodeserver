@@ -278,7 +278,9 @@ test("isolates TikTok runs, encrypted codes, and event discovery across accounts
   assert.equal((await report(accounts[0], firstScan.id, [{ ...faster, remaining: 61 }])).status, 400);
   const upcoming = [{ campaign: "130", name: "Upcoming only", game: "Rocket League", startsAt: clock + 600_000 }];
   const campaigns = [{ campaign: "129", name: "Ends soon", game: "Fixture game",
-    endsAt: clock + 3600_000, status: "no-live-room", otherTasks: true, watchSeconds: [3600] }];
+    endsAt: clock + 3600_000, status: "no-live-room", otherTasks: true, watchSeconds: [3600] },
+  { campaign: "132", name: "Linked account only", game: "Fixture game",
+    endsAt: clock + 3600_000, status: "link-required", otherTasks: true, watchSeconds: [180, 3600] }];
   const longWatch = { ...event("131", "810", "410", 3600), duration: 3600 };
   assert.equal((await report(accounts[0], firstScan.id, [], { upcoming: [{ ...upcoming[0], startsAt: -1 }] })).status, 400);
   assert.equal((await report(accounts[0], firstScan.id, [], {

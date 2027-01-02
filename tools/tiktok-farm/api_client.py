@@ -275,6 +275,10 @@ class ApiClient:
         # The catalog labels some countdowns as type 2. Room detail uses type 5.
         expected = {task_id(task) for task in advertised if not other_type(task, (2, 5))} - {None}
         other_tasks = any(other_type(task, (2, 5)) for task in advertised)
+        # Delivered to a linked game account, never as a code. The list often says no
+        # link is needed while the room detail says it is, so the detail counts too.
+        linked = {task_id(task) for task in advertised if task.get("type") in (2, 5)
+                  and (task.get("gift") or {}).get("need_auth")} - {None}
         candidates, resolved = {}, set()
         saw_tasks = False
         try:
@@ -303,6 +307,8 @@ class ApiClient:
             other_tasks |= any(other_type(task, (5,)) for task in tasks)
             for task in tasks:
                 tid, duration, status = task_id(task), task.get("view_duration"), task.get("user_status")
+                if tid in expected and (task.get("gift") or {}).get("need_auth"):
+                    linked.add(tid)
                 if not tid or other_type(task, (5,)) or type(duration) is not int or status not in (0, 1, 2, 3, 4):
                     continue
                 resolved.add(tid)
@@ -315,10 +321,11 @@ class ApiClient:
                     candidates[tid] = {"campaign": campaign, "name": name, "room": rid, "anchor": aid,
                                        "task": tid, "duration": duration, "remaining": remaining}
             # Detail is campaign-wide once it includes every advertised watch task.
-            if expected and expected <= resolved:
+            if saw_tasks and (expected or linked) and expected <= resolved | linked:
                 break
-        if expected - resolved or not saw_tasks:
+        if expected - resolved - linked or not saw_tasks:
             return "incomplete", list(candidates.values()), other_tasks
-        if not expected and feed.get("has_more"):
+        if not expected and not linked and feed.get("has_more"):
             return "incomplete", list(candidates.values()), other_tasks
-        return ("eligible" if candidates else "no-eligible-task"), list(candidates.values()), other_tasks
+        status = "eligible" if candidates else "link-required" if linked and not resolved else "no-eligible-task"
+        return status, list(candidates.values()), other_tasks

@@ -70,7 +70,7 @@ function createRouter({ Model = Run, Automation = Schedule, HostState = State, w
     (event.game === undefined || typeof event.game === "string" && event.game.length <= 100) &&
     [event.startsAt, event.endsAt].every(validDate);
   const validCampaign = (event) => validUpcoming(event) &&
-    ["eligible", "no-live-room", "no-eligible-task", "incomplete"].includes(event.status) &&
+    ["eligible", "no-live-room", "no-eligible-task", "link-required", "incomplete"].includes(event.status) &&
     typeof event.otherTasks === "boolean" &&
     (event.watchSeconds === undefined || Array.isArray(event.watchSeconds) && event.watchSeconds.length <= 20 &&
       event.watchSeconds.every((seconds) => Number.isInteger(seconds) && seconds >= 1 && seconds <= 86400));
